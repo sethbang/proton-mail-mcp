@@ -184,6 +184,16 @@ describe("diagnose", () => {
     expect(verified).toBe(false);
   });
 
+  it("explains the changed SMTP default only when PROTONMAIL_HOST is unset", async () => {
+    const base = { PROTONMAIL_USERNAME: "u", PROTONMAIL_PASSWORD: "p", PROTONMAIL_PORT: "1", IMAP_PORT: "1" };
+    const opts = { verify: { IMAP: ok, SMTP: ok }, scan: false };
+    const defaulted = formatReport(await diagnose(loadMailSettings(base), opts));
+    expect(defaulted).toContain("PROTONMAIL_HOST is not set, so mail is sent through Proton Mail Bridge");
+    expect(defaulted).toContain("PROTONMAIL_HOST=smtp.protonmail.ch and PROTONMAIL_PORT=587");
+    const explicit = formatReport(await diagnose(loadMailSettings({ ...base, PROTONMAIL_HOST: "127.0.0.1" }), opts));
+    expect(explicit).not.toContain("PROTONMAIL_HOST is not set");
+  });
+
   it("lists missing credentials as problems", async () => {
     const settings = loadMailSettings({ PROTONMAIL_HOST: "127.0.0.1", PROTONMAIL_PORT: "1", IMAP_PORT: "1" });
     const report = await diagnose(settings, { verify: { IMAP: ok, SMTP: ok }, scan: false });

@@ -26,9 +26,26 @@ export interface MailEndpoint {
   tls: tls.ConnectionOptions | undefined;
 }
 
+/**
+ * Defaults point both protocols at Proton Mail Bridge with its out-of-the-box
+ * ports and STARTTLS, since the read tools need Bridge anyway. Before 1.1.0
+ * SMTP defaulted to smtp.protonmail.ch:587 (Proton's SMTP submission service,
+ * which needs an SMTP token rather than the Bridge password).
+ */
+export const DEFAULT_SMTP = { host: "127.0.0.1", port: 1025 } as const;
+export const DEFAULT_IMAP = { host: "127.0.0.1", port: 1143 } as const;
+
+/** Shown at startup and by the doctor while PROTONMAIL_HOST is unset. */
+export const SMTP_DEFAULT_NOTICE =
+  `PROTONMAIL_HOST is not set, so mail is sent through Proton Mail Bridge at ${DEFAULT_SMTP.host}. ` +
+  "Before 1.1.0 the default was smtp.protonmail.ch:587; to keep using Proton's SMTP submission service, " +
+  "set PROTONMAIL_HOST=smtp.protonmail.ch and PROTONMAIL_PORT=587.";
+
 export interface MailSettings {
   smtp: MailEndpoint;
   imap: MailEndpoint;
+  /** PROTONMAIL_HOST was unset, so SMTP uses the Bridge default (changed in 1.1.0). */
+  smtpHostDefaulted: boolean;
   /** Where the password came from, for diagnostics. Never the password itself. */
   passwordSource: string | undefined;
 }
@@ -190,12 +207,12 @@ export function tlsOptionsFor(host: string): tls.ConnectionOptions | undefined {
 /** Read SMTP + IMAP settings from the environment. Throws ConfigError on a bad password source. */
 export function loadMailSettings(env: Env): MailSettings {
   const { password, source } = resolvePassword(env);
-  const smtpHost = env.PROTONMAIL_HOST || "smtp.protonmail.ch";
-  const imapHost = env.IMAP_HOST || "127.0.0.1";
+  const smtpHost = env.PROTONMAIL_HOST || DEFAULT_SMTP.host;
+  const imapHost = env.IMAP_HOST || DEFAULT_IMAP.host;
   return {
     smtp: {
       host: smtpHost,
-      port: parsePort(env.PROTONMAIL_PORT, 587),
+      port: parsePort(env.PROTONMAIL_PORT, DEFAULT_SMTP.port),
       secure: env.PROTONMAIL_SECURE === "true",
       user: env.PROTONMAIL_USERNAME,
       pass: password,
@@ -204,7 +221,7 @@ export function loadMailSettings(env: Env): MailSettings {
     },
     imap: {
       host: imapHost,
-      port: parsePort(env.IMAP_PORT, 1143),
+      port: parsePort(env.IMAP_PORT, DEFAULT_IMAP.port),
       secure: env.IMAP_SECURE === "true",
       user: env.IMAP_USERNAME || env.PROTONMAIL_USERNAME,
       pass: env.IMAP_PASSWORD || password,
@@ -212,5 +229,6 @@ export function loadMailSettings(env: Env): MailSettings {
       tls: tlsOptionsFor(imapHost),
     },
     passwordSource: source,
+    smtpHostDefaulted: !env.PROTONMAIL_HOST,
   };
 }

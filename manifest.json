@@ -89,23 +89,23 @@
     "smtp_host": {
       "type": "string",
       "title": "SMTP host",
-      "description": "Use 127.0.0.1 to send through Bridge. The default, smtp.protonmail.ch, needs a Proton SMTP token instead of the Bridge password.",
+      "description": "Proton Mail Bridge's SMTP host. Leave as 127.0.0.1 unless Bridge runs on another machine. To use Proton's SMTP submission service instead, set smtp.protonmail.ch, port 587, and its SMTP token as the password.",
       "required": false,
-      "default": "smtp.protonmail.ch"
+      "default": "127.0.0.1"
     },
     "smtp_port": {
       "type": "number",
       "title": "SMTP port",
-      "description": "With Bridge, the SMTP port shown in Bridge's mailbox details. With smtp.protonmail.ch, 587.",
+      "description": "The SMTP port shown in Bridge's mailbox details. Bridge picks another port when 1025 is taken.",
       "required": false,
-      "default": 587,
+      "default": 1025,
       "min": 1,
       "max": 65535
     },
     "smtp_secure": {
       "type": "boolean",
       "title": "SMTP uses SSL",
-      "description": "On if the SMTP port expects SSL from the first byte (Bridge's SSL mode, or port 465); off for STARTTLS.",
+      "description": "On if Bridge's SMTP security is set to SSL; off for STARTTLS (Bridge's default).",
       "required": false,
       "default": false
     },

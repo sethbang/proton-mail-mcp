@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - planned as 1.1.0
+
+### Breaking changes
+
+- **The SMTP default is now Proton Mail Bridge, `127.0.0.1:1025` with STARTTLS**, matching IMAP, which already defaulted to Bridge. Previously SMTP defaulted to `smtp.protonmail.ch:587`, Proton's SMTP submission service, which needs an SMTP token rather than the Bridge password; anyone running Bridge (required for every read tool) had to override it. Configs that set `PROTONMAIL_HOST` are unaffected. To keep using the submission service, set `PROTONMAIL_HOST=smtp.protonmail.ch` and `PROTONMAIL_PORT=587`. While `PROTONMAIL_HOST` is unset, the server says so at startup and in `check_connection`.
+
+### Added
+
+- **MCP Bundle (`.mcpb`)** for one-click install in Claude Desktop, with a settings form for the address, Bridge password or password command, ports and safety switches. Build it with `npm run mcpb:pack`.
+- **`check_connection` tool and `proton-mail-mcp doctor` CLI.** Both check each port, protocol, TLS mode and login, scan Bridge's usual ports when one fails, and print the setting to change. `doctor --print-config` prints a paste-ready client config with the password redacted.
+- **`PROTONMAIL_PASSWORD_FILE` and `PROTONMAIL_PASSWORD_COMMAND`**, alternatives to `PROTONMAIL_PASSWORD` that keep the secret out of client configs (e.g. a macOS Keychain lookup). Exactly one of the three may be set.
+- **Serves the 2026-07-28 MCP protocol revision** alongside the 2025 revisions.
+- Server instructions sent at initialization, tool titles, and an explicit `openWorldHint` on every tool.
+
+### Fixed
+
+- **IMAP over STARTTLS rejected Bridge's certificate** ("Host: localhost. is not cert's CN: 127.0.0.1"). The certificate is now verified against the configured IP, and for loopback hosts against the system certificate store, where Bridge installs it on macOS. `NODE_TLS_REJECT_UNAUTHORIZED=0` is no longer needed; remove it.
+- A mail server that accepted the login and then stopped responding could hold a tool call for 5 minutes and then crash the server. Connect and greeting now time out after 10 s on loopback (30 s remote), an idle IMAP connection after 120 s, and late connection errors are logged instead of crashing.
+- Connection errors now name the service, host and port and say what to change; a rejected Bridge login says so instead of "Command failed".
+- The server opens its MCP channel before verifying SMTP, so a slow mail server no longer delays the handshake.
+- `delete_folder` is annotated `destructiveHint: true`.
+
+### Changed
+
+- MCP TypeScript SDK 2.4.0.
+
 ## [1.0.0] - 2026-05-29
 
 The first stable release. Folds the v0.6.0 work (bulk operations, labels, threads) together with an extensive correctness, security, and ergonomics hardening pass.

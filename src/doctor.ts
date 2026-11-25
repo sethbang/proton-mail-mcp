@@ -19,7 +19,7 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { loadMailSettings, ConfigError } from "./config.js";
+import { loadMailSettings, ConfigError, SMTP_DEFAULT_NOTICE } from "./config.js";
 import type { MailEndpoint, MailSettings } from "./config.js";
 import { isLoopbackHost, sanitizeErrorMessage } from "./validation.js";
 import { ImapService } from "./imap-service.js";
@@ -259,6 +259,7 @@ export async function diagnose(settings: MailSettings, opts: DiagnoseOptions): P
     diagnoseEndpoint("IMAP", settings.imap, opts.verify.IMAP, scan),
     diagnoseEndpoint("SMTP", settings.smtp, opts.verify.SMTP, scan),
   ]);
+  if (settings.smtpHostDefaulted) endpoints[1].lines.unshift(`info  ${SMTP_DEFAULT_NOTICE}`);
   return {
     passwordSource: settings.passwordSource,
     problems,

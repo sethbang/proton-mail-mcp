@@ -530,8 +530,8 @@ export async function resolveAllowlistedPath(
 /**
  * True for hosts that resolve to this machine. Proton Mail Bridge only ever
  * listens on loopback, so this is the gate for every Bridge-specific hint:
- * the SMTP default is smtp.protonmail.ch, where "check Bridge's ports" would
- * be actively misleading.
+ * for a remote SMTP host such as smtp.protonmail.ch, "check Bridge's ports"
+ * would be actively misleading.
  */
 export function isLoopbackHost(host: string | undefined): boolean {
   if (!host) return false;

@@ -28,7 +28,7 @@
         },
         {
           "name": "PROTONMAIL_PASSWORD",
-          "description": "Your Proton Mail SMTP password (not your login password); with Bridge, the Bridge password. Set exactly one of PROTONMAIL_PASSWORD, PROTONMAIL_PASSWORD_FILE or PROTONMAIL_PASSWORD_COMMAND",
+          "description": "The Proton Mail Bridge password (not your login password); with smtp.protonmail.ch, an SMTP token. Set exactly one of PROTONMAIL_PASSWORD, PROTONMAIL_PASSWORD_FILE or PROTONMAIL_PASSWORD_COMMAND",
           "isRequired": false,
           "isSecret": true
         },
@@ -46,22 +46,22 @@
         },
         {
           "name": "PROTONMAIL_HOST",
-          "description": "SMTP host",
-          "default": "smtp.protonmail.ch",
+          "description": "SMTP host. Defaults to Proton Mail Bridge; use smtp.protonmail.ch for Proton's SMTP submission service (the default before 1.1.0)",
+          "default": "127.0.0.1",
           "isRequired": false,
           "isSecret": false
         },
         {
           "name": "PROTONMAIL_PORT",
-          "description": "SMTP port",
-          "default": "587",
+          "description": "SMTP port: Bridge's SMTP port (1025 unless Bridge moved it), or 587 for smtp.protonmail.ch",
+          "default": "1025",
           "format": "number",
           "isRequired": false,
           "isSecret": false
         },
         {
           "name": "PROTONMAIL_SECURE",
-          "description": "Use TLS for SMTP (true for port 465)",
+          "description": "false: STARTTLS (Bridge's default). true: TLS from the first byte (Bridge's SSL mode, or port 465)",
           "default": "false",
           "isRequired": false,
           "isSecret": false

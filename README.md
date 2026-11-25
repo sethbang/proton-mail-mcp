@@ -35,8 +35,8 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that gi
 ## Prerequisites
 
 - [Node.js](https://nodejs.org/) v24+
-- A [Proton Mail](https://proton.me/mail) account with an SMTP password ([how to get one](https://proton.me/support/smtp-submission))
-- [Proton Mail Bridge](https://proton.me/mail/bridge) running locally (required for IMAP/read tools)
+- A [Proton Mail](https://proton.me/mail) account
+- [Proton Mail Bridge](https://proton.me/mail/bridge) running locally. The server reads, searches and sends through it, using the Bridge password from Bridge's mailbox details. (To send through Proton's [SMTP submission service](https://proton.me/support/smtp-submission) instead, set `PROTONMAIL_HOST=smtp.protonmail.ch`, `PROTONMAIL_PORT=587` and its SMTP token as the password; reading still needs Bridge.)
 
 ## Quick Start
 
@@ -603,12 +603,12 @@ Add or remove flags on all messages in a thread. Per-folder by default; set `acr
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PROTONMAIL_USERNAME` | -- | Your Proton Mail email address |
-| `PROTONMAIL_PASSWORD` | -- | Your SMTP password ([not your login password](https://proton.me/support/smtp-submission)); with Bridge, the Bridge password |
+| `PROTONMAIL_PASSWORD` | -- | The Bridge password (from Bridge's mailbox details, not your Proton login password). With `smtp.protonmail.ch`, an [SMTP token](https://proton.me/support/smtp-submission) |
 | `PROTONMAIL_PASSWORD_FILE` | -- | Alternative: path to a file containing the password (one trailing newline is ignored) |
 | `PROTONMAIL_PASSWORD_COMMAND` | -- | Alternative: shell command that prints the password, run once at startup (10s limit). See [Keeping the password out of client configs](#keeping-the-password-out-of-client-configs) |
-| `PROTONMAIL_HOST` | `smtp.protonmail.ch` | SMTP host |
-| `PROTONMAIL_PORT` | `587` | SMTP port |
-| `PROTONMAIL_SECURE` | `false` | Use TLS (`true` for port 465) |
+| `PROTONMAIL_HOST` | `127.0.0.1` | SMTP host. Defaults to Proton Mail Bridge; before 1.1.0 the default was `smtp.protonmail.ch` |
+| `PROTONMAIL_PORT` | `1025` | SMTP port. Bridge's default; check Bridge's mailbox details if it moved. `587` for `smtp.protonmail.ch` |
+| `PROTONMAIL_SECURE` | `false` | `false`: STARTTLS (Bridge's default). `true`: TLS from the first byte (Bridge's SSL mode, or port 465) |
 
 Set exactly one of `PROTONMAIL_PASSWORD`, `PROTONMAIL_PASSWORD_FILE`, `PROTONMAIL_PASSWORD_COMMAND`; setting more than one is a startup error.
 
@@ -620,7 +620,7 @@ Set exactly one of `PROTONMAIL_PASSWORD`, `PROTONMAIL_PASSWORD_FILE`, `PROTONMAI
 | `IMAP_PORT` | `1143` | Bridge IMAP port |
 | `IMAP_SECURE` | `false` | Use TLS |
 | `IMAP_USERNAME` | _falls back to SMTP username_ | Bridge username |
-| `IMAP_PASSWORD` | _falls back to SMTP password_ | Bridge password |
+| `IMAP_PASSWORD` | _falls back to `PROTONMAIL_PASSWORD`_ | Bridge password, if it differs |
 
 **Other:**
 
