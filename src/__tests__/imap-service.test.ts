@@ -4632,6 +4632,18 @@ describe("ImapService date-order paging", () => {
     expect(page.nextCursor).toBeUndefined();
   });
 
+  it("refuses a cursor from another folder (QA 2026-11-26)", async () => {
+    const messages = scrambled(7);
+    mockSearch.mockResolvedValue(messages.map((m) => m.uid));
+    mockFetch.mockImplementation(fetchFrom(messages));
+    const service = makeService();
+    const { nextCursor } = await service.listMessagePage("INBOX", 2);
+    await expect(service.listMessagePage("Archive", 2, undefined, { cursor: nextCursor })).rejects.toThrow(
+      /different folder or search/,
+    );
+    await expect(service.listMessagePage("INBOX", 2, undefined, { cursor: nextCursor })).resolves.toBeTruthy();
+  });
+
   it("rejects a malformed cursor instead of guessing", async () => {
     await expect(makeService().listMessagePage("INBOX", 5, undefined, { cursor: "next please" })).rejects.toThrow(
       /Invalid cursor/,

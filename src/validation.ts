@@ -334,6 +334,11 @@ export function validateImapFlag(flag: string): string {
  * empty result.
  */
 export function assertSinceBeforeNotIdentical(since?: string, before?: string): void {
+  if (since && before && since > before) {
+    throw new Error(
+      `since="${since}" is after before="${before}", so nothing can match. Swap them: since is the start of the range (inclusive), before the end (exclusive).`,
+    );
+  }
   if (since && before && since === before) {
     throw new Error(
       `since="${since}" equals before="${before}" — IMAP BEFORE is exclusive, so this matches no messages. For "all of ${since}", use since="${since}" together with a before= one day later (e.g. compute the next day client-side).`,
@@ -982,4 +987,27 @@ export function assertFolderDestination(destination: string): void {
 export function labelSourceMoveNote(source: string): string | undefined {
   if (!/^labels\//i.test(source)) return undefined;
   return `Note: "${source}" is a label view. Moving from it moved the message itself out of its real folder and removed the label. To only remove the label, use update_message_labels.`;
+}
+
+/**
+ * Refuse a flag in both the add and remove lists: the outcome would depend on
+ * the order of two STOREs, and the result reported "removed" for a flag that
+ * was never set (QA 2026-11-26).
+ */
+export function assertNoFlagOverlap(add: string[], remove: string[]): void {
+  const both = add.filter((f) => remove.includes(f));
+  if (both.length) {
+    throw new Error(`${both.join(", ")} is in both flagsToAdd and flagsToRemove. Put each flag in one list only.`);
+  }
+}
+
+/** MIME types download_attachment's asText will decode. */
+export function isTextContentType(contentType: string): boolean {
+  const t = contentType.toLowerCase().split(";")[0].trim();
+  return (
+    t.startsWith("text/") ||
+    ["application/json", "application/xml", "application/csv", "application/x-ndjson"].includes(t) ||
+    t.endsWith("+json") ||
+    t.endsWith("+xml")
+  );
 }

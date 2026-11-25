@@ -15,6 +15,7 @@ import {
   parseAddressList,
   isSelfAddress,
   resolveAttachmentFile,
+  isTextContentType,
   isValidDateString,
   validateBulkInput,
   permanentDeleteNeedsConfirm,
@@ -842,11 +843,9 @@ describe("assertSinceBeforeNotIdentical", () => {
     expect(() => assertSinceBeforeNotIdentical(undefined, undefined)).not.toThrow();
   });
 
-  it("does NOT throw when since > before (semantically empty but a different bug than same-day)", () => {
-    // since > before is silently empty but represents a different caller error
-    // (mixed-up order). We only catch the same-day case here; the > case
-    // remains correctly empty and falls out as zero results.
-    expect(() => assertSinceBeforeNotIdentical("2026-06-01", "2026-05-01")).not.toThrow();
+  it("refuses since after before, which can never match (QA 2026-11-26)", () => {
+    expect(() => assertSinceBeforeNotIdentical("2026-06-01", "2026-05-01")).toThrow(/Swap them/);
+    expect(() => assertSinceBeforeNotIdentical("2026-05-01", "2026-06-01")).not.toThrow();
   });
 });
 
@@ -1094,5 +1093,21 @@ describe("sanitizeEmailHtmlWithReport (QA 2026-11-26 markdown losses)", () => {
     expect(notes.join(" ")).toMatch(/1 remote image replaced by its alt text/);
     const bare = sanitizeEmailHtmlWithReport('<p>Hi</p><p><img src="https://x.example/a.png"></p>').html;
     expect(bare).not.toMatch(/<p>\s*<\/p>/);
+  });
+});
+
+describe("isTextContentType (download_attachment asText)", () => {
+  it("accepts text-like types and refuses binary ones", () => {
+    for (const t of [
+      "text/plain",
+      "text/csv; charset=utf-8",
+      "application/json",
+      "application/ld+json",
+      "image/svg+xml",
+    ]) {
+      expect(isTextContentType(t), t).toBe(true);
+    }
+    for (const t of ["application/pdf", "image/png", "application/octet-stream"])
+      expect(isTextContentType(t), t).toBe(false);
   });
 });

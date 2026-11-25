@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ImapFlow } from "imapflow";
 import type { ConnectionOptions } from "node:tls";
 import type { FetchMessageObject, MessageAddressObject, MessageStructureObject, SearchObject } from "imapflow";
@@ -9,6 +10,7 @@ import {
   tagMailError,
   assertMoveDestination,
   assertFolderDestination,
+  assertNoFlagOverlap,
 } from "./validation.js";
 import { SpecialFolderResolver, type SpecialFolders } from "./special-folders.js";
 import { resolveMailboxName, didYouMean, toLabelPath, type MailboxEntry, type MailboxKind } from "./mailbox-names.js";
@@ -96,14 +98,31 @@ export function uidSet(uids: number[]): string {
   return parts.join(",");
 }
 
-/** Opaque to callers: "<date key ms>-<uid>" of the last row on the previous page. */
-function encodeCursor(row: { key: number; uid: number }): string {
-  return `${row.key}-${row.uid}`;
+/** Short fingerprint of what a cursor pages through (folder, and search criteria). */
+function cursorScope(scope: string): string {
+  return createHash("sha256").update(scope).digest("hex").slice(0, 8);
 }
 
-function decodeCursor(cursor: string): PageCursor {
-  const m = /^(-?\d+)-(\d+)$/.exec(cursor.trim());
-  if (!m) throw new Error(`Invalid cursor "${cursor}". Pass the nextCursor value from the previous page unchanged.`);
+/**
+ * Opaque to callers: "<date key ms>-<uid>-<scope>" of the last row on the
+ * previous page. The scope ties it to one folder (and one search), so a
+ * cursor from another listing is refused instead of paging the wrong
+ * folder from an unrelated position (QA 2026-11-26).
+ */
+function encodeCursor(row: { key: number; uid: number }, scope: string): string {
+  return `${row.key}-${row.uid}-${cursorScope(scope)}`;
+}
+
+function decodeCursor(cursor: string, scope: string): PageCursor {
+  const m = /^(-?\d+)-(\d+)-([0-9a-f]{8})$/.exec(cursor.trim());
+  if (!m) {
+    throw new Error(`Invalid cursor "${cursor}". Pass the cursor value the previous page ended with, unchanged.`);
+  }
+  if (m[3] !== cursorScope(scope)) {
+    throw new Error(
+      "That cursor belongs to a different folder or search. Use it with the same folder and criteria it came from, or leave it out to start from the first page.",
+    );
+  }
   return { key: Number(m[1]), uid: Number(m[2]) };
 }
 
@@ -817,6 +836,7 @@ export class ImapService {
     uids: number[],
     limit: number,
     cursor?: PageCursor,
+    scope = "",
   ): Promise<MessagePage> {
     const total = uids.length;
     if (total === 0) return { messages: [], total };
@@ -837,7 +857,7 @@ export class ImapService {
       return {
         messages: page.map((r) => r.summary),
         total,
-        nextCursor: remaining.length > limit ? encodeCursor(page[page.length - 1]) : undefined,
+        nextCursor: remaining.length > limit ? encodeCursor(page[page.length - 1], scope) : undefined,
       };
     }
 
@@ -856,7 +876,7 @@ export class ImapService {
     return {
       messages: page.map((r) => byUid.get(r.uid)).filter((m): m is MessageSummary => !!m),
       total,
-      nextCursor: remaining.length > limit ? encodeCursor(page[page.length - 1]) : undefined,
+      nextCursor: remaining.length > limit ? encodeCursor(page[page.length - 1], scope) : undefined,
     };
   }
 
@@ -914,7 +934,8 @@ export class ImapService {
     options?: { includeSnippet?: boolean; sortByUid?: boolean; cursor?: string },
   ): Promise<MessagePage> {
     validateFolderPath(folder);
-    const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor) : undefined;
+    const scope = `list:${folder}`;
+    const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor, scope) : undefined;
     this.log(`[IMAP] Listing messages from ${folder}, limit ${limit}${beforeUid ? `, beforeUid ${beforeUid}` : ""}`);
     const client = this.createClient();
     try {
@@ -940,7 +961,7 @@ export class ImapService {
           const lowest = messages.length ? messages[messages.length - 1].uid : undefined;
           page = { messages, total: result.length, nextBeforeUid: result.length > limit ? lowest : undefined };
         } else {
-          page = await this.fetchDatePage(client, result, limit, cursor);
+          page = await this.fetchDatePage(client, result, limit, cursor, scope);
         }
         if (options?.includeSnippet) {
           await this.attachSnippets(client, page.messages);
@@ -1194,7 +1215,8 @@ export class ImapService {
     options?: { includeSnippet?: boolean; cursor?: string },
   ): Promise<MessagePage & { scanLimited?: boolean }> {
     validateFolderPath(folder);
-    const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor) : undefined;
+    const scope = `search:${folder}:${JSON.stringify(criteria, Object.keys(criteria).sort())}`;
+    const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor, scope) : undefined;
     this.log(`[IMAP] Searching in ${folder}`);
     const client = this.createClient();
     try {
@@ -1244,7 +1266,7 @@ export class ImapService {
           if (uids.length === 0) return { messages: [], total: 0, scanLimited };
         }
 
-        const page = await this.fetchDatePage(client, uids, limit, cursor);
+        const page = await this.fetchDatePage(client, uids, limit, cursor, scope);
         if (options?.includeSnippet) {
           await this.attachSnippets(client, page.messages);
         }
@@ -1823,6 +1845,7 @@ export class ImapService {
   ): Promise<{ added: string[]; removed: string[]; notApplied: string[] }> {
     validateFolderPath(folder);
     this.log(`[IMAP] Updating flags for UID ${uid} in ${folder}`);
+    assertNoFlagOverlap(flagsToAdd, flagsToRemove);
     const client = this.createClient();
     try {
       await client.connect();
@@ -2568,6 +2591,7 @@ export class ImapService {
     flagsToRemove: string[],
   ): Promise<BulkFlagResult> {
     validateFolderPath(folder);
+    assertNoFlagOverlap(flagsToAdd, flagsToRemove);
     this.log(`[IMAP] Bulk flag update on ${uids.length} UIDs in ${folder}`);
     const client = this.createClient();
     try {
@@ -3514,6 +3538,7 @@ export class ImapService {
     remove: string[],
     acrossFolders: boolean,
   ): Promise<ThreadOpResult> {
+    assertNoFlagOverlap(add, remove);
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       const r = await this.bulkUpdateFlags(folder, uids, add, remove);
       return { folder, affected: r.affected, notFound: r.notFound };
