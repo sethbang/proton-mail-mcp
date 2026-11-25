@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ImapService } from "../imap-service.js";
+import type { ThreadMember } from "../imap-service.js";
 import type { ImapConfig } from "../imap-service.js";
 
 // Mock imapflow
@@ -4637,5 +4638,74 @@ describe("ImapService mailbox errors", () => {
       { path: "Folders/QA-1125", name: "QA-1125", flags: new Set(["\\Noselect"]), status: { messages: 0 } },
     ]);
     await expect(makeService().listMessages("Folders/QA-1125", 10)).rejects.toThrow(/namespace container/);
+  });
+});
+
+/** QA 2026-11-25, thread pain points 1-3. */
+describe("ImapService thread copies", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const row = (folder: string, uid: number, messageId = "<m@x>") =>
+    ({ folder, uid, messageId, subject: "s", from: "", to: "", date: "", flags: [] }) as ThreadMember;
+
+  it("keeps the INBOX copy of a self-sent message, not the lower-UID Sent copy", () => {
+    const { deduped } = ImapService.mergeThreadCopies([row("Sent", 19), row("INBOX", 20)], "Sent");
+    // The seed folder wins first; with the seed elsewhere, INBOX beats Sent.
+    expect(deduped[0]).toMatchObject({ folder: "Sent", uid: 19 });
+    const other = ImapService.mergeThreadCopies([row("Sent", 19), row("INBOX", 20)], "All Mail").deduped[0];
+    expect(other).toMatchObject({ folder: "INBOX", uid: 20 });
+  });
+
+  it("lists every other copy with its UID, once each", () => {
+    const { deduped } = ImapService.mergeThreadCopies(
+      [row("INBOX", 20), row("Sent", 19), row("All Mail", 33), row("All Mail", 33), row("All Mail", 34)],
+      "INBOX",
+    );
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0].copies).toEqual([
+      { folder: "Sent", uid: 19 },
+      { folder: "All Mail", uid: 33 },
+      { folder: "All Mail", uid: 34 },
+    ]);
+    expect(deduped[0].otherFolders).toEqual(["Sent", "All Mail"]);
+    expect(deduped[0].mailboxCopies).toBe(4);
+  });
+
+  it("never picks Starred (or another view) as a message's real folder", async () => {
+    const service = makeService();
+    vi.spyOn(service, "getThreadByMessageId").mockResolvedValue([
+      { ...row("All Mail", 120, "<orphan@id>"), otherFolders: [], copies: [] },
+    ]);
+    mockList.mockResolvedValueOnce([
+      { path: "Starred", name: "Starred", specialUse: "\\Flagged" },
+      { path: "Folders/Archive", name: "Archive", specialUse: "" },
+      { path: "All Mail", name: "All Mail", specialUse: "\\All" },
+    ]);
+    // Only Folders/Archive is searched; it holds the message as UID 42.
+    mockSearch.mockResolvedValueOnce([42]);
+
+    const [member] = await service.previewThread("<orphan@id>", true);
+    expect(member).toMatchObject({ folder: "Folders/Archive", uid: 42 });
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports copies outside the acted-on folders as also affected", async () => {
+    const service = makeService();
+    vi.spyOn(service, "previewThread").mockResolvedValue([
+      {
+        ...row("INBOX", 20),
+        copies: [
+          { folder: "Sent", uid: 19 },
+          { folder: "All Mail", uid: 33 },
+        ],
+      },
+    ]);
+    mockSearch.mockResolvedValueOnce([20]);
+    mockFetch.mockImplementation(() => uidIter([20]));
+    mockMessageMove.mockResolvedValueOnce({ uidMap: new Map([[20, 5]]) });
+    const result = await service.moveThread("<m@x>", "Archive", false);
+    expect(result.alsoAffected).toEqual([{ folder: "Sent", uid: 19 }]);
   });
 });

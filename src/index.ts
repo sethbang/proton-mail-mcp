@@ -16,7 +16,7 @@ import { ImapService, ImapConfig } from "./imap-service.js";
 import { loadMailSettings, ConfigError, scrubUnexpandedPlaceholders, SMTP_DEFAULT_NOTICE } from "./config.js";
 import type { MailSettings } from "./config.js";
 import { diagnose, formatReport } from "./doctor.js";
-import type { MessageSummary, SearchCriteria, ThreadOpResult } from "./imap-service.js";
+import type { MailboxCopy, MessageSummary, SearchCriteria, ThreadMember, ThreadOpResult } from "./imap-service.js";
 import {
   isValidEmailAddress,
   validateImapFlag,
@@ -212,6 +212,15 @@ function attachmentCountText(atts: { inline: boolean }[]): string {
   return [attached || !inline ? plural(attached, "attachment") : "", inline ? `${plural(inline, "inline part")}` : ""]
     .filter(Boolean)
     .join(", ");
+}
+
+/**
+ * Note for an action on one copy of a self-sent message: Proton stores it
+ * once, so its INBOX and Sent copies move or go together.
+ */
+function counterpartNote(copy: MailboxCopy | undefined, verb: string): string | undefined {
+  if (!copy) return undefined;
+  return `Note: this message was also in ${copy.folder} (UID ${copy.uid}). Proton stores it once, so it ${verb} there too.`;
 }
 
 /** A note on its own paragraph, or nothing. */
@@ -639,14 +648,41 @@ function acrossFoldersDryRunHint(acrossFolders: boolean, scannedFolders?: string
 
 function formatThreadResult(result: ThreadOpResult, verb: string, destination?: string): string {
   const lines = [
-    `${verb} ${result.total} message(s) across ${result.perFolder.length} folder(s)${destination ? ` (destination: ${destination})` : ""}:`,
+    `${verb} ${plural(result.total, "message")} across ${plural(result.perFolder.length, "folder")}${destination ? ` (destination: ${destination})` : ""}:`,
   ];
   for (const p of result.perFolder) {
     const notFoundStr = p.notFound.length > 0 ? `, ${p.notFound.length} notFound` : "";
     const errStr = p.error ? `, error: ${p.error}` : "";
     lines.push(`  ${p.folder}: ${p.affected} affected${notFoundStr}${errStr}`);
   }
+  if (result.alsoAffected.length > 0) {
+    lines.push(`Also affected, because Proton stores each message once: ${formatCopies(result.alsoAffected)}.`);
+  }
   return lines.join("\n");
+}
+
+/** "Sent UID 19, INBOX UID 27". */
+function formatCopies(copies: MailboxCopy[]): string {
+  return copies.map((c) => `${c.folder} UID ${c.uid}`).join(", ");
+}
+
+/**
+ * A thread dry-run: one row per message with the copy that will be acted on,
+ * its date and subject, and its other mailbox copies, which change too.
+ */
+function formatThreadPreview(members: ThreadMember[], headline: string, acrossFolders: boolean): string {
+  const shown = members.slice(0, 50);
+  const lines = [`[Dry-run] ${headline}`];
+  for (const m of shown) {
+    const others = (m.copies ?? []).filter((c) => !/^all mail$/i.test(c.folder));
+    const also = others.length ? ` (also in ${formatCopies(others)})` : "";
+    lines.push(`  ${m.folder} UID ${m.uid} | ${m.date} | ${m.subject || "(no subject)"}${also}`);
+  }
+  if (members.length > shown.length) lines.push(`  …and ${members.length - shown.length} more`);
+  if (members.some((m) => (m.copies ?? []).some((c) => !/^all mail$/i.test(c.folder)))) {
+    lines.push('Copies listed as "also in" change too: Proton stores each message once.');
+  }
+  return lines.join("\n") + acrossFoldersDryRunHint(acrossFolders, [...new Set(members.map((m) => m.folder))]);
 }
 
 // ─── Rate Limiter ───────────────────────────────────────────────────────────
@@ -2075,6 +2111,7 @@ function registerTools(server: McpServer): void {
         debugLog(`[Tool] Executing tool: move_message (uid=${uid}, ${folder} → ${destination})`);
 
         try {
+          const counterpart = await imapService.findCounterpartCopy(folder, uid);
           const result = await imapService.moveMessage(folder, uid, destination);
           if (!result.success) {
             return {
@@ -2092,7 +2129,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Message UID ${uid} moved from ${folder} to ${destination}.${newUidInfo}${noteLine(labelSourceMoveNote(folder))}`,
+                text: `Message UID ${uid} moved from ${folder} to ${destination}.${newUidInfo}${noteLine(labelSourceMoveNote(folder))}${noteLine(counterpartNote(counterpart, "has left"))}`,
               },
             ],
           };
@@ -2133,6 +2170,7 @@ function registerTools(server: McpServer): void {
             return permanentDeleteRefusal("delete_message");
           }
           if (permanent) {
+            const counterpart = await imapService.findCounterpartCopy(folder, uid);
             const success = await imapService.deleteMessage(folder, uid);
             if (!success) {
               return {
@@ -2146,7 +2184,12 @@ function registerTools(server: McpServer): void {
               };
             }
             return {
-              content: [{ type: "text" as const, text: `Message UID ${uid} permanently deleted from ${folder}.` }],
+              content: [
+                {
+                  type: "text" as const,
+                  text: `Message UID ${uid} permanently deleted from ${folder}.${noteLine(counterpartNote(counterpart, "is gone"))}`,
+                },
+              ],
             };
           } else {
             const special = await imapService.getSpecialFolders();
@@ -2165,6 +2208,7 @@ function registerTools(server: McpServer): void {
                 isError: true,
               };
             }
+            const counterpart = await imapService.findCounterpartCopy(folder, uid);
             const result = await imapService.moveMessage(folder, uid, trashFolder);
             if (!result.success) {
               return {
@@ -2182,7 +2226,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `Message UID ${uid} moved from ${folder} to ${trashFolder}.${newUidInfo}`,
+                  text: `Message UID ${uid} moved from ${folder} to ${trashFolder}.${newUidInfo}${noteLine(counterpartNote(counterpart, "has left"))}`,
                 },
               ],
             };
@@ -2344,14 +2388,12 @@ function registerTools(server: McpServer): void {
         const scopeFolder = messageId ? undefined : folder;
         const formatted = messages
           .map((m) => {
-            const extra = m as { folder?: string; mailboxCopies?: number; otherFolders?: string[] };
+            const extra = m as Partial<ThreadMember>;
             const rowFolder = extra.folder ?? scopeFolder;
-            const flags = m.flags.length > 0 ? ` [${m.flags.join(", ")}]` : "";
+            const shownFlags = m.flags.filter((f) => f !== "\\Recent");
+            const flags = shownFlags.length > 0 ? ` [${shownFlags.join(", ")}]` : "";
             const folderTag = rowFolder ? ` @${rowFolder}` : "";
-            const copies =
-              extra.mailboxCopies && extra.mailboxCopies > 1
-                ? ` (also in: ${(extra.otherFolders ?? []).join(", ")})`
-                : "";
+            const copies = extra.copies?.length ? ` (also in: ${formatCopies(extra.copies)})` : "";
             return `UID ${m.uid}${folderTag} | ${m.date} | From: ${m.from} | ${m.subject}${flags}${copies}`;
           })
           .join("\n");
@@ -3508,25 +3550,12 @@ function registerTools(server: McpServer): void {
           if (dryRun) {
             // Preview against the same folder scope the live op would use so dryRun ≡ real run.
             const members = await imapService.previewThread(messageId, acrossFolders);
-            const byFolder = new Map<string, number[]>();
-            for (const m of members) {
-              const f = (m as { folder?: string }).folder ?? "INBOX";
-              const arr = byFolder.get(f) ?? [];
-              arr.push(m.uid);
-              byFolder.set(f, arr);
-            }
-            const lines = [`[Dry-run] Would move ${members.length} message(s) to ${destination}:`];
-            for (const [folder, uids] of byFolder.entries()) {
-              lines.push(`  ${folder}: ${uids.length} UID(s) — ${uids.slice(0, 20).join(", ")}`);
-            }
-            return {
-              content: [
-                {
-                  type: "text" as const,
-                  text: lines.join("\n") + acrossFoldersDryRunHint(acrossFolders, [...byFolder.keys()]),
-                },
-              ],
-            };
+            const text = formatThreadPreview(
+              members,
+              `Would move ${plural(members.length, "message")} to ${destination}:`,
+              acrossFolders,
+            );
+            return { content: [{ type: "text" as const, text }] };
           }
           const result = await imapService.moveThread(messageId, destination, acrossFolders);
           return { content: [{ type: "text" as const, text: formatThreadResult(result, "Moved", destination) }] };
@@ -3589,23 +3618,12 @@ function registerTools(server: McpServer): void {
         try {
           if (dryRun) {
             const members = await imapService.previewThread(messageId, acrossFolders);
-            const lines = [`[Dry-run] Would ${permanent ? "expunge" : "move to Trash"} ${members.length} message(s):`];
-            const byFolder = new Map<string, number[]>();
-            for (const m of members) {
-              const f = (m as { folder?: string }).folder ?? "INBOX";
-              (byFolder.get(f) ?? byFolder.set(f, []).get(f)!).push(m.uid);
-            }
-            for (const [folder, uids] of byFolder.entries()) {
-              lines.push(`  ${folder}: ${uids.length} UID(s) — ${uids.slice(0, 20).join(", ")}`);
-            }
-            return {
-              content: [
-                {
-                  type: "text" as const,
-                  text: lines.join("\n") + acrossFoldersDryRunHint(acrossFolders, [...byFolder.keys()]),
-                },
-              ],
-            };
+            const text = formatThreadPreview(
+              members,
+              `Would ${permanent ? "permanently expunge" : "move to Trash"} ${plural(members.length, "message")}:`,
+              acrossFolders,
+            );
+            return { content: [{ type: "text" as const, text }] };
           }
           const result = await imapService.deleteThread(messageId, permanent, acrossFolders);
           return {
@@ -3694,15 +3712,12 @@ function registerTools(server: McpServer): void {
         try {
           if (dryRun) {
             const members = await imapService.previewThread(messageId, acrossFolders);
-            const scannedFolders = [...new Set(members.map((m) => (m as { folder?: string }).folder ?? "INBOX"))];
-            return {
-              content: [
-                {
-                  type: "text" as const,
-                  text: `[Dry-run] Would update flags on ${members.length} message(s). Add: [${flagsToAdd.join(", ")}], Remove: [${flagsToRemove.join(", ")}].${acrossFoldersDryRunHint(acrossFolders, scannedFolders)}`,
-                },
-              ],
-            };
+            const text = formatThreadPreview(
+              members,
+              `Would update flags on ${plural(members.length, "message")} (add: [${flagsToAdd.join(", ")}], remove: [${flagsToRemove.join(", ")}]):`,
+              acrossFolders,
+            );
+            return { content: [{ type: "text" as const, text }] };
           }
           const result = await imapService.flagThread(messageId, flagsToAdd, flagsToRemove, acrossFolders);
           return { content: [{ type: "text" as const, text: formatThreadResult(result, "Updated flags on") }] };

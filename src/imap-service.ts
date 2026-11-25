@@ -246,9 +246,44 @@ export interface PerFolderResult {
   error?: string;
 }
 
+/** One mailbox copy of a message: Proton shows a message once per folder or label it carries. */
+export interface MailboxCopy {
+  folder: string;
+  uid: number;
+}
+
+/** A thread member with every mailbox copy of it, not just the one acted on. */
+export type ThreadMember = MessageSummary & {
+  folder: string;
+  /** Total mailbox copies found, this row included. */
+  mailboxCopies?: number;
+  /** The other copies, one per folder and UID. */
+  copies?: MailboxCopy[];
+  /** Folders of `copies`, without duplicates. */
+  otherFolders?: string[];
+};
+
 export interface ThreadOpResult {
   perFolder: PerFolderResult[];
   total: number;
+  /**
+   * Copies in real folders other than the ones acted on. Proton stores each
+   * message once, so acting on one copy affects these too (e.g. the Sent copy
+   * of a message you sent yourself). All Mail is left out: it holds everything.
+   */
+  alsoAffected: MailboxCopy[];
+}
+
+/** Mailboxes that only show messages stored elsewhere: never a message's real folder. */
+function isViewMailbox(mb: { path: string; specialUse?: string }): boolean {
+  const use = (mb.specialUse ?? "").toLowerCase();
+  return (
+    use === "\\all" ||
+    use === "\\flagged" ||
+    use === "\\trash" ||
+    /^(all mail|starred|trash)$/i.test(mb.path) ||
+    /^labels\//i.test(mb.path)
+  );
 }
 
 function formatAddress(addr?: MessageAddressObject[]): string {
@@ -1325,6 +1360,49 @@ export class ImapService {
   /**
    * Move a message to a different folder.
    */
+  /**
+   * For a message in INBOX or Sent, its copy in the other one, if any.
+   *
+   * Mail you send yourself is one Proton message shown in both INBOX and
+   * Sent. Moving or deleting either copy takes it out of both, which the QA
+   * audit (2026-11-25, pain point 2) found happening silently. Looked up
+   * before acting, on its own connection, so the caller can say so.
+   */
+  async findCounterpartCopy(folder: string, uid: number): Promise<MailboxCopy | undefined> {
+    let sent: string;
+    try {
+      sent = (await this.getSpecialFolders()).sent ?? "Sent";
+    } catch {
+      return undefined; // Advisory only: the action itself reports connection problems.
+    }
+    const other = folder.toUpperCase() === "INBOX" ? sent : folder === sent ? "INBOX" : undefined;
+    if (!other) return undefined;
+    const client = this.createClient();
+    try {
+      await client.connect();
+      let messageId: string | undefined;
+      const lock = await this.lockFolder(client, folder);
+      try {
+        const msg = await client.fetchOne(String(uid), { uid: true, envelope: true }, { uid: true });
+        messageId = msg ? msg.envelope?.messageId : undefined;
+      } finally {
+        lock.release();
+      }
+      if (!messageId) return undefined;
+      const otherLock = await this.lockFolder(client, other);
+      try {
+        const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+        return found && found.length ? { folder: other, uid: found[found.length - 1] } : undefined;
+      } finally {
+        otherLock.release();
+      }
+    } catch {
+      return undefined; // Advisory only; never block the move on it.
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
   async moveMessage(folder: string, uid: number, destination: string): Promise<MoveResult> {
     validateFolderPath(folder);
     validateFolderPath(destination);
@@ -1775,11 +1853,11 @@ export class ImapService {
     messageId: string,
     limit: number,
     folders: readonly string[] = DEFAULT_THREAD_FOLDERS,
-  ): Promise<MessageSummary[]> {
+  ): Promise<ThreadMember[]> {
     for (const folder of folders) validateFolderPath(folder);
     this.log(`[IMAP] Getting thread by Message-ID ${messageId} across ${folders.join(", ")}`);
     const client = this.createClient();
-    let threadRows: (MessageSummary & { folder: string; mailboxCopies?: number; otherFolders?: string[] })[] = [];
+    let threadRows: ThreadMember[] = [];
     try {
       await client.connect();
 
@@ -1841,7 +1919,7 @@ export class ImapService {
       }
 
       // Step 4: fetch envelopes per-folder and merge.
-      const merged: (MessageSummary & { folder: string })[] = [];
+      const merged: ThreadMember[] = [];
       for (const [folder, uids] of perFolder.entries()) {
         const lock = await this.lockFolder(client, folder);
         try {
@@ -1858,34 +1936,7 @@ export class ImapService {
       // messages, not mailbox copies. Prefer the non-"All Mail" copy as the
       // canonical row; surface the alternate folders via mailboxCopies/otherFolders
       // so the caller still sees the cross-namespace state.
-      const byMsgId = new Map<string, (MessageSummary & { folder: string; otherFolders?: string[] })[]>();
-      const noMsgId: (MessageSummary & { folder: string })[] = [];
-      for (const row of merged) {
-        const id = row.messageId;
-        if (!id) {
-          noMsgId.push(row);
-          continue;
-        }
-        const list = byMsgId.get(id) ?? [];
-        list.push(row);
-        byMsgId.set(id, list);
-      }
-      const deduped: (MessageSummary & { folder: string; mailboxCopies?: number; otherFolders?: string[] })[] = [];
-      for (const rows of byMsgId.values()) {
-        // Stable preference: non-"All Mail" first, then by UID for determinism.
-        rows.sort((a, b) => {
-          const aAll = /^all mail$/i.test(a.folder) ? 1 : 0;
-          const bAll = /^all mail$/i.test(b.folder) ? 1 : 0;
-          if (aAll !== bAll) return aAll - bAll;
-          return a.uid - b.uid;
-        });
-        const [primary, ...rest] = rows;
-        deduped.push({
-          ...primary,
-          mailboxCopies: rows.length,
-          otherFolders: rest.map((r) => r.folder),
-        });
-      }
+      const { deduped, noMsgId } = ImapService.mergeThreadCopies(merged, seedFolder);
       const result = [...deduped, ...noMsgId];
       result.sort((a, b) => {
         const da = a.date ? new Date(a.date).getTime() : 0;
@@ -1905,6 +1956,53 @@ export class ImapService {
     // same reroute the thread-mutation ops use; it opens a short-lived connection
     // only when orphans are actually present, and is a no-op otherwise.
     return await this.rerouteAllMailOrphans(threadRows);
+  }
+
+  /**
+   * Collapse mailbox copies of the same message (same Message-ID) into one
+   * row per message. The row keeps the copy that stands for the message —
+   * the seed's folder, then INBOX, then another real folder, then All Mail —
+   * and lists every other copy with its folder and UID, once each. (Lowest
+   * UID used to decide, which made a self-sent thread's Sent copies stand in
+   * for its INBOX ones and dropped the other copies' UIDs.)
+   */
+  static mergeThreadCopies(
+    rows: ThreadMember[],
+    seedFolder: string,
+  ): { deduped: ThreadMember[]; noMsgId: ThreadMember[] } {
+    const byMsgId = new Map<string, ThreadMember[]>();
+    const noMsgId: ThreadMember[] = [];
+    for (const row of rows) {
+      if (!row.messageId) {
+        noMsgId.push(row);
+        continue;
+      }
+      const list = byMsgId.get(row.messageId) ?? [];
+      list.push(row);
+      byMsgId.set(row.messageId, list);
+    }
+    const rank = (folder: string) =>
+      folder === seedFolder ? 0 : folder.toUpperCase() === "INBOX" ? 1 : /^all mail$/i.test(folder) ? 3 : 2;
+    const deduped: ThreadMember[] = [];
+    for (const group of byMsgId.values()) {
+      group.sort((a, b) => rank(a.folder) - rank(b.folder) || a.uid - b.uid);
+      const [primary, ...rest] = group;
+      const seen = new Set<string>([`${primary.folder}#${primary.uid}`]);
+      const copies: MailboxCopy[] = [];
+      for (const r of rest) {
+        const key = `${r.folder}#${r.uid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        copies.push({ folder: r.folder, uid: r.uid });
+      }
+      deduped.push({
+        ...primary,
+        mailboxCopies: copies.length + 1,
+        copies,
+        otherFolders: [...new Set(copies.map((c) => c.folder))],
+      });
+    }
+    return { deduped, noMsgId };
   }
 
   private async fetchThreadSeed(client: ImapFlow, uid: number, folder: string): Promise<FetchMessageObject> {
@@ -2802,7 +2900,7 @@ export class ImapService {
    * acrossFolders=true walks DEFAULT_THREAD_FOLDERS; acrossFolders=false
    * scopes to the seed message's folder via firstFolderForMessageId.
    */
-  async previewThread(messageId: string, acrossFolders: boolean): Promise<MessageSummary[]> {
+  async previewThread(messageId: string, acrossFolders: boolean): Promise<ThreadMember[]> {
     const folders = acrossFolders ? undefined : await this.firstFolderForMessageId(messageId);
     const members = await this.getThreadByMessageId(messageId, 1000, folders);
     // Reroute All Mail-only orphans regardless of acrossFolders. The original
@@ -2870,11 +2968,9 @@ export class ImapService {
       // All Mail (virtual), and Trash (a delete against Trash means "expunge
       // from Trash" — which is what the caller would have explicitly asked
       // for if that's what they wanted).
-      const candidates = mailboxes
-        .map((mb) => mb.path)
-        .filter((p) => !/^all mail$/i.test(p))
-        .filter((p) => !/^trash$/i.test(p))
-        .filter((p) => !/^labels\//i.test(p));
+      // Starred (\\Flagged) is a view too: picking it made get_thread report
+      // "@Starred" as a message's storage folder (QA 2026-11-25).
+      const candidates = mailboxes.filter((mb) => !isViewMailbox(mb)).map((mb) => mb.path);
 
       for (const orphan of orphans) {
         const mid = orphan.messageId!;
@@ -3028,7 +3124,17 @@ export class ImapService {
         });
       }
     }
-    return { perFolder, total };
+    // Every copy outside the folders acted on: Proton applies the change to
+    // the message, so these change too. All Mail always holds a copy, so it
+    // says nothing.
+    const actedOn = new Set(messageIdsByFolder.keys());
+    const alsoAffected: MailboxCopy[] = [];
+    for (const m of members as ThreadMember[]) {
+      for (const c of m.copies ?? []) {
+        if (!actedOn.has(c.folder) && !/^all mail$/i.test(c.folder)) alsoAffected.push(c);
+      }
+    }
+    return { perFolder, total, alsoAffected };
   }
 
   private async firstFolderForMessageId(messageId: string): Promise<string[] | undefined> {
