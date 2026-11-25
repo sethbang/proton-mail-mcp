@@ -3614,6 +3614,7 @@ describe("ImapService", () => {
       const service = makeService();
       const result = await service.deleteFolder("Folders/Archive");
       expect(result).toEqual({
+        path: "Folders/Archive",
         children: [],
         counts: [{ path: "Folders/Archive", messages: 7 }],
         messageCount: 7,
@@ -5004,5 +5005,28 @@ describe("ImapService threads with same-Message-ID copies", () => {
     mockStatus.mockResolvedValueOnce({ messages: 5 }); // destination exists
     const result = await makeService().bulkMove("All Mail", [1, 2, 9], "Archive");
     expect(result).toMatchObject({ moved: 0, notFound: [9], failed: [1, 2] });
+  });
+});
+
+describe("rename/delete_folder accept bare names (QA 2026-11-26)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("resolves a bare folder name and keeps a bare new name in the same namespace", async () => {
+    mockList.mockResolvedValue([{ path: "Folders/FBL Probe" }, { path: "Labels/Work" }]);
+    mockMailboxRename.mockResolvedValueOnce(undefined);
+    const result = await makeService().renameFolder("FBL Probe", "FBL Renamed");
+    expect(mockMailboxRename).toHaveBeenCalledWith("Folders/FBL Probe", "Folders/FBL Renamed");
+    expect(result).toEqual({ from: "Folders/FBL Probe", to: "Folders/FBL Renamed" });
+  });
+
+  it("deletes a label given by bare name and reports it as a label", async () => {
+    mockList.mockResolvedValue([{ path: "Labels/Work" }]);
+    mockStatus.mockResolvedValue({ messages: 0 });
+    mockMailboxDelete.mockResolvedValueOnce(undefined);
+    const result = await makeService().deleteFolder("work");
+    expect(mockMailboxDelete).toHaveBeenCalledWith("Labels/Work");
+    expect(result).toMatchObject({ path: "Labels/Work", isLabel: true });
   });
 });

@@ -341,12 +341,12 @@ function noteLine(note: string | undefined): string {
 }
 
 /** The refusal every permanent-delete tool returns without `confirm: true`. */
-function permanentDeleteRefusal(tool: string) {
+function permanentDeleteRefusal(tool: string, hasDryRun = true) {
   return {
     content: [
       {
         type: "text" as const,
-        text: `Refusing to permanently expunge without confirmation. With \`permanent: true\`, ${tool} deletes with no Trash to recover from. Re-run with \`confirm: true\` to proceed, use \`dryRun: true\` first to preview, or drop \`permanent\` to move to Trash instead.`,
+        text: `Refusing to permanently expunge without confirmation. With \`permanent: true\`, ${tool} deletes with no Trash to recover from. Re-run with \`confirm: true\` to proceed${hasDryRun ? ", use `dryRun: true` first to preview" : ""}, or drop \`permanent\` to move to Trash instead.`,
       },
     ],
     isError: true,
@@ -1896,7 +1896,7 @@ function registerTools(server: McpServer): void {
             // as move destinations. They are easily mistaken for empty
             // mailboxes; the explicit annotation closes that footgun.
             const use = f.noSelect ? " (namespace — not a mailbox)" : f.specialUse ? ` (${f.specialUse})` : "";
-            return `${f.path}${use} — ${f.messages} messages, ${f.unseen} unread`;
+            return `${f.path}${use} — ${plural(f.messages, "message")}, ${f.unseen} unread`;
           })
           .join("\n");
 
@@ -2064,6 +2064,8 @@ function registerTools(server: McpServer): void {
         const parts: string[] = [`Subject: ${msg.subject}`, `From: ${msg.from}`, `To: ${msg.to}`];
         // No blank line where there's no CC (QA cosmetic).
         if (msg.cc) parts.push(`CC: ${msg.cc}`);
+        // Drafts keep their Bcc; show it (QA 2026-11-26: only send_draft's dry run did).
+        if (msg.bcc) parts.push(`BCC: ${msg.bcc}`);
         const shownFlags = msg.flags.filter((f) => f !== "\\Recent");
         parts.push(`Date: ${msg.date}`, `Message-ID: ${msg.messageId}`, `Flags: ${shownFlags.join(", ") || "none"}`);
         if (showLabels) {
@@ -2495,7 +2497,7 @@ function registerTools(server: McpServer): void {
 
         try {
           if (permanentDeleteNeedsConfirm({ permanent, confirm })) {
-            return permanentDeleteRefusal("delete_message");
+            return permanentDeleteRefusal("delete_message", false);
           }
           const target = await realCopy(folder, uid);
           ({ folder, uid } = target);
@@ -2775,7 +2777,7 @@ function registerTools(server: McpServer): void {
           }
           const verb = dryRun ? "[Dry-run] Would mark" : "Marked";
           return {
-            content: [{ type: "text" as const, text: `${verb} ${count} messages as read in ${folder}.` }],
+            content: [{ type: "text" as const, text: `${verb} ${plural(count, "message")} as read in ${folder}.` }],
           };
         } catch (error) {
           console.error(`[Error] Failed to mark all read: ${error instanceof Error ? error.message : String(error)}`);
@@ -3468,8 +3470,9 @@ function registerTools(server: McpServer): void {
       async ({ from, to }) => {
         debugLog(`[Tool] Executing tool: rename_folder (${from} → ${to})`);
         try {
-          await imapService.renameFolder(from, to);
-          return { content: [{ type: "text" as const, text: `Folder renamed: ${from} → ${to}.` }] };
+          const renamed = await imapService.renameFolder(from, to);
+          const kind = /^labels\//i.test(renamed.from) ? "Label" : "Folder";
+          return { content: [{ type: "text" as const, text: `${kind} renamed: ${renamed.from} → ${renamed.to}.` }] };
         } catch (error) {
           console.error(`[Error] rename_folder failed: ${error instanceof Error ? error.message : String(error)}`);
           return {
@@ -3544,7 +3547,14 @@ function registerTools(server: McpServer): void {
                   ? ` The label was removed from ${plural(result.messageCount, "message")}; the messages themselves are unchanged.`
                   : ` Its ${plural(result.messageCount, "message")} were not deleted, but are now in no folder: find them in All Mail.`
                 : "";
-          return { content: [{ type: "text" as const, text: `Folder ${path} deleted.${relocation}${cascade}` }] };
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `${result.isLabel ? "Label" : "Folder"} ${result.path} deleted.${relocation}${cascade}`,
+              },
+            ],
+          };
         } catch (error) {
           console.error(`[Error] delete_folder failed: ${error instanceof Error ? error.message : String(error)}`);
           return {

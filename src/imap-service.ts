@@ -142,6 +142,8 @@ export interface MessageDetail {
   from: string;
   to: string;
   cc: string;
+  /** Set on drafts and on mail the account sent; empty on received mail. */
+  bcc: string;
   date: string;
   messageId: string;
   flags: string[];
@@ -305,6 +307,8 @@ export type ThreadMember = MessageSummary & {
 };
 
 export interface DeleteFolderResult {
+  /** The path deleted (a bare name resolves to it). */
+  path: string;
   /** Nested mailboxes deleted along with the folder. */
   children: string[];
   /** Messages in the folder and in each child, where STATUS answered. */
@@ -586,6 +590,28 @@ export class ImapService {
       }
     }
     return paths;
+  }
+
+  /**
+   * A bare folder or label name ("Work") as its Folders/ or Labels/ path, so
+   * rename_folder and delete_folder accept names like the other tools (QA
+   * 2026-11-26). Namespaced paths pass through; ambiguity or a miss is left
+   * to the namespace check, with suggestions.
+   */
+  private async namespacedPath(path: string): Promise<string> {
+    if (/^(Folders|Labels)\//i.test(path)) return path;
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const entries = (await ImapService.listEntries(client)).filter((m) => /^(Folders|Labels)\//i.test(m.path));
+      const res = resolveMailboxName(path, entries, "any");
+      if (res.path) return res.path;
+      throw new Error(
+        `"${path}" isn't a folder or label: rename_folder and delete_folder are restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes such as INBOX.${didYouMean(res.suggestions)}`,
+      );
+    } finally {
+      await client.logout().catch(() => {});
+    }
   }
 
   /**
@@ -1022,6 +1048,7 @@ export class ImapService {
           from: formatAddress(msg.envelope?.from),
           to: formatAddress(msg.envelope?.to),
           cc: formatAddress(msg.envelope?.cc),
+          bcc: formatAddress(msg.envelope?.bcc),
           date: msg.envelope?.date?.toISOString() || "",
           messageId: msg.envelope?.messageId || "",
           flags: msg.flags ? [...msg.flags] : [],
@@ -2864,9 +2891,20 @@ export class ImapService {
     return this.createMailboxRaw(path, "label");
   }
 
-  async renameFolder(from: string, to: string): Promise<void> {
+  async renameFolder(from: string, to: string): Promise<{ from: string; to: string }> {
     validateFolderPath(from);
     validateFolderPath(to);
+    from = await this.namespacedPath(from);
+    // A bare new name stays in the source's namespace: "Work" -> Folders/Work.
+    // A system mailbox name is refused rather than shadowed under Folders/.
+    if (!/^(Folders|Labels)\//i.test(to)) {
+      if (/^(inbox|sent|drafts|trash|spam|junk|archive|all mail|starred)$/i.test(to.trim())) {
+        throw new Error(
+          `rename_folder is restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes (to: "${to}").`,
+        );
+      }
+      to = `${from.split("/")[0]}/${to}`;
+    }
     // Mirror deleteFolder's namespace + segment guards on BOTH ends. Without
     // this, `rename_folder(from: "INBOX", to: "Folders/Hacked")` succeeded —
     // Proton accepts the rename and relocates the contents, leaving INBOX
@@ -2915,6 +2953,7 @@ export class ImapService {
       await client.connect();
       try {
         await client.mailboxRename(from, to);
+        return { from, to };
       } catch (err) {
         if (isMailboxMissingError(err)) {
           throw new Error(`Folder not found: ${from}`);
@@ -2966,6 +3005,7 @@ export class ImapService {
     options: { dryRun?: boolean; moveContentsTo?: string } = {},
   ): Promise<DeleteFolderResult> {
     validateFolderPath(path);
+    path = await this.namespacedPath(path);
     const isLabel = /^Labels\//i.test(path);
     if (!/^(Folders|Labels)\//i.test(path)) {
       throw new Error(
@@ -3027,7 +3067,7 @@ export class ImapService {
         }
       }
       const messageCount = counts.length ? counts.reduce((n, c) => n + c.messages, 0) : undefined;
-      if (dryRun) return { children, counts, messageCount, isLabel, moved: 0, dryRun: true };
+      if (dryRun) return { path, children, counts, messageCount, isLabel, moved: 0, dryRun: true };
 
       // Optionally rescue the mail first, so it lands somewhere visible
       // rather than only in All Mail.
@@ -3069,7 +3109,7 @@ export class ImapService {
         }
         throw err;
       }
-      return { children, counts, messageCount, isLabel, moved, dryRun: false };
+      return { path, children, counts, messageCount, isLabel, moved, dryRun: false };
     } finally {
       await client.logout().catch(() => {});
     }
