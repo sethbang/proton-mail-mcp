@@ -54,6 +54,9 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - The server opens its MCP channel before verifying SMTP.
 - Dry runs list Bcc addresses consistently, say SMTP wasn't checked, and report validation errors as "Dry run stopped"; an empty bulk `match` gets its own error.
 - Replies and forwards read up to 500,000 characters of the original and say when they cut it or left embedded images out.
+- **Mail in no folder** (only in All Mail, as 1.x's deletes left it) can be moved and deleted: it's filed straight into the destination by copying it from All Mail and checking it arrived. Bulk moves and deletes from All Mail or Starred act per message, and their dry runs predict the live run.
+- **`reply_all_email`** keeps an extra `cc` in Cc. Replies carry the original's full References chain. Drafted replies keep their thread: `send_draft` takes `threadWith`, because Bridge drops a saved draft's threading headers.
+- A failed send names the draft Bridge kept in Drafts; the verified Sent copy is marked read; replies to no-reply addresses say so; `flag_thread` and `bulk_update_flags` report every message where a flag change didn't stick; `send_email`'s dry run checks and lists attachments.
 - Markdown keeps strike-through and task checkboxes; a remote image becomes its alt text; send results say what sanitizing changed.
 - `rename_folder` and `delete_folder` accept bare names; `read_message` shows Bcc on drafts; bulk results list the UIDs they changed; cursors are tied to their folder and search; `since` after `before` and overlapping flag lists are refused; `fromName` rejects control characters; `save_draft` accepts a draft without a body.
 - Quote and forward headers use mail-style dates; one separator on HTML forwards; no blank lines from newsletter layouts; no empty `<img />` after sanitizing; `addr <addr>` printed once.

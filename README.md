@@ -226,6 +226,7 @@ Send a draft from the Drafts folder, then remove it from Drafts. It goes to the 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `uid` | Yes | UID of the draft in the Drafts folder (`save_draft` returns it) |
+| `threadWith` | No | For a reply: `{folder, uid}` of the message it answers. Bridge drops a saved draft's threading headers, so they're rebuilt from this message; a `saveAsDraft` result gives the exact value |
 | `dryRun` | No | Show the recipients and subject without sending (default: `false`) |
 
 ### Reading

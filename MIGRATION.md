@@ -69,6 +69,9 @@ Every tool still exists under the same name, and existing arguments keep their n
 | A move or delete given an All Mail or Starred UID | Acted on the same message in its real folder (and says so), or refused with a reason. Bridge refuses moves out of those views. | Nothing to do. |
 | `list_messages` / `search_messages` with a cursor from another folder or search | Refused. | Use the cursor with the listing it came from. |
 | `since` later than `before` | Refused ("swap them"). | Swap them. |
+| `reply_all_email` with extra `cc` | The extra Cc always stays in Cc; To is chosen only from the original's participants (an extra Cc used to become To on a self-addressed original). | Nothing to do. |
+| `bulk_move` / `bulk_delete` from All Mail or Starred | Each message is acted on from its real folder, or filed straight into the destination if it's in no folder; at most 100 per call, and the dry run predicts the same. | Narrow large selections. |
+| `send_draft` on a draft without a subject | Refused (as `send_email` requires one). | Add a subject with `save_draft` (`replaceDraftUid`). |
 | The same flag in `flagsToAdd` and `flagsToRemove` | Refused. | Put it in one list. |
 | `list_messages` paging with `beforeUid` = smallest UID on the page | That skipped messages: Bridge's UID order isn't date order. `beforeUid` is now only a "UID below N" filter, or the paging key with `sortByUid: true`. | Pass the `cursor` value the previous page ended with. `search_messages` pages the same way. |
 | `move_message` / `bulk_move` / `move_thread` into `Labels/…` | Refused (Bridge only added the label, and the tool reported a move). | `update_message_labels` / `bulk_update_labels`. |
@@ -95,7 +98,7 @@ Folder arguments resolve `sent`, `spam`, `archive`, `all mail`, other case (`fol
 | Tool | New | What it does |
 |---|---|---|
 | `check_connection` | new tool | Diagnose the IMAP/SMTP connection and say which setting to change. |
-| `send_draft` | new tool | Send a draft from Drafts to its To/Cc/Bcc, then remove it. |
+| `send_draft` | new tool | Send a draft from Drafts to its To/Cc/Bcc, then remove it. For a reply, pass `threadWith: {folder, uid}` of the original: Bridge drops a saved draft's threading headers, and this restores them. |
 | `reply_email`, `reply_all_email`, `forward_email` | `saveAsDraft` | Save to Drafts for review instead of sending. |
 | `send_email`, `save_draft` | attachment `path` | Attach a file from `ALLOW_FILE_ATTACH_DIR` instead of passing base64. `save_draft` takes attachments now. |
 | `list_messages`, `search_messages` | `cursor` | Page in date order. Results also report the total. |
