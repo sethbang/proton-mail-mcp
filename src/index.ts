@@ -2926,14 +2926,14 @@ function registerTools(server: McpServer): void {
       {
         title: "Create folder",
         description:
-          'Create a new mailbox folder. Returns gracefully if the folder already exists. On Proton Mail, folders must be created under the "Folders/" namespace (e.g. "Folders/Receipts") — root-level paths are rejected by the server with an actionable error.',
+          'Create a new mailbox folder. Returns gracefully if the folder already exists. Proton folders live under "Folders/": a bare name like "Receipts" creates "Folders/Receipts".',
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         inputSchema: z.object({
           path: z
             .string()
             .min(1)
             .describe(
-              "Folder path to create. On Proton, prefix with 'Folders/' (e.g. 'Folders/Receipts', 'Folders/Newsletters/Politics').",
+              "Folder to create: a name ('Receipts') or path ('Folders/Receipts', 'Folders/Newsletters/Politics').",
             ),
         }),
       },
@@ -2961,14 +2961,15 @@ function registerTools(server: McpServer): void {
       {
         title: "Create label",
         description:
-          'Create a new Proton label. Pass the bare label name (e.g. "Important") — the tool prepends the "Labels/" namespace internally. Labels are non-exclusive tags: a message can carry many labels in addition to living in one folder. Apply or remove labels on messages with `update_message_labels`. Idempotent — succeeds silently if the label already exists.',
+          'Create a new Proton label. Pass the label name (e.g. "Important"); the tool puts it under "Labels/". If it exists in another case, the result gives its real name. Labels are non-exclusive tags: a message can carry many labels in addition to living in one folder. Apply or remove labels on messages with `update_message_labels`. Idempotent — succeeds silently if the label already exists.',
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         inputSchema: z.object({
           name: z
             .string()
             .min(1)
-            .refine((n) => !n.includes("/"), 'Label name must not contain "/" (pass a bare name, not a full path).')
-            .describe('Bare label name (e.g. "Important", "Work"). Do not include the "Labels/" prefix.'),
+            .describe(
+              'Label name (e.g. "Important"); a "Labels/" prefix is accepted and ignored. Labels can\'t be nested, so no other "/".',
+            ),
         }),
       },
       async ({ name }) => {
@@ -3072,7 +3073,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Update message labels",
         description:
-          'Add or remove Proton labels on a message. Labels live under the "Labels/" namespace and are additive — the message stays in its source folder while gaining or losing label tags. Pass full paths in `labelsToAdd` / `labelsToRemove` (e.g. ["Labels/Important", "Labels/Work"]).\n\nAdds are strict: copying to a missing label throws "Label not found" (create it first with `create_label`). Removes are idempotent: removing a label that doesn\'t apply, or doesn\'t exist as a mailbox, is a silent no-op.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. Pair the UID with the folder it came from; the same UID can refer to different messages elsewhere.',
+          'Add or remove Proton labels on a message. Labels live under the "Labels/" namespace and are additive — the message stays in its source folder while gaining or losing label tags. Name labels in `labelsToAdd` / `labelsToRemove` by name or path, any case (e.g. ["Important", "Labels/Work"]).\n\nAdds are strict: copying to a missing label throws "Label not found" (create it first with `create_label`). Removes are idempotent: removing a label that doesn\'t apply, or doesn\'t exist as a mailbox, is a silent no-op.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. Pair the UID with the folder it came from; the same UID can refer to different messages elsewhere.',
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("Message UID in the source folder"),
@@ -3082,25 +3083,15 @@ function registerTools(server: McpServer): void {
             .default("INBOX")
             .describe("Source folder containing the message (default: INBOX)"),
           labelsToAdd: z
-            .array(
-              z
-                .string()
-                .min(1)
-                .refine((l) => /^Labels\//.test(l), 'Label paths must start with "Labels/"'),
-            )
+            .array(z.string().min(1))
             .optional()
             .default([])
-            .describe('Full label paths to add (e.g. ["Labels/Important"])'),
+            .describe('Labels to add, by name or path (e.g. ["Important"] or ["Labels/Important"]); any case.'),
           labelsToRemove: z
-            .array(
-              z
-                .string()
-                .min(1)
-                .refine((l) => /^Labels\//.test(l), 'Label paths must start with "Labels/"'),
-            )
+            .array(z.string().min(1))
             .optional()
             .default([])
-            .describe('Full label paths to remove (e.g. ["Labels/Important"])'),
+            .describe('Labels to remove, by name or path (e.g. ["Important"] or ["Labels/Important"]).'),
         }),
       },
       async ({ uid, folder, labelsToAdd, labelsToRemove }) => {
@@ -3139,7 +3130,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Update labels (bulk)",
         description:
-          'Add or remove Proton labels on many messages in one operation. Provide EITHER `uids` OR `match` (XOR), plus at least one of `labelsToAdd` / `labelsToRemove`. Same label-path rules as `update_message_labels` (must start with "Labels/"). Supports `dryRun: true` for safe preview.',
+          "Add or remove Proton labels on many messages in one operation. Provide EITHER `uids` OR `match` (XOR), plus at least one of `labelsToAdd` / `labelsToRemove`. Labels are given by name or path, as in `update_message_labels`. Supports `dryRun: true` for safe preview.",
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         inputSchema: z.object({
           folder: z
@@ -3159,28 +3150,18 @@ function registerTools(server: McpServer): void {
             .optional()
             .describe("Search criteria selecting the messages to label. Mutually exclusive with `uids`."),
           labelsToAdd: z
-            .array(
-              z
-                .string()
-                .min(1)
-                .refine((l) => /^Labels\//.test(l), 'Label paths must start with "Labels/"'),
-            )
+            .array(z.string().min(1))
             .optional()
             .default([])
             .describe(
-              'Full label paths to add, each starting with `Labels/` (e.g. ["Labels/Work"]). Each label must already exist (create it with create_label). At least one of labelsToAdd/labelsToRemove must be non-empty.',
+              'Labels to add, by name or path (e.g. ["Work"] or ["Labels/Work"]); any case. Each label must already exist (create it with create_label). At least one of labelsToAdd/labelsToRemove must be non-empty.',
             ),
           labelsToRemove: z
-            .array(
-              z
-                .string()
-                .min(1)
-                .refine((l) => /^Labels\//.test(l), 'Label paths must start with "Labels/"'),
-            )
+            .array(z.string().min(1))
             .optional()
             .default([])
             .describe(
-              'Full label paths to remove (e.g. ["Labels/Work"]). Removing a label a message does not carry is a silent no-op.',
+              'Labels to remove, by name or path (e.g. ["Work"] or ["Labels/Work"]). Removing a label a message does not carry is a silent no-op.',
             ),
           dryRun: z
             .boolean()

@@ -3178,10 +3178,10 @@ describe("ImapService", () => {
       expect(mockMessageCopy).not.toHaveBeenCalled();
     });
 
-    it("rejects label paths that do not start with 'Labels/'", async () => {
+    it("refuses a folder path as a label", async () => {
       const service = makeService();
-      await expect(service.bulkUpdateLabels("INBOX", [1], ["NotALabel"], [])).rejects.toThrow(
-        /must start with "Labels\/"/,
+      await expect(service.bulkUpdateLabels("INBOX", [1], ["Folders/Receipts"], [])).rejects.toThrow(
+        /is a folder, not a label/,
       );
     });
 
@@ -3319,8 +3319,9 @@ describe("ImapService", () => {
       mockMailboxCreate.mockResolvedValue({ path: "Receipts", created: true });
       const service = makeService();
       const result = await service.createFolder("Receipts");
-      expect(result).toEqual({ created: true, path: "Receipts" });
-      expect(mockMailboxCreate).toHaveBeenCalledWith("Receipts");
+      // A bare name is a folder under Folders/ (QA 2026-11-25 pain 7).
+      expect(result).toEqual({ created: true, path: "Folders/Receipts" });
+      expect(mockMailboxCreate).toHaveBeenCalledWith("Folders/Receipts");
     });
 
     it("returns alreadyExists:true when imapflow reports the folder exists", async () => {
@@ -3329,17 +3330,7 @@ describe("ImapService", () => {
       );
       const service = makeService();
       const result = await service.createFolder("Existing");
-      expect(result).toEqual({ created: false, alreadyExists: true, path: "Existing" });
-    });
-
-    it("translates root-namespace failures into a Proton-specific hint", async () => {
-      mockMailboxCreate.mockRejectedValue(new Error("Command failed"));
-      // status() probe must report 'mailbox missing' so the namespace hint path is hit.
-      mockStatus.mockRejectedValue(Object.assign(new Error("nope"), { mailboxMissing: true }));
-      const service = makeService();
-      await expect(service.createFolder("Receipts")).rejects.toThrow(
-        /folders must be created under the "Folders\/" namespace.*Folders\/Receipts/,
-      );
+      expect(result).toEqual({ created: false, alreadyExists: true, path: "Folders/Existing" });
     });
 
     it("wraps an opaque failure (no collision in list) into an actionable message that still surfaces the cause", async () => {
@@ -3656,13 +3647,10 @@ describe("ImapService", () => {
       expect(mockMessageDelete).not.toHaveBeenCalled();
     });
 
-    it("rejects label paths that don't start with Labels/", async () => {
+    it("refuses a folder path as a label", async () => {
       const service = makeService();
-      await expect(service.updateLabels("INBOX", 7, ["Important"], [])).rejects.toThrow(
-        /Label paths must start with "Labels\/"/,
-      );
       await expect(service.updateLabels("INBOX", 7, [], ["Folders/Receipts"])).rejects.toThrow(
-        /Label paths must start with "Labels\/"/,
+        /is a folder, not a label/,
       );
     });
 
@@ -4707,5 +4695,65 @@ describe("ImapService thread copies", () => {
     mockMessageMove.mockResolvedValueOnce({ uidMap: new Map([[20, 5]]) });
     const result = await service.moveThread("<m@x>", "Archive", false);
     expect(result.alsoAffected).toEqual([{ folder: "Sent", uid: 19 }]);
+  });
+});
+
+/** QA 2026-11-25 pain point 7: names resolve the same way in every tool. */
+describe("ImapService mailbox name resolution", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const listed = [
+    { path: "INBOX", specialUse: "\\Inbox" },
+    { path: "Sent", specialUse: "\\Sent" },
+    { path: "Archive", specialUse: "\\Archive" },
+    { path: "Folders/Work", specialUse: "" },
+    { path: "Labels/QA1125Label", specialUse: "" },
+  ];
+  const missing = () => Object.assign(new Error("Command failed"), { mailboxMissing: true });
+
+  it('opens Sent for "sent" after the exact name is refused', async () => {
+    mockGetMailboxLock.mockRejectedValueOnce(missing());
+    mockList.mockResolvedValueOnce(listed);
+    mockSearch.mockResolvedValueOnce([]);
+    await makeService().listMessages("sent", 10);
+    expect(mockGetMailboxLock).toHaveBeenLastCalledWith("Sent");
+  });
+
+  it("suggests close names when nothing matches", async () => {
+    mockGetMailboxLock.mockRejectedValueOnce(missing());
+    mockList.mockResolvedValueOnce(listed);
+    await expect(makeService().listMessages("Wrok", 10)).rejects.toThrow(
+      'Folder not found: Wrok. Did you mean: "Folders/Work"?',
+    );
+  });
+
+  it('moves into Folders/Work when asked for "Work"', async () => {
+    mockFetch.mockImplementation(() => uidIter([7]));
+    mockMessageMove.mockResolvedValueOnce(false).mockResolvedValueOnce({ uidMap: new Map([[7, 70]]) });
+    mockStatus.mockRejectedValueOnce(missing());
+    mockList.mockResolvedValueOnce(listed);
+    const result = await makeService().moveMessage("INBOX", 7, "Work");
+    expect(result).toMatchObject({ success: true, newUid: 70, destination: "Folders/Work" });
+    expect(mockMessageMove).toHaveBeenLastCalledWith("7", "Folders/Work", { uid: true });
+  });
+
+  it("still refuses when the resolved destination is the source", async () => {
+    mockFetch.mockImplementation(() => uidIter([7]));
+    mockMessageMove.mockResolvedValueOnce(false);
+    mockStatus.mockRejectedValueOnce(missing());
+    mockList.mockResolvedValueOnce(listed);
+    await expect(makeService().moveMessage("Folders/Work", 7, "work")).rejects.toThrow(/already in/);
+  });
+
+  it("adds a label given by bare name in another case", async () => {
+    mockFetchOne.mockResolvedValueOnce({ uid: 7, envelope: { messageId: "<m@x>" } });
+    mockStatus.mockRejectedValueOnce(missing());
+    mockList.mockResolvedValueOnce(listed);
+    mockMessageCopy.mockResolvedValueOnce({ uidMap: new Map([[7, 1]]) });
+    const result = await makeService().updateLabels("INBOX", 7, ["qa1125label"], []);
+    expect(mockMessageCopy).toHaveBeenCalledWith("7", "Labels/QA1125Label", { uid: true });
+    expect(result.added).toEqual(["Labels/QA1125Label"]);
   });
 });

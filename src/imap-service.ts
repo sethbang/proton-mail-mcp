@@ -11,6 +11,7 @@ import {
   assertFolderDestination,
 } from "./validation.js";
 import { SpecialFolderResolver, type SpecialFolders } from "./special-folders.js";
+import { resolveMailboxName, didYouMean, toLabelPath, type MailboxEntry, type MailboxKind } from "./mailbox-names.js";
 
 export type { SpecialFolders } from "./special-folders.js";
 
@@ -445,7 +446,14 @@ export class ImapService {
       return await client.getMailboxLock(folder);
     } catch (err) {
       if (isMailboxMissingError(err)) {
-        throw new Error(`Folder not found: ${folder}`);
+        // Only now, with the exact name refused, look for what was meant:
+        // "sent" for Sent, "Work" for Folders/Work, another case.
+        const res = resolveMailboxName(folder, await ImapService.listEntries(client), "any");
+        if (res.path && res.path !== folder) {
+          this.log(`[IMAP] "${folder}" resolved to "${res.path}"`);
+          return await client.getMailboxLock(res.path);
+        }
+        throw new Error(`Folder not found: ${folder}.${didYouMean(res.suggestions)}`);
       }
       // A refused SELECT on something LIST still shows — e.g. a namespace
       // container lingering after its last child was deleted — would surface
@@ -454,6 +462,72 @@ export class ImapService {
       if (status === "NO" || status === "BAD") await this.assertSelectableFolder(folder);
       throw err;
     }
+  }
+
+  /** Every listed mailbox's path and special use; empty when LIST fails. */
+  private static async listEntries(client: ImapFlow): Promise<MailboxEntry[]> {
+    try {
+      const listed = await client.list();
+      return Array.isArray(listed) ? listed.map((mb) => ({ path: mb.path, specialUse: mb.specialUse })) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The real path for a name the server refused, or an error with the
+   * closest names. For use after an exact name failed.
+   */
+  private async resolveOrThrow(client: ImapFlow, name: string, kind: MailboxKind, what: string): Promise<string> {
+    const res = resolveMailboxName(name, await ImapService.listEntries(client), kind);
+    if (res.path) return res.path;
+    throw new Error(`${what} not found: ${name}.${didYouMean(res.suggestions)}`);
+  }
+
+  /**
+   * Check that each label to add exists, returning their real paths. A label
+   * the server doesn't know by that exact name is looked up by name, any
+   * case ("labels/work" for Labels/Work); otherwise the error names the
+   * closest labels. STATUS throws with mailboxMissing for a missing mailbox,
+   * which matters because imapflow's messageCopy only returns false and
+   * Bridge's bare "Command failed" would swallow the add.
+   */
+  private async existingLabels(client: ImapFlow, labels: string[]): Promise<string[]> {
+    const paths: string[] = [];
+    for (const label of labels) {
+      try {
+        await client.status(label, { messages: true });
+        paths.push(label);
+      } catch (err) {
+        if (!isMailboxMissingError(err)) throw err;
+        const res = resolveMailboxName(label, await ImapService.listEntries(client), "label");
+        if (!res.path) {
+          throw new Error(
+            `Label not found: ${label}.${didYouMean(res.suggestions)} Create it with create_label first.`,
+          );
+        }
+        paths.push(res.path);
+      }
+    }
+    return paths;
+  }
+
+  /**
+   * After a MOVE into `destination` came back empty because no such mailbox
+   * exists, move into the mailbox the caller meant (e.g. "Work" for
+   * Folders/Work), re-applying the destination guards to it.
+   */
+  private async moveIntoResolvedDestination(
+    client: ImapFlow,
+    source: string,
+    uidSet: string,
+    destination: string,
+  ): Promise<{ result: Awaited<ReturnType<ImapFlow["messageMove"]>>; destination: string }> {
+    const resolved = await this.resolveOrThrow(client, destination, "folder", "Destination folder");
+    if (resolved === destination) return { result: false, destination };
+    assertMoveDestination(source, resolved);
+    this.log(`[IMAP] Destination "${destination}" resolved to "${resolved}"`);
+    return { result: await client.messageMove(uidSet, resolved, { uid: true }), destination: resolved };
   }
 
   /**
@@ -1414,20 +1488,26 @@ export class ImapService {
       const lock = await this.lockFolder(client, folder);
       try {
         await this.assertUidExists(client, folder, uid);
-        const result = await client.messageMove(String(uid), destination, { uid: true });
+        let result = await client.messageMove(String(uid), destination, { uid: true });
         if (result === false) {
           // imapflow's messageMove swallows the COPY error (copy.js:42-46) and just returns
-          // false. To give the caller a meaningful message when the destination is missing,
-          // probe with status() — it throws with mailboxMissing when the mailbox doesn't exist.
+          // false. Probe with status() — it throws with mailboxMissing when the mailbox
+          // doesn't exist — and then move into the mailbox the caller meant, or say what's there.
+          let missing = false;
           try {
             await client.status(destination, { messages: true });
           } catch (err) {
-            if (isMailboxMissingError(err)) {
-              throw new Error(`Destination folder not found: ${destination}`);
-            }
-            // Probe itself failed for another reason — fall through to generic failure.
+            missing = isMailboxMissingError(err);
           }
-          return { success: false, destination };
+          if (missing) {
+            ({ result, destination } = await this.moveIntoResolvedDestination(
+              client,
+              folder,
+              String(uid),
+              destination,
+            ));
+          }
+          if (result === false) return { success: false, destination };
         }
         const newUid = result.uidMap?.get(uid);
         return { success: true, newUid, destination };
@@ -1540,12 +1620,9 @@ export class ImapService {
     labelsToRemove: string[],
   ): Promise<{ added: string[]; removed: string[]; notApplied: string[] }> {
     validateFolderPath(folder);
-    for (const l of [...labelsToAdd, ...labelsToRemove]) {
-      if (!/^Labels\//.test(l)) {
-        throw new Error(`Label paths must start with "Labels/" (got: "${l}")`);
-      }
-      validateFolderPath(l);
-    }
+    labelsToAdd = labelsToAdd.map(toLabelPath);
+    labelsToRemove = labelsToRemove.map(toLabelPath);
+    for (const l of [...labelsToAdd, ...labelsToRemove]) validateFolderPath(l);
     this.log(`[IMAP] Updating labels for UID ${uid} in ${folder} (+${labelsToAdd.length}, -${labelsToRemove.length})`);
 
     const client = this.createClient();
@@ -1569,16 +1646,7 @@ export class ImapService {
         // messageCopy returns `false` (rather than throws) for missing
         // destinations, and Proton Mail Bridge returns a bare "Command
         // failed" without `mailboxMissing` — both would silently swallow.
-        for (const label of labelsToAdd) {
-          try {
-            await client.status(label, { messages: true });
-          } catch (err) {
-            if (isMailboxMissingError(err)) {
-              throw new Error(`Label not found: ${label}`);
-            }
-            throw err;
-          }
-        }
+        labelsToAdd = await this.existingLabels(client, labelsToAdd);
 
         for (const label of labelsToAdd) {
           const result = await client.messageCopy(String(uid), label, { uid: true });
@@ -2084,16 +2152,23 @@ export class ImapService {
           return { moved: 0, notFound, newUids: [], destination };
         }
 
-        const result = await client.messageMove(toMove.join(","), destination, { uid: true });
+        let result = await client.messageMove(toMove.join(","), destination, { uid: true });
         if (result === false) {
+          let missing = false;
           try {
             await client.status(destination, { messages: true });
           } catch (err) {
-            if (isMailboxMissingError(err)) {
-              throw new Error(`Destination folder not found: ${destination}`);
-            }
+            missing = isMailboxMissingError(err);
           }
-          return { moved: 0, notFound: uids, newUids: [], destination };
+          if (missing) {
+            ({ result, destination } = await this.moveIntoResolvedDestination(
+              client,
+              folder,
+              toMove.join(","),
+              destination,
+            ));
+          }
+          if (result === false) return { moved: 0, notFound: uids, newUids: [], destination };
         }
 
         const newUids = toMove.map((u) => result.uidMap?.get(u)).filter((v): v is number => typeof v === "number");
@@ -2229,12 +2304,9 @@ export class ImapService {
     labelsToRemove: string[],
   ): Promise<BulkLabelResult> {
     validateFolderPath(folder);
-    for (const l of [...labelsToAdd, ...labelsToRemove]) {
-      if (!/^Labels\//.test(l)) {
-        throw new Error(`Label paths must start with "Labels/" (got: "${l}")`);
-      }
-      validateFolderPath(l);
-    }
+    labelsToAdd = labelsToAdd.map(toLabelPath);
+    labelsToRemove = labelsToRemove.map(toLabelPath);
+    for (const l of [...labelsToAdd, ...labelsToRemove]) validateFolderPath(l);
     this.log(`[IMAP] Bulk label update on ${uids.length} UIDs in ${folder}`);
 
     const client = this.createClient();
@@ -2267,14 +2339,7 @@ export class ImapService {
         }
 
         // ADD path: status() pre-check per label, then one COPY of the range.
-        for (const label of labelsToAdd) {
-          try {
-            await client.status(label, { messages: true });
-          } catch (err) {
-            if (isMailboxMissingError(err)) throw new Error(`Label not found: ${label}`);
-            throw err;
-          }
-        }
+        labelsToAdd = await this.existingLabels(client, labelsToAdd);
         for (const label of labelsToAdd) {
           const result = await client.messageCopy(toUpdate.join(","), label, { uid: true });
           if (result === false) {
@@ -2470,6 +2535,8 @@ export class ImapService {
         `Use the create_label tool to create Proton labels — it takes a bare name like "Important" and prepends Labels/ internally (got: "${path}").`,
       );
     }
+    // Proton folders live under Folders/; a bare name means one there.
+    if (!/^Folders\//i.test(path)) path = `Folders/${path}`;
     return this.createMailboxRaw(path, "folder");
   }
 
@@ -2480,6 +2547,8 @@ export class ImapService {
    * we'd circular-loop if we routed through createFolder).
    */
   async createLabel(name: string): Promise<{ created: boolean; alreadyExists?: boolean; path: string }> {
+    // Accept the "Labels/X" form the label tools use, as well as "X".
+    name = name.trim().replace(/^labels\//i, "");
     if (!name || name.includes("/")) {
       throw new Error(`Label name must be a non-empty bare name without "/" (got: "${name}").`);
     }
