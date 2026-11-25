@@ -2432,7 +2432,10 @@ function registerTools(server: McpServer): void {
         // per-response limit, which isn't knowable from here. For anything larger,
         // set ALLOW_FILE_DOWNLOAD_DIR and pass `saveTo`.
         const maxInlineBytes = saveTo ? undefined : 40_000;
-        const attachment = await imapService.downloadAttachment(folder, uid, partNumber, { maxInlineBytes });
+        const attachment = await imapService.downloadAttachment(folder, uid, partNumber, {
+          maxInlineBytes,
+          downloadDirConfigured: !!ALLOW_FILE_DOWNLOAD_DIR,
+        });
 
         if (saveTo) {
           // saveTo path uses the caller's requested name verbatim (after path-safety

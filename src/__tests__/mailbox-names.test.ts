@@ -65,3 +65,15 @@ describe("toLabelPath", () => {
     expect(() => toLabelPath("Folders/Work")).toThrow(/is a folder/);
   });
 });
+
+describe("namespace containers are never suggested (QA 2026-11-27)", () => {
+  it("doesn't offer Folders for a missing Folders/X", () => {
+    const res = resolveMailboxName("Folders/DoesNotExist", [
+      { path: "Folders", noSelect: true },
+      { path: "Folders/Work" },
+      { path: "INBOX" },
+    ]);
+    expect(res.path).toBeUndefined();
+    expect(res.suggestions).not.toContain("Folders");
+  });
+});

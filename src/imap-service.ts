@@ -13,7 +13,14 @@ import {
   assertNoFlagOverlap,
 } from "./validation.js";
 import { SpecialFolderResolver, type SpecialFolders } from "./special-folders.js";
-import { resolveMailboxName, didYouMean, toLabelPath, type MailboxEntry, type MailboxKind } from "./mailbox-names.js";
+import {
+  resolveMailboxName,
+  didYouMean,
+  toLabelPath,
+  SYSTEM_MAILBOX_NAME,
+  type MailboxEntry,
+  type MailboxKind,
+} from "./mailbox-names.js";
 
 export type { SpecialFolders } from "./special-folders.js";
 
@@ -581,7 +588,13 @@ export class ImapService {
   private static async listEntries(client: ImapFlow): Promise<MailboxEntry[]> {
     try {
       const listed = await client.list();
-      return Array.isArray(listed) ? listed.map((mb) => ({ path: mb.path, specialUse: mb.specialUse })) : [];
+      return Array.isArray(listed)
+        ? listed.map((mb) => ({
+            path: mb.path,
+            specialUse: mb.specialUse,
+            noSelect: mb.flags instanceof Set && (mb.flags.has("\\Noselect") || mb.flags.has("\\NonExistent")),
+          }))
+        : [];
     } catch {
       return [];
     }
@@ -639,9 +652,12 @@ export class ImapService {
       const entries = (await ImapService.listEntries(client)).filter((m) => /^(Folders|Labels)\//i.test(m.path));
       const res = resolveMailboxName(path, entries, "any");
       if (res.path) return res.path;
-      throw new Error(
-        `"${path}" isn't a folder or label: rename_folder and delete_folder are restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes such as INBOX.${didYouMean(res.suggestions)}`,
-      );
+      if (SYSTEM_MAILBOX_NAME.test(path.trim()) || path.includes("/")) {
+        throw new Error(
+          `"${path}" isn't a folder or label: rename_folder and delete_folder are restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes such as INBOX.${didYouMean(res.suggestions)}`,
+        );
+      }
+      throw new Error(`Folder or label "${path}" not found.${didYouMean(res.suggestions)}`);
     } finally {
       await client.logout().catch(() => {});
     }
@@ -1541,7 +1557,7 @@ export class ImapService {
     folder: string,
     uid: number,
     partNumber: string,
-    options: { maxInlineBytes?: number } = {},
+    options: { maxInlineBytes?: number; downloadDirConfigured?: boolean } = {},
   ): Promise<{ content: string; contentType: string; filename: string }> {
     validateFolderPath(folder);
     validatePartNumber(partNumber);
@@ -1570,12 +1586,14 @@ export class ImapService {
         // per-response token ceiling on top. Refuse before the download instead
         // of emitting base64 the caller's framework will reject.
         if (options.maxInlineBytes && matchedPart.encodedSize > options.maxInlineBytes) {
+          // Short enough not to be cut off by error truncation, and only
+          // telling the caller to configure a folder when none is set
+          // (QA 2026-11-27).
           throw new Error(
-            `Attachment is ~${matchedPart.size} bytes (${matchedPart.encodedSize} bytes base64-encoded for inline transport, which exceeds the ${options.maxInlineBytes}-byte inline cap; the MCP framework's own per-response token cap may reject even smaller payloads). ` +
-              `To download larger files, set ALLOW_FILE_DOWNLOAD_DIR in your MCP client config and pass \`saveTo\`. ` +
-              `Example for Claude Desktop (claude_desktop_config.json): ` +
-              `\`"env": { "ALLOW_FILE_DOWNLOAD_DIR": "/Users/you/proton-attachments" }\` — then call \`download_attachment\` with \`saveTo: "filename.ext"\` to write the bytes there and get the file path back instead of inline base64. ` +
-              `Or call \`list_attachments\` first to confirm the size if you intentionally want the inline payload.`,
+            `Attachment is ~${matchedPart.size} bytes, too large to return inline (limit ${options.maxInlineBytes} bytes base64-encoded). ` +
+              (options.downloadDirConfigured
+                ? "Pass `saveTo` (a file name inside ALLOW_FILE_DOWNLOAD_DIR) to save it to disk instead."
+                : "Ask the user to set ALLOW_FILE_DOWNLOAD_DIR to a folder, then pass `saveTo` to save it there."),
           );
         }
 
@@ -2978,8 +2996,18 @@ export class ImapService {
         `Use the create_label tool to create Proton labels — it takes a bare name like "Important" and prepends Labels/ internally (got: "${path}").`,
       );
     }
-    // Proton folders live under Folders/; a bare name means one there.
-    if (!/^Folders\//i.test(path)) path = `Folders/${path}`;
+    // Proton folders live under Folders/; a bare name means one there. A
+    // system mailbox can't hold subfolders, so "INBOX/Sub" is refused rather
+    // than quietly becoming Folders/INBOX/Sub (QA 2026-11-27).
+    if (!/^Folders\//i.test(path)) {
+      const root = path.split("/")[0];
+      if (path.includes("/") && SYSTEM_MAILBOX_NAME.test(root)) {
+        throw new Error(
+          `Proton Mail can't nest folders under ${root}. Create "Folders/${path.split("/").slice(1).join("/")}" instead.`,
+        );
+      }
+      path = `Folders/${path}`;
+    }
     return this.createMailboxRaw(path, "folder");
   }
 

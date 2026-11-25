@@ -5083,3 +5083,19 @@ describe("bulkUpdateFlags reports per-UID misses (QA 2026-11-27)", () => {
     expect(result.notAppliedUids).toEqual([2]);
   });
 });
+
+describe("folder name edge cases (QA 2026-11-27)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("says a missing bare folder name is not found", async () => {
+    mockList.mockResolvedValue([{ path: "Folders/Work" }]);
+    await expect(makeService().deleteFolder("Nope")).rejects.toThrow(/Folder or label "Nope" not found/);
+  });
+
+  it("refuses to nest a folder under INBOX instead of rewriting it", async () => {
+    await expect(makeService().createFolder("INBOX/Sub")).rejects.toThrow(/can't nest folders under INBOX/);
+    expect(mockMailboxCreate).not.toHaveBeenCalled();
+  });
+});

@@ -13,7 +13,12 @@
 export interface MailboxEntry {
   path: string;
   specialUse?: string;
+  /** A namespace container (\Noselect), which can't hold messages. */
+  noSelect?: boolean;
 }
+
+/** Names of system mailboxes, which can't be renamed, deleted or nested under. */
+export const SYSTEM_MAILBOX_NAME = /^(inbox|sent|drafts|trash|spam|junk|archive|all mail|starred)$/i;
 
 /** Plain-language names for special-use mailboxes. */
 const SPECIAL_ALIASES: Record<string, string> = {
@@ -58,7 +63,10 @@ const leaf = (p: string) => p.split("/").pop() ?? p;
  */
 export function resolveMailboxName(input: string, mailboxes: MailboxEntry[], kind: MailboxKind = "any"): Resolution {
   const wanted = input.trim();
-  const pool = mailboxes.filter((m) =>
+  // Containers like "Folders" can't hold messages, so they are never an
+  // answer or a suggestion ("Did you mean: 'Folders'?", QA 2026-11-27).
+  const usable = mailboxes.filter((m) => !m.noSelect && !/^(folders|labels)$/i.test(m.path));
+  const pool = usable.filter((m) =>
     kind === "label" ? /^labels\//i.test(m.path) : kind === "folder" ? !/^labels\//i.test(m.path) : true,
   );
   const exact = pool.find((m) => m.path === wanted);
