@@ -3067,7 +3067,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Delete folder",
         description:
-          'Delete a mailbox folder or label container. Restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes (INBOX, Sent, Trash, etc.).\n\nOn Proton Mail this is **not** a destructive message operation: deleting a folder relocates its contents into "All Mail"; deleting a label simply removes the label tag and leaves the underlying message in its source folder. No `confirm` flag is required.\n\nAccepts `.` and `..` path segments by design — IMAP treats paths as opaque literal names with no parent-directory semantics, so this is the cleanup path for adversarial folder names left behind by other IMAP clients (or older versions of this server). `create_folder` and `rename_folder` reject those segments so confusable paths cannot be introduced through this tool.',
+          'Delete a mailbox folder or label container. Restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes (INBOX, Sent, Trash, etc.).\n\nDeleting a folder does not delete its messages, but it takes them out of every folder: they stay findable only in "All Mail", which is easy to lose track of. Pass `moveContentsTo` (e.g. "Archive" or "INBOX") to move the folder\'s mail, nested folders included, there first, and `dryRun: true` to see the nested folders and message counts beforehand. Nested folders are deleted with it. Deleting a label only removes the label; its messages stay in their folders.\n\nAccepts `.` and `..` path segments by design — IMAP treats paths as opaque literal names with no parent-directory semantics, so this is the cleanup path for adversarial folder names left behind by other IMAP clients (or older versions of this server). `create_folder` and `rename_folder` reject those segments so confusable paths cannot be introduced through this tool.',
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
         inputSchema: z.object({
           path: z
@@ -3076,12 +3076,40 @@ function registerTools(server: McpServer): void {
             .describe(
               'Path to delete (e.g. "Folders/Old", "Labels/Archived"). Must start with "Folders/" or "Labels/".',
             ),
+          moveContentsTo: z
+            .string()
+            .min(1)
+            .optional()
+            .describe(
+              'Folders only: move all of the folder\'s mail (nested folders included) to this folder before deleting, e.g. "Archive" or "INBOX". If a move fails, nothing is deleted.',
+            ),
+          dryRun: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe("Show the nested folders and message counts that would be affected, without deleting."),
         }),
       },
-      async ({ path }) => {
-        debugLog(`[Tool] Executing tool: delete_folder (path=${path})`);
+      async ({ path, moveContentsTo, dryRun }) => {
+        debugLog(`[Tool] Executing tool: delete_folder (path=${path}, dryRun=${dryRun})`);
         try {
-          const result = await imapService.deleteFolder(path);
+          const result = await imapService.deleteFolder(path, { dryRun, moveContentsTo });
+          const countLines = result.counts.map((c) => `  ${c.path}: ${plural(c.messages, "message")}`).join("\n");
+          if (result.dryRun) {
+            const fate = result.isLabel
+              ? "The label would be removed; the messages stay in their folders."
+              : moveContentsTo
+                ? `The mail would be moved to ${moveContentsTo} first.`
+                : "Without moveContentsTo, this mail would afterwards be in no folder, only in All Mail.";
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `[Dry-run] Would delete ${path}${result.children.length ? ` and ${plural(result.children.length, "nested folder")}` : ""}:\n${countLines || "  (message counts unavailable)"}\n${fate}`,
+                },
+              ],
+            };
+          }
           const cascade =
             result.children.length > 0
               ? ` Also deleted ${result.children.length} nested folder(s): ${result.children.slice(0, 10).join(", ")}${result.children.length > 10 ? `, …and ${result.children.length - 10} more` : ""}.`
@@ -3090,11 +3118,13 @@ function registerTools(server: McpServer): void {
           // to All Mail; deleting a label just removes the tag. Surface where the
           // messages went so a bare "deleted" isn't mistaken for message destruction.
           const relocation =
-            result.messageCount && result.messageCount > 0
-              ? result.isLabel
-                ? ` The label was removed from ${result.messageCount} message(s); the messages themselves are unchanged.`
-                : ` Its ${result.messageCount} message(s) were relocated to All Mail (not deleted).`
-              : "";
+            result.moved > 0
+              ? ` Its ${plural(result.moved, "message")} were moved to ${moveContentsTo} first.`
+              : result.messageCount && result.messageCount > 0
+                ? result.isLabel
+                  ? ` The label was removed from ${plural(result.messageCount, "message")}; the messages themselves are unchanged.`
+                  : ` Its ${plural(result.messageCount, "message")} were not deleted, but are now in no folder: find them in All Mail.`
+                : "";
           return { content: [{ type: "text" as const, text: `Folder ${path} deleted.${relocation}${cascade}` }] };
         } catch (error) {
           console.error(`[Error] delete_folder failed: ${error instanceof Error ? error.message : String(error)}`);

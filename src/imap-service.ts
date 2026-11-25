@@ -264,6 +264,19 @@ export type ThreadMember = MessageSummary & {
   otherFolders?: string[];
 };
 
+export interface DeleteFolderResult {
+  /** Nested mailboxes deleted along with the folder. */
+  children: string[];
+  /** Messages in the folder and in each child, where STATUS answered. */
+  counts: Array<{ path: string; messages: number }>;
+  /** Sum of `counts`; undefined when no count was available. */
+  messageCount?: number;
+  isLabel: boolean;
+  /** Messages moved to `moveContentsTo` before the delete. */
+  moved: number;
+  dryRun: boolean;
+}
+
 export interface ThreadOpResult {
   perFolder: PerFolderResult[];
   total: number;
@@ -2678,13 +2691,29 @@ export class ImapService {
    * its source folder. The risk profile is metadata-only, so we don't require
    * a confirmation flag.
    */
-  async deleteFolder(path: string): Promise<{ children: string[]; messageCount?: number; isLabel: boolean }> {
+  async deleteFolder(
+    path: string,
+    options: { dryRun?: boolean; moveContentsTo?: string } = {},
+  ): Promise<DeleteFolderResult> {
     validateFolderPath(path);
     const isLabel = /^Labels\//i.test(path);
     if (!/^(Folders|Labels)\//i.test(path)) {
       throw new Error(
         `delete_folder is restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes (got: "${path}").`,
       );
+    }
+    const { dryRun = false, moveContentsTo } = options;
+    if (moveContentsTo !== undefined) {
+      if (isLabel) {
+        throw new Error(
+          "moveContentsTo applies to folders only: deleting a label just removes the label, and its messages stay in their folders.",
+        );
+      }
+      validateFolderPath(moveContentsTo);
+      assertFolderDestination(moveContentsTo);
+      if (moveContentsTo === path || moveContentsTo.startsWith(path + "/")) {
+        throw new Error(`moveContentsTo can't be "${moveContentsTo}": it's being deleted along with "${path}".`);
+      }
     }
     // Note: previously delete_folder also rejected `.`/`..` path segments as
     // defense-in-depth. That guard provided no actual security — IMAP treats
@@ -2693,7 +2722,7 @@ export class ImapService {
     // cleanup of adversarial paths created by other IMAP clients (or older
     // versions of this MCP). The same guard remains on create/rename, which
     // is where keeping confusable paths out of existence actually matters.
-    this.log(`[IMAP] Deleting folder ${path}`);
+    this.log(`[IMAP] ${dryRun ? "Previewing delete of" : "Deleting"} folder ${path}`);
     const client = this.createClient();
     try {
       await client.connect();
@@ -2714,18 +2743,45 @@ export class ImapService {
         // Non-fatal — if LIST fails we'll still attempt the delete; we just
         // can't enumerate the cascade in the response.
       }
-      // Count the messages about to be relocated (Folders) / untagged (Labels) so
-      // the response can say where they went — deleting a non-empty folder on
-      // Proton is non-destructive (contents move to All Mail), but a bare "Folder
-      // deleted" reads as if the messages were destroyed. STATUS is read-only and
-      // doesn't select the mailbox, so it's safe to run right before the delete.
-      let messageCount: number | undefined;
-      try {
-        const st = await client.status(path, { messages: true });
-        messageCount = st.messages ?? undefined;
-      } catch {
-        // Non-fatal — omit the count if STATUS isn't available for this path.
+      // Count every mailbox in the subtree, not just the parent: QA
+      // (2026-11-25, pain point 5) saw "3 messages relocated" when a child
+      // held a 4th. STATUS is read-only and doesn't select the mailbox.
+      const counts: Array<{ path: string; messages: number }> = [];
+      for (const mb of [path, ...children]) {
+        try {
+          const st = await client.status(mb, { messages: true });
+          if (st.messages !== undefined) counts.push({ path: mb, messages: st.messages });
+        } catch {
+          // Non-fatal: omit this mailbox's count. A missing folder is
+          // reported by the delete itself.
+        }
       }
+      const messageCount = counts.length ? counts.reduce((n, c) => n + c.messages, 0) : undefined;
+      if (dryRun) return { children, counts, messageCount, isLabel, moved: 0, dryRun: true };
+
+      // Optionally rescue the mail first, so it lands somewhere visible
+      // rather than only in All Mail.
+      let moved = 0;
+      if (moveContentsTo) {
+        for (const { path: mb, messages } of counts) {
+          if (messages === 0) continue;
+          const lock = await this.lockFolder(client, mb);
+          try {
+            const uids = (await client.search({ all: true }, { uid: true })) || [];
+            if (uids.length === 0) continue;
+            const result = await client.messageMove(uids.join(","), moveContentsTo, { uid: true });
+            if (result === false) {
+              throw new Error(
+                `Couldn't move the mail in "${mb}" to "${moveContentsTo}" (does it exist?). Nothing was deleted.`,
+              );
+            }
+            moved += uids.length;
+          } finally {
+            lock.release();
+          }
+        }
+      }
+
       try {
         await client.mailboxDelete(path);
       } catch (err) {
@@ -2743,7 +2799,7 @@ export class ImapService {
         }
         throw err;
       }
-      return { children, messageCount, isLabel };
+      return { children, counts, messageCount, isLabel, moved, dryRun: false };
     } finally {
       await client.logout().catch(() => {});
     }

@@ -3556,7 +3556,56 @@ describe("ImapService", () => {
       mockMailboxDelete.mockResolvedValueOnce(undefined);
       const service = makeService();
       const result = await service.deleteFolder("Folders/Archive");
-      expect(result).toEqual({ children: [], messageCount: 7, isLabel: false });
+      expect(result).toEqual({
+        children: [],
+        counts: [{ path: "Folders/Archive", messages: 7 }],
+        messageCount: 7,
+        isLabel: false,
+        moved: 0,
+        dryRun: false,
+      });
+    });
+
+    it("counts nested folders' mail too, and a dry run deletes nothing (QA pain 5)", async () => {
+      mockList.mockResolvedValueOnce([{ path: "Folders/QA" }, { path: "Folders/QA/Child" }]);
+      mockStatus.mockResolvedValueOnce({ messages: 3 }).mockResolvedValueOnce({ messages: 1 });
+      const result = await makeService().deleteFolder("Folders/QA", { dryRun: true });
+      expect(result.messageCount).toBe(4);
+      expect(result.children).toEqual(["Folders/QA/Child"]);
+      expect(mockMailboxDelete).not.toHaveBeenCalled();
+    });
+
+    it("moves the subtree's mail before deleting when moveContentsTo is given", async () => {
+      mockList.mockResolvedValueOnce([{ path: "Folders/QA" }, { path: "Folders/QA/Child" }]);
+      mockStatus.mockResolvedValueOnce({ messages: 2 }).mockResolvedValueOnce({ messages: 1 });
+      mockSearch.mockResolvedValueOnce([1, 2]).mockResolvedValueOnce([5]);
+      mockMessageMove.mockResolvedValueOnce({ uidMap: new Map() }).mockResolvedValueOnce({ uidMap: new Map() });
+      mockMailboxDelete.mockResolvedValueOnce(undefined);
+      const result = await makeService().deleteFolder("Folders/QA", { moveContentsTo: "Archive" });
+      expect(mockMessageMove).toHaveBeenCalledWith("1,2", "Archive", { uid: true });
+      expect(mockMessageMove).toHaveBeenCalledWith("5", "Archive", { uid: true });
+      expect(result.moved).toBe(3);
+      expect(mockMailboxDelete).toHaveBeenCalledWith("Folders/QA");
+    });
+
+    it("deletes nothing when moving the mail out fails", async () => {
+      mockList.mockResolvedValueOnce([]);
+      mockStatus.mockResolvedValueOnce({ messages: 2 });
+      mockSearch.mockResolvedValueOnce([1, 2]);
+      mockMessageMove.mockResolvedValueOnce(false);
+      await expect(makeService().deleteFolder("Folders/QA", { moveContentsTo: "Nope" })).rejects.toThrow(
+        /Nothing was deleted/,
+      );
+      expect(mockMailboxDelete).not.toHaveBeenCalled();
+    });
+
+    it("refuses moveContentsTo inside the folder being deleted, or for a label", async () => {
+      await expect(makeService().deleteFolder("Folders/QA", { moveContentsTo: "Folders/QA/Child" })).rejects.toThrow(
+        /being deleted/,
+      );
+      await expect(makeService().deleteFolder("Labels/X", { moveContentsTo: "Archive" })).rejects.toThrow(
+        /folders only/,
+      );
     });
 
     it("flags a label deletion (isLabel) so the response can say 'tag removed', not 'relocated'", async () => {
@@ -3565,7 +3614,7 @@ describe("ImapService", () => {
       mockMailboxDelete.mockResolvedValueOnce(undefined);
       const service = makeService();
       const result = await service.deleteFolder("Labels/Receipts");
-      expect(result).toEqual({ children: [], messageCount: 3, isLabel: true });
+      expect(result).toMatchObject({ children: [], messageCount: 3, isLabel: true, moved: 0 });
     });
   });
 
