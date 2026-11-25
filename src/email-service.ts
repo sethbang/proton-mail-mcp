@@ -29,7 +29,8 @@ export interface EmailConfig {
 export interface EmailAttachment {
   filename: string;
   content: string; // base64-encoded
-  contentType: string;
+  /** MIME type; when absent, nodemailer infers it from the filename. */
+  contentType?: string;
 }
 
 export interface EmailMessage {

@@ -37,7 +37,8 @@
         "IMAP_SECURE": "${user_config.imap_secure}",
         "READONLY": "${user_config.readonly}",
         "RESTRICT_OUTBOUND_TO_SELF": "${user_config.restrict_outbound_to_self}",
-        "ALLOW_FILE_DOWNLOAD_DIR": "${user_config.download_dir}"
+        "ALLOW_FILE_DOWNLOAD_DIR": "${user_config.download_dir}",
+        "ALLOW_FILE_ATTACH_DIR": "${user_config.attach_dir}"
       }
     }
   },
@@ -127,6 +128,13 @@
       "type": "directory",
       "title": "Attachment download folder",
       "description": "Optional. A folder download_attachment may save files into. Without it, attachments are returned inline.",
+      "required": false,
+      "default": ""
+    },
+    "attach_dir": {
+      "type": "directory",
+      "title": "Attachment upload folder",
+      "description": "Optional. A folder send_email and save_draft may attach files from by name. Without it, attachments must be passed inline.",
       "required": false,
       "default": ""
     }

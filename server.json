@@ -121,6 +121,12 @@
           "isSecret": false
         },
         {
+          "name": "ALLOW_FILE_ATTACH_DIR",
+          "description": "Folder send_email and save_draft may read attachments from by path; when unset, attachments must be passed as base64",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
           "name": "ALLOW_EMPTY_FOLDER",
           "description": "Register the empty_folder tool (not recommended)",
           "default": "false",

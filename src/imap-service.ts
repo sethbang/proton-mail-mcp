@@ -1192,6 +1192,38 @@ export class ImapService {
   }
 
   /**
+   * The labels a message carries. Bridge exposes labels only as Labels/*
+   * mailboxes, not as flags, so this searches each one for the Message-ID:
+   * one SELECT + SEARCH per label, which is why read_message only does it on
+   * request (QA 2026-11-25 pain point 9).
+   */
+  async labelsForMessage(messageId: string): Promise<string[]> {
+    if (!messageId) return [];
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const labels = (await ImapService.listEntries(client)).map((m) => m.path).filter((p) => /^labels\/./i.test(p));
+      const found: string[] = [];
+      for (const label of labels) {
+        try {
+          const lock = await client.getMailboxLock(label, { readOnly: true });
+          try {
+            const hits = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+            if (hits && hits.length) found.push(label);
+          } finally {
+            lock.release();
+          }
+        } catch {
+          // A label that can't be opened can't be checked; skip it.
+        }
+      }
+      return found;
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
    * A message's raw source and its envelope (decoded subject and addresses,
    * Bcc included), for sending a saved draft.
    */

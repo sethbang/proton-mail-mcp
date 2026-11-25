@@ -549,6 +549,51 @@ export function detectActiveHtml(html: string): boolean {
   );
 }
 
+/** Proton Mail's limit for the attachments of one message. */
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Resolve an attachment `path` inside ALLOW_FILE_ATTACH_DIR and confirm the
+ * file itself (symlinks followed) stays inside it. The upload counterpart of
+ * resolveAllowlistedPath (QA 2026-11-25 pain point 13: base64 in the call was
+ * the only way to attach, impractical beyond a few KB). Returns the real path.
+ */
+export async function resolveAttachmentFile(
+  path: string,
+  allowDir: string | undefined,
+  realpath: (p: PathLike) => Promise<string> = nodeFs.realpath,
+): Promise<string> {
+  if (!allowDir) {
+    throw new Error(
+      "Attaching by path requires ALLOW_FILE_ATTACH_DIR to be set to a folder; files are only read from inside it. Disabled by default. Pass base64 `content` instead, or ask the user to set it.",
+    );
+  }
+  if (nodePath.isAbsolute(path)) {
+    throw new Error("Attachment path must be relative to ALLOW_FILE_ATTACH_DIR.");
+  }
+  const root = nodePath.resolve(allowDir);
+  const candidate = nodePath.resolve(root, path);
+  if (nodePath.relative(root, candidate).startsWith("..")) {
+    throw new Error(`Attachment path escapes ALLOW_FILE_ATTACH_DIR (${root}).`);
+  }
+  let realRoot: string;
+  let realFile: string;
+  try {
+    realRoot = await realpath(root);
+    realFile = await realpath(candidate);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(`No file "${path}" in ALLOW_FILE_ATTACH_DIR (${root}).`);
+    }
+    throw e;
+  }
+  const rel = nodePath.relative(realRoot, realFile);
+  if (rel.startsWith("..") || nodePath.isAbsolute(rel)) {
+    throw new Error(`Attachment path escapes ALLOW_FILE_ATTACH_DIR via a symlink (${path}).`);
+  }
+  return realFile;
+}
+
 /**
  * Resolve a caller-supplied saveTo path against an allowlist root and confirm
  * the result stays inside it. Defends against absolute paths, `..` traversal,

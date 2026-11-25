@@ -1,3 +1,5 @@
+import * as fsSync from "node:fs";
+import * as os from "node:os";
 import { describe, it, expect } from "vitest";
 import * as path from "node:path";
 import {
@@ -12,6 +14,7 @@ import {
   labelSourceMoveNote,
   parseAddressList,
   isSelfAddress,
+  resolveAttachmentFile,
   isValidDateString,
   validateBulkInput,
   permanentDeleteNeedsConfirm,
@@ -1028,5 +1031,31 @@ describe("validateBulkInput: empty match (QA 2026-11-25)", () => {
   it("explains that an empty match needs a criterion", () => {
     expect(() => validateBulkInput({ match: {} })).toThrow(/match needs at least one criterion/);
     expect(() => validateBulkInput({ match: { from: undefined } })).toThrow(/at least one criterion/);
+  });
+});
+
+describe("resolveAttachmentFile (QA 2026-11-25 pain point 13)", () => {
+  const base = fsSync.mkdtempSync(path.join(os.tmpdir(), "pmm-attach-"));
+  const root = path.join(base, "allowed");
+  fsSync.mkdirSync(path.join(root, "sub"), { recursive: true });
+  fsSync.writeFileSync(path.join(root, "sub", "report.pdf"), "pdf");
+  fsSync.writeFileSync(path.join(base, "secret.txt"), "secret");
+  fsSync.symlinkSync(path.join(base, "secret.txt"), path.join(root, "link.txt"));
+
+  it("reads a file inside the allowed folder", async () => {
+    expect(await resolveAttachmentFile("sub/report.pdf", root)).toBe(
+      fsSync.realpathSync(path.join(root, "sub", "report.pdf")),
+    );
+  });
+
+  it("refuses absolute paths, .. and symlinks out of the folder", async () => {
+    await expect(resolveAttachmentFile(path.join(base, "secret.txt"), root)).rejects.toThrow(/relative/);
+    await expect(resolveAttachmentFile("../secret.txt", root)).rejects.toThrow(/escapes/);
+    await expect(resolveAttachmentFile("link.txt", root)).rejects.toThrow(/symlink/);
+  });
+
+  it("is off unless ALLOW_FILE_ATTACH_DIR is set, and names a missing file", async () => {
+    await expect(resolveAttachmentFile("sub/report.pdf", undefined)).rejects.toThrow(/ALLOW_FILE_ATTACH_DIR/);
+    await expect(resolveAttachmentFile("nope.pdf", root)).rejects.toThrow(/No file "nope.pdf"/);
   });
 });

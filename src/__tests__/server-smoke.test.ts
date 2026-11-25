@@ -128,9 +128,14 @@ const DESCRIBED_NESTED_PARAMS = [
   "bulk_update_labels.match.attachmentType",
   "count_messages.match.attachmentName",
   "count_messages.match.attachmentType",
+  "save_draft.attachments[].content",
+  "save_draft.attachments[].contentType",
+  "save_draft.attachments[].filename",
+  "save_draft.attachments[].path",
   "send_email.attachments[].content",
   "send_email.attachments[].contentType",
   "send_email.attachments[].filename",
+  "send_email.attachments[].path",
 ] as const;
 
 type JsonSchemaNode = {
