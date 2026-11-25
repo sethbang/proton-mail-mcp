@@ -3403,7 +3403,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${tokenPrefix}Updated flags on ${result.affected} message(s) in ${folder}.${notFoundInfo}${notAppliedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                text: `${tokenPrefix}Updated flags on ${plural(result.affected, "message")} in ${folder}${result.uids?.length ? ` (UIDs ${result.uids.slice(0, 50).join(", ")}${result.uids.length > 50 ? ", …" : ""})` : ""}.${notFoundInfo}${notAppliedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
               },
             ],
           };
@@ -3745,7 +3745,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Updated labels on ${result.affected} message(s) in ${folder}.${notFoundInfo}${notAppliedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                text: `Updated labels on ${plural(result.affected, "message")} in ${folder}${result.uids?.length ? ` (UIDs ${result.uids.slice(0, 50).join(", ")}${result.uids.length > 50 ? ", …" : ""})` : ""}.${notFoundInfo}${notAppliedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
               },
             ],
           };

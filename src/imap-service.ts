@@ -216,6 +216,8 @@ export interface PermanentDeleteResult {
 
 export interface BulkFlagResult {
   affected: number;
+  /** The UIDs changed. */
+  uids?: number[];
   notFound: number[];
   /** Flags whose STORE the server silently dropped on every affected UID. */
   notApplied: string[];
@@ -223,6 +225,8 @@ export interface BulkFlagResult {
 
 export interface BulkLabelResult {
   affected: number;
+  /** The UIDs changed. */
+  uids?: number[];
   notFound: number[];
   /**
    * Labels whose add or remove had no effect on any of the affected UIDs:
@@ -2631,7 +2635,7 @@ export class ImapService {
         for (const f of flagsToRemove) {
           if ([...flagsByUid.values()].every((s) => s.has(f))) notApplied.push(f);
         }
-        return { affected: toUpdate.length, notFound, notApplied };
+        return { affected: toUpdate.length, uids: toUpdate, notFound, notApplied };
       } finally {
         lock.release();
       }
@@ -2734,7 +2738,7 @@ export class ImapService {
         }
       }
 
-      return { affected: toUpdate.length, notFound, notApplied };
+      return { affected: toUpdate.length, uids: toUpdate, notFound, notApplied };
     } finally {
       await client.logout().catch(() => {});
     }
