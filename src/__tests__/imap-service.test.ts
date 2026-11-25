@@ -22,6 +22,9 @@ const mockMailboxRename = vi.fn();
 const mockMailboxDelete = vi.fn();
 const mockMessageCopy = vi.fn();
 
+/** What the mocked client reports as its selected mailbox (`client.mailbox`). */
+const mockSelectedMailbox: { value: false | { path: string; exists: number } } = { value: false };
+
 vi.mock("imapflow", () => ({
   ImapFlow: vi.fn().mockImplementation(function () {
     return {
@@ -32,6 +35,9 @@ vi.mock("imapflow", () => ({
       status: mockStatus,
       fetch: mockFetch,
       fetchOne: mockFetchOne,
+      get mailbox() {
+        return mockSelectedMailbox.value;
+      },
       search: mockSearch,
       getMailboxLock: mockGetMailboxLock,
       messageMove: mockMessageMove,
@@ -2300,6 +2306,29 @@ describe("ImapService", () => {
       expect(meta.uid).toBe(99);
       expect(meta.folder).toBe("Sent");
       expect(meta.replyTo).toBe("me@pm.me");
+    });
+
+    it("finds the copy among the latest Sent messages when SEARCH's index lags (QA B9)", async () => {
+      mockList.mockResolvedValueOnce([{ path: "Sent", name: "Sent", specialUse: "\\Sent" }]);
+      mockSearch.mockResolvedValue([]);
+      mockSelectedMailbox.value = { path: "Sent", exists: 30 };
+      mockFetch.mockImplementation(() =>
+        (async function* () {
+          yield { uid: 40, envelope: { messageId: "<other@example.com>" } };
+          yield { uid: 41, envelope: { messageId: "<Sent@Example.com>" } };
+        })(),
+      );
+      mockFetchOne.mockResolvedValueOnce({ uid: 41, headers: Buffer.from("") });
+
+      try {
+        const meta = await makeService().findSentCopyMeta("<sent@example.com>", { backoffMs: [0, 0, 0] });
+        expect(meta.uid).toBe(41);
+        expect(mockFetch).toHaveBeenCalledWith("11:*", { uid: true, envelope: true });
+        expect(mockSearch).toHaveBeenCalledTimes(1);
+      } finally {
+        mockSelectedMailbox.value = false;
+        mockSearch.mockReset();
+      }
     });
 
     it("retries SEARCH when the first attempt returns empty (Proton index lag)", async () => {

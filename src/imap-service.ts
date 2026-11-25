@@ -1681,6 +1681,12 @@ export class ImapService {
               uid = result[result.length - 1];
               break;
             }
+            // SEARCH reads Bridge's index, which can lag the mailbox itself
+            // (QA 2026-11-25 B9: a large forward was in Sent but reported
+            // unverified). A just-sent copy is among the last messages added
+            // to Sent, so read their Message-IDs directly.
+            uid = await this.findAmongRecent(client, messageId, 20);
+            if (uid !== undefined) break;
           } finally {
             lock.release();
           }
@@ -1714,6 +1720,22 @@ export class ImapService {
     } finally {
       await client.logout().catch(() => {});
     }
+  }
+
+  /**
+   * UID of the message with this Message-ID among the last `count` messages
+   * added to the selected mailbox (by sequence number, i.e. order added —
+   * right for "did my APPEND/send land", unlike "newest by date").
+   */
+  private async findAmongRecent(client: ImapFlow, messageId: string, count: number): Promise<number | undefined> {
+    const exists = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists : 0;
+    if (!exists) return undefined;
+    const want = messageId.replace(/^<|>$/g, "").toLowerCase();
+    let found: number | undefined;
+    for await (const msg of client.fetch(`${Math.max(1, exists - count + 1)}:*`, { uid: true, envelope: true })) {
+      if ((msg.envelope?.messageId ?? "").replace(/^<|>$/g, "").toLowerCase() === want) found = msg.uid;
+    }
+    return found;
   }
 
   /**
