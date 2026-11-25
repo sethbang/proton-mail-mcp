@@ -1496,6 +1496,11 @@ export class ImapService {
       // it (observed +1 over and −2 under on real attachments), since
       // the true count depends on padding and exact line wrapping we don't have
       // without the bytes. Close enough for display/budgeting; surfaced with `~`.
+      // A part shorter than one line has no line breaks to discount: 4 chars
+      // -> 3 bytes. Scaling it by 76/78 showed a 3-byte file as ~2 (QA
+      // 2026-11-27). Longer parts keep the wrapped-line estimate, which
+      // matched sizes observed on Bridge exactly.
+      if (encodedSize < 78) return Math.floor((encodedSize * 3) / 4);
       return Math.floor((encodedSize * 76 * 3) / (78 * 4));
     }
     return encodedSize;

@@ -326,7 +326,8 @@ export function validateImapFlag(flag: string): string {
     throw new Error(`Invalid IMAP flag: ${flag}. System flags must be one of ${[...SYSTEM_FLAGS].join(", ")}`);
   }
   // Custom keywords: alphanumeric + underscore
-  if (/^[A-Za-z0-9_]+$/.test(flag)) {
+  // Custom keywords, including RFC 5788 "$"-prefixed ones such as $Forwarded.
+  if (/^\$?[A-Za-z0-9_]+$/.test(flag)) {
     return flag;
   }
   // A non-backslash flag that failed the keyword regex is a malformed user
@@ -484,6 +485,7 @@ import sanitizeHtmlLib from "sanitize-html";
 export function sanitizeEmailHtmlWithReport(html: string): { html: string; notes: string[] } {
   let checkboxes = 0;
   let remoteImages = 0;
+  let withAlt = 0;
   const pre = html
     .replace(/<input\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
       if (!/\btype\s*=\s*["']?checkbox/i.test(tag)) return tag;
@@ -497,16 +499,22 @@ export function sanitizeEmailHtmlWithReport(html: string): { html: string; notes
       remoteImages++;
       const alt = /\balt\s*=\s*("([^"]*)"|'([^']*)')/i.exec(tag);
       const text = (alt?.[2] ?? alt?.[3] ?? "").trim();
+      if (text) withAlt++;
       return text ? `[${escapeText(text)}]` : "";
     });
   const out = sanitizeEmailHtml(pre)
     .replace(/<p>\s*<\/p>/g, "")
     .replace(/([☐☑]) {2,}/g, "$1 ");
   const notes: string[] = [];
-  if (remoteImages) {
+  // Remote images can track opens, so none are kept; say what replaced them.
+  if (withAlt) {
     notes.push(
-      `${remoteImages} remote image${remoteImages === 1 ? "" : "s"} replaced by ${remoteImages === 1 ? "its" : "their"} alt text (remote images can track opens)`,
+      `${withAlt} remote image${withAlt === 1 ? "" : "s"} replaced by ${withAlt === 1 ? "its" : "their"} alt text`,
     );
+  }
+  if (remoteImages - withAlt) {
+    const n = remoteImages - withAlt;
+    notes.push(`${n} remote image${n === 1 ? "" : "s"} without alt text removed`);
   }
   if (checkboxes) notes.push(`${checkboxes} task checkbox${checkboxes === 1 ? "" : "es"} shown as ☐/☑`);
   return { html: out, notes };

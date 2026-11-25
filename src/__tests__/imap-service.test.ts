@@ -1739,6 +1739,8 @@ describe("ImapService", () => {
       expect(ImapService.decodedSizeEstimate(77440, "base64")).toBe(56590);
       // Encoding token casing varies by server; must still trigger the branch.
       expect(ImapService.decodedSizeEstimate(58068, "BASE64")).toBe(42434);
+      // A part shorter than one base64 line: a 3-byte file is 4 chars.
+      expect(ImapService.decodedSizeEstimate(4, "base64")).toBe(3);
       // Non-base64 transfer encodings have encoded ≈ decoded → passthrough.
       expect(ImapService.decodedSizeEstimate(5000, "7bit")).toBe(5000);
       expect(ImapService.decodedSizeEstimate(5000, "quoted-printable")).toBe(5000);
