@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import type { ConnectionOptions } from "node:tls";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
@@ -44,6 +45,8 @@ export interface EmailMessage {
   fromName?: string;
   inReplyTo?: string;
   references?: string | string[];
+  /** Message-ID to send with; generated when absent (see sendEmail). */
+  messageId?: string;
   attachments?: EmailAttachment[];
 }
 
@@ -137,6 +140,7 @@ export class EmailService {
     const from = safeName ? `"${safeName}" <${this.fromEmail}>` : this.fromEmail;
     return {
       from,
+      messageId: message.messageId,
       to: message.to,
       cc: message.cc,
       bcc: message.bcc,
@@ -164,6 +168,12 @@ export class EmailService {
       console.error(`[Email] Sending email to: ${message.to}`);
     }
 
+    // Our own Message-ID, so a failed send can be traced: Bridge saves a
+    // draft before sending and keeps it when the send fails (QA 2026-11-27).
+    message = {
+      ...message,
+      messageId: message.messageId ?? `<${randomUUID()}@${this.fromEmail.split("@")[1] ?? "localhost"}>`,
+    };
     try {
       const info = await this.transporter.sendMail(this.buildMessageOptions(message));
 
@@ -174,6 +184,8 @@ export class EmailService {
     } catch (error) {
       // Error is logged here for diagnostics; caller (index.ts) sanitizes before returning to MCP client
       console.error(`[Error] Failed to send email: ${error instanceof Error ? error.message : String(error)}`);
+      if (error && typeof error === "object")
+        (error as { attemptedMessageId?: string }).attemptedMessageId = message.messageId;
       throw tagMailError(this.markStartTls(error), this.context);
     }
   }

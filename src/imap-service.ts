@@ -2205,6 +2205,10 @@ export class ImapService {
           const headersStr = msg && msg.headers ? msg.headers.toString("utf-8") : "";
           const match = headersStr.match(/^Reply-To:\s*(.+(?:\r?\n[ \t]+.+)*)/im);
           if (match) replyTo = match[1].replace(/\r?\n[ \t]+/g, " ").trim();
+          // Your own sent mail is read; Proton leaves the Sent copy unread,
+          // which piled up unread counts and "Still unread" hints (QA
+          // 2026-11-27). Best-effort.
+          await client.messageFlagsAdd(String(uid), ["\\Seen"], { uid: true }).catch(() => {});
         } finally {
           lock.release();
         }

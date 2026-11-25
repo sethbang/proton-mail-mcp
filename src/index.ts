@@ -454,6 +454,41 @@ function threadingFor(original: { messageId: string; extraHeaders?: Record<strin
   return { inReplyTo: original.messageId, references };
 }
 
+/**
+ * After a failed send: Bridge saves a draft before sending and keeps it when
+ * the send fails (QA 2026-11-27), so say where it is. Matched by the
+ * Message-ID we generated for the send; best-effort and never throws.
+ */
+async function leftoverDraftNote(error: unknown): Promise<string> {
+  const messageId = (error as { attemptedMessageId?: string } | null)?.attemptedMessageId;
+  if (!messageId) return "";
+  try {
+    const drafts = (await imapService.getSpecialFolders()).drafts ?? "Drafts";
+    const uid = await imapService.findByMessageId(drafts, messageId);
+    return uid !== undefined
+      ? ` Bridge kept a copy of the failed message in ${drafts} (UID ${uid}); delete it with delete_message, or fix it and send it with send_draft.`
+      : "";
+  } catch {
+    return "";
+  }
+}
+
+/** A note for recipients that are no-reply addresses, where a reply goes nowhere (QA 2026-11-27). */
+function noReplyNotes(lists: (string | undefined)[]): string[] {
+  const noReply = [
+    ...new Set(
+      lists
+        .flatMap((l) => addressesIn(l))
+        .filter((a) => /^(no-?reply|do-?not-?reply|donotreply|mailer-daemon|postmaster)([+.@-]|$)/i.test(a)),
+    ),
+  ];
+  return noReply.length
+    ? [
+        `${noReply.join(", ")} ${noReply.length === 1 ? "looks like a no-reply address" : "look like no-reply addresses"}; a reply there probably won't be read.`,
+      ]
+    : [];
+}
+
 /** A note on its own paragraph, or nothing. */
 function noteLine(note: string | undefined): string {
   return note ? `\n\n${note}` : "";
@@ -1351,7 +1386,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${dryRun ? "Dry run stopped" : "Failed to send email"}: ${sanitizeError(error)}`,
+                text: `${dryRun ? "Dry run stopped" : "Failed to send email"}: ${sanitizeError(error)}${dryRun ? "" : await leftoverDraftNote(error)}`,
               },
             ],
             isError: true,
@@ -1521,7 +1556,7 @@ function registerTools(server: McpServer): void {
               isHtml: resolved.isHtml,
               sanitized: resolved.sanitized,
               outbound,
-              notes: originalNotes(original),
+              notes: [...originalNotes(original), ...noReplyNotes([to, replyCC])],
             });
           }
           // A draft isn't sent; the outbound guard applies when it is (send_draft).
@@ -1551,9 +1586,10 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${tokenPrefix}${leadingVerb} to ${to}${replyCC ? ` with CC to ${replyCC}` : ""}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}${originalNotes(
-                  original,
-                )
+                text: `${tokenPrefix}${leadingVerb} to ${to}${replyCC ? ` with CC to ${replyCC}` : ""}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}${[
+                  ...originalNotes(original),
+                  ...noReplyNotes([to, replyCC]),
+                ]
                   .map((n) => ` Note: ${n}`)
                   .join("")}`,
               },
@@ -1565,7 +1601,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${dryRun ? "Dry run stopped" : "Failed to reply"}: ${sanitizeError(error)}`,
+                text: `${dryRun ? "Dry run stopped" : "Failed to reply"}: ${sanitizeError(error)}${dryRun ? "" : await leftoverDraftNote(error)}`,
               },
             ],
             isError: true,
@@ -1690,7 +1726,7 @@ function registerTools(server: McpServer): void {
               isHtml: resolved.isHtml,
               sanitized: resolved.sanitized,
               outbound,
-              notes: originalNotes(original),
+              notes: [...originalNotes(original), ...noReplyNotes([to, replyCC])],
             });
           }
           // A draft isn't sent; the outbound guard applies when it is (send_draft).
@@ -1719,9 +1755,10 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${tokenPrefix}${leadingVerb} to ${to}${replyCC ? ` with CC to ${replyCC}` : ""}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}${originalNotes(
-                  original,
-                )
+                text: `${tokenPrefix}${leadingVerb} to ${to}${replyCC ? ` with CC to ${replyCC}` : ""}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}${[
+                  ...originalNotes(original),
+                  ...noReplyNotes([to, replyCC]),
+                ]
                   .map((n) => ` Note: ${n}`)
                   .join("")}`,
               },
@@ -1733,7 +1770,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${dryRun ? "Dry run stopped" : "Failed to reply-all"}: ${sanitizeError(error)}`,
+                text: `${dryRun ? "Dry run stopped" : "Failed to reply-all"}: ${sanitizeError(error)}${dryRun ? "" : await leftoverDraftNote(error)}`,
               },
             ],
             isError: true,
@@ -2002,7 +2039,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${dryRun ? "Dry run stopped" : "Failed to forward"}: ${sanitizeError(error)}`,
+                text: `${dryRun ? "Dry run stopped" : "Failed to forward"}: ${sanitizeError(error)}${dryRun ? "" : await leftoverDraftNote(error)}`,
               },
             ],
             isError: true,
