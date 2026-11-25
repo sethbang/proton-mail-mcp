@@ -222,6 +222,8 @@ export interface PermanentDeleteResult {
 
 export interface BulkFlagResult {
   affected: number;
+  /** UIDs where at least one requested change didn't stick (checked after the STORE). */
+  notAppliedUids?: number[];
   /** The UIDs changed. */
   uids?: number[];
   notFound: number[];
@@ -315,6 +317,8 @@ export interface PerFolderResult {
   notFound: number[];
   /** UIDs that exist but the server refused to act on. */
   failed?: number[];
+  /** UIDs where a flag change didn't stick. */
+  notApplied?: number[];
   error?: string;
 }
 
@@ -2692,13 +2696,26 @@ export class ImapService {
           flagsByUid.set(m.uid, new Set(m.flags ? [...m.flags] : []));
         }
         const notApplied: string[] = [];
+        // Per UID, so a change that didn't stick on some messages is visible
+        // too, not only one that failed on all of them (QA 2026-11-27).
+        const missedUids = new Set<number>();
         for (const f of flagsToAdd) {
-          if ([...flagsByUid.values()].every((s) => !s.has(f))) notApplied.push(f);
+          const missed = [...flagsByUid].filter(([, s]) => !s.has(f)).map(([u]) => u);
+          if (missed.length === flagsByUid.size && missed.length > 0) notApplied.push(f);
+          missed.forEach((u) => missedUids.add(u));
         }
         for (const f of flagsToRemove) {
-          if ([...flagsByUid.values()].every((s) => s.has(f))) notApplied.push(f);
+          const missed = [...flagsByUid].filter(([, s]) => s.has(f)).map(([u]) => u);
+          if (missed.length === flagsByUid.size && missed.length > 0) notApplied.push(f);
+          missed.forEach((u) => missedUids.add(u));
         }
-        return { affected: toUpdate.length, uids: toUpdate, notFound, notApplied };
+        return {
+          affected: toUpdate.length,
+          uids: toUpdate,
+          notFound,
+          notApplied,
+          notAppliedUids: [...missedUids].sort((a, b) => a - b),
+        };
       } finally {
         lock.release();
       }
@@ -3608,7 +3625,7 @@ export class ImapService {
     assertNoFlagOverlap(add, remove);
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       const r = await this.bulkUpdateFlags(folder, uids, add, remove);
-      return { folder, affected: r.affected, notFound: r.notFound };
+      return { folder, affected: r.affected, notFound: r.notFound, notApplied: r.notAppliedUids };
     });
   }
 

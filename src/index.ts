@@ -595,6 +595,30 @@ const attachmentsSchema = z
     "File attachments: base64 `content`, or a `path` inside ALLOW_FILE_ATTACH_DIR. Proton limits a message's attachments to 25 MB.",
   );
 
+/**
+ * Check attachments the way a send will (sandboxed path, file exists, total
+ * under 25 MB) without reading file contents, and return names and sizes
+ * for a dry run.
+ */
+async function inspectAttachments(
+  attachments: Array<{ filename?: string; content?: string; path?: string; contentType?: string }> | undefined,
+): Promise<{ filename: string; bytes: number }[]> {
+  if (!attachments?.length) return [];
+  const out: { filename: string; bytes: number }[] = [];
+  for (const a of attachments) {
+    if (a.path !== undefined) {
+      const file = await resolveAttachmentFile(a.path, ALLOW_FILE_ATTACH_DIR);
+      const stat = await fs.stat(file);
+      out.push({ filename: a.filename || file.split(/[\\/]/).pop() || "attachment", bytes: stat.size });
+    } else {
+      out.push({ filename: a.filename ?? "attachment", bytes: Buffer.from(a.content ?? "", "base64").length });
+    }
+  }
+  const total = out.reduce((n, a) => n + a.bytes, 0);
+  if (total > MAX_ATTACHMENT_BYTES) throw new Error("Attachments exceed Proton Mail's 25 MB limit for one message.");
+  return out;
+}
+
 /** Read `path` attachments from the allowed folder, so every attachment carries base64 content. */
 async function loadAttachments(
   attachments: Array<{ filename?: string; content?: string; path?: string; contentType?: string }> | undefined,
@@ -941,6 +965,8 @@ function buildSendDryRun(opts: {
   /** For a saved draft: its size as stored, shown instead of body length and format. */
   messageBytes?: number;
   attachmentCount?: number;
+  /** Names and sizes, when known, listed instead of just the count. */
+  attachmentList?: { filename: string; bytes: number }[];
   sanitized?: boolean;
   outbound: { external: string[]; blocked: boolean };
   /** Things the message leaves out or shortens, said up front. */
@@ -965,7 +991,12 @@ function buildSendDryRun(opts: {
       ? `  Message: ${opts.messageBytes} bytes as saved in Drafts (headers, body and attachments)`
       : `  Body: ${opts.bodyChars} char(s)${opts.isHtml ? ", HTML" : ", plain text"}${opts.sanitized ? " (sanitized)" : ""}`,
   );
-  if (opts.attachmentCount && opts.attachmentCount > 0) {
+  if (opts.attachmentList?.length) {
+    const total = opts.attachmentList.reduce((n, a) => n + a.bytes, 0);
+    lines.push(
+      `  Attachments: ${opts.attachmentList.map((a) => `${a.filename} (${a.bytes} bytes)`).join(", ")}; ${total} bytes of ${MAX_ATTACHMENT_BYTES} allowed`,
+    );
+  } else if (opts.attachmentCount && opts.attachmentCount > 0) {
     lines.push(`  Attachments: ${opts.attachmentCount}`);
   }
   if (external.length > 0) {
@@ -1013,8 +1044,11 @@ function formatThreadResult(result: ThreadOpResult, verb: string, destination?: 
   for (const p of result.perFolder) {
     const notFoundStr = p.notFound.length > 0 ? `, ${p.notFound.length} not found` : "";
     const failedStr = p.failed?.length ? `, ${p.failed.length} refused (UIDs ${p.failed.slice(0, 20).join(", ")})` : "";
+    const notAppliedStr = p.notApplied?.length
+      ? `, change didn't stick on ${p.notApplied.length} (UIDs ${p.notApplied.slice(0, 20).join(", ")}; Bridge may still be syncing, so retry in a minute)`
+      : "";
     const errStr = p.error ? `, error: ${p.error}` : "";
-    lines.push(`  ${p.folder}: ${p.affected} affected${notFoundStr}${failedStr}${errStr}`);
+    lines.push(`  ${p.folder}: ${p.affected} affected${notFoundStr}${failedStr}${notAppliedStr}${errStr}`);
   }
   if (result.alsoAffected.length > 0) {
     lines.push(
@@ -1027,7 +1061,7 @@ function formatThreadResult(result: ThreadOpResult, verb: string, destination?: 
 
 /** Whether any folder in a thread operation failed or refused messages (QA 2026-11-26). */
 function threadResultIsPartial(result: ThreadOpResult): boolean {
-  return result.perFolder.some((p) => !!p.error || (p.failed?.length ?? 0) > 0);
+  return result.perFolder.some((p) => !!p.error || (p.failed?.length ?? 0) > 0 || (p.notApplied?.length ?? 0) > 0);
 }
 
 /** A thread operation's tool result, an error when it only partly succeeded. */
@@ -1250,6 +1284,9 @@ function registerTools(server: McpServer): void {
               bodyChars: resolved.body.length,
               isHtml: resolved.isHtml,
               attachmentCount: attachments?.length,
+              // Same checks as a live send (sandbox, existence, 25 MB), without
+              // reading the files (QA 2026-11-27: the dry run skipped them).
+              attachmentList: await inspectAttachments(attachments),
               sanitized: resolved.sanitized,
               outbound,
             });
@@ -3589,11 +3626,14 @@ function registerTools(server: McpServer): void {
           const resolvedUids = uids ?? (await imapService.resolveUidsFromCriteria(folder, match as SearchCriteria));
           const result = await imapService.bulkUpdateFlags(folder, resolvedUids, flagsToAdd, flagsToRemove);
           const notFoundInfo = formatBulkNotFound(result.notFound, !!uids, true);
+          const missed = result.notAppliedUids ?? [];
           const notAppliedInfo =
             result.notApplied.length > 0
               ? ` Flags silently dropped by the server: ${result.notApplied.join(", ")}.`
-              : "";
-          const tokenPrefix = result.notApplied.length > 0 ? "[flags:partial] " : "";
+              : missed.length > 0
+                ? ` The change didn't stick on ${plural(missed.length, "message")} (UIDs ${missed.slice(0, 50).join(", ")}); Bridge may still be syncing, so retry in a minute.`
+                : "";
+          const tokenPrefix = result.notApplied.length > 0 || missed.length > 0 ? "[flags:partial] " : "";
           return {
             content: [
               {

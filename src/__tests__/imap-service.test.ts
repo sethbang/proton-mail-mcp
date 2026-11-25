@@ -5063,3 +5063,23 @@ describe("rename/delete_folder accept bare names (QA 2026-11-26)", () => {
     expect(result).toMatchObject({ path: "Labels/Work", isLabel: true });
   });
 });
+
+describe("bulkUpdateFlags reports per-UID misses (QA 2026-11-27)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("names the UIDs where a removal didn't stick, even when others succeeded", async () => {
+    mockFetch
+      .mockImplementationOnce(() => uidIter([1, 2]))
+      .mockImplementationOnce(() =>
+        uidIterWithFlags([
+          [1, []],
+          [2, ["\\Flagged"]],
+        ]),
+      );
+    const result = await makeService().bulkUpdateFlags("INBOX", [1, 2], [], ["\\Flagged"]);
+    expect(result.notApplied).toEqual([]);
+    expect(result.notAppliedUids).toEqual([2]);
+  });
+});

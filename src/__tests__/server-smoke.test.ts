@@ -562,6 +562,32 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       );
     }
 
+    // QA 2026-11-27: the dry run skipped the attachment checks a live send runs.
+    it(
+      "send_email dryRun checks attachment paths like a live send",
+      async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmm-attach-smoke-"));
+        try {
+          fs.writeFileSync(path.join(dir, "ok.txt"), "hello");
+          const env = { ALLOW_FILE_ATTACH_DIR: dir };
+          const base = { to: "smoke@example.com", subject: "s", body: "b", dryRun: true };
+          const escape = await callTool("send_email", env, undefined, { ...base, attachments: [{ path: "../x" }] });
+          expect(escape.isError).toBe(true);
+          expect(escape.text).toMatch(/Dry run stopped: .*escapes/);
+          const missing = await callTool("send_email", env, undefined, {
+            ...base,
+            attachments: [{ path: "nope.txt" }],
+          });
+          expect(missing.text).toMatch(/No file "nope.txt"/);
+          const good = await callTool("send_email", env, undefined, { ...base, attachments: [{ path: "ok.txt" }] });
+          expect(good.text).toContain("ok.txt (5 bytes)");
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      SPAWN_TIMEOUT_MS * 3,
+    );
+
     for (const [era, options] of [
       ["2025", undefined],
       ["2026-07-28", { versionNegotiation: { mode: { pin: "2026-07-28" as const } } }],
