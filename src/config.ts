@@ -44,10 +44,18 @@ export const SMTP_DEFAULT_NOTICE =
 /**
  * Shown at startup and by the doctor while NODE_TLS_REJECT_UNAUTHORIZED=0 is
  * set. Before 2.0.0 it was the workaround for IMAP over STARTTLS failing on
- * Bridge's certificate; 2.0.0 verifies that certificate properly.
+ * Bridge's certificate; 2.0.0 verifies that certificate properly, but only
+ * on 127.0.0.1: the certificate names no other host, so Bridge reached from
+ * another machine (or a container) can never pass the check.
  */
-export const INSECURE_TLS_NOTICE =
-  "NODE_TLS_REJECT_UNAUTHORIZED=0 is set, which turns off certificate checks for every connection. Since 2.0.0 Bridge's certificate is verified properly, so remove it from the server's environment (if the certificate is then rejected, see the README's Troubleshooting section).";
+export function insecureTlsNotice(settings: Pick<MailSettings, "smtp" | "imap">): string {
+  const off = "NODE_TLS_REJECT_UNAUTHORIZED=0 is set, which turns off certificate checks for every connection.";
+  const remote = [settings.imap, settings.smtp].filter((e) => !isLoopbackHost(e.host)).map((e) => e.host);
+  if (remote.length === 0) {
+    return `${off} Since 2.0.0 Bridge's certificate is verified properly, so remove it from the server's environment (if the certificate is then rejected, see the README's Troubleshooting section).`;
+  }
+  return `${off} Bridge's certificate is only valid for 127.0.0.1, so a connection to ${[...new Set(remote)].join(" / ")} can't pass verification with it removed. If that host is Proton Mail Bridge on another machine, reach it through a tunnel to 127.0.0.1 (e.g. ssh -L 1143:127.0.0.1:1143) and remove the variable; otherwise keep it knowing it disables all certificate checks.`;
+}
 
 export interface MailSettings {
   smtp: MailEndpoint;

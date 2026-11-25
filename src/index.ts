@@ -20,7 +20,7 @@ import {
   ConfigError,
   scrubUnexpandedPlaceholders,
   SMTP_DEFAULT_NOTICE,
-  INSECURE_TLS_NOTICE,
+  insecureTlsNotice,
 } from "./config.js";
 import type { MailSettings } from "./config.js";
 import { diagnose, formatReport } from "./doctor.js";
@@ -4125,7 +4125,7 @@ async function main() {
     console.error(`[Info] ${SMTP_DEFAULT_NOTICE}`);
   }
   if (mailSettings.insecureTls) {
-    console.error(`[Warning] ${INSECURE_TLS_NOTICE}`);
+    console.error(`[Warning] ${insecureTlsNotice(mailSettings)}`);
   }
 
   // Warn if connecting to remote hosts without TLS

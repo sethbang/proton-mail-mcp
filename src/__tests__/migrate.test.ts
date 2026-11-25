@@ -65,6 +65,13 @@ describe("assessEntry", () => {
     expect(assessEntry("x", bridgeEntry).pin).toEqual({});
   });
 
+  it("doesn't advise removing the TLS workaround when Bridge is on another host", () => {
+    const remote = { ...bridgeEntry, env: { ...bridgeEntry.env, IMAP_HOST: "10.0.0.5" } };
+    const notes = assessEntry("x", remote).notes.join(" ");
+    expect(notes).toMatch(/Keep it, or reach Bridge through a tunnel/);
+    expect(notes).not.toContain("10.0.0.5");
+  });
+
   it("advises on the TLS workaround and unpinned npx without changing them", () => {
     expect(assessEntry("x", bridgeEntry).notes.join(" ")).toMatch(/NODE_TLS_REJECT_UNAUTHORIZED=0/);
     expect(assessEntry("x", npxEntry).notes.join(" ")).toMatch(/proton-mail-mcp@1/);

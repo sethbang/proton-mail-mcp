@@ -38,7 +38,9 @@ While `PROTONMAIL_HOST` is unset, the server says so at startup and in `check_co
 2. Restart the client and run `check_connection`. Expect `login accepted` for IMAP and SMTP.
 3. If the certificate is rejected (common on Linux), export it from Bridge (Settings → Advanced → Export TLS certificates) and set `NODE_EXTRA_CA_CERTS` to the exported certificate file in the server's `env`. Use `127.0.0.1` as the host, not `localhost`.
 
-`migrate` points out this variable but doesn't remove it, because whether you can remove it depends on step 3.
+**Bridge on another machine or in a container?** Bridge's certificate is only valid for `127.0.0.1`, so it can't be verified at any other address, and removing the variable will break the connection. Either reach Bridge through a tunnel to `127.0.0.1` (for example `ssh -L 1143:127.0.0.1:1143 -L 1025:127.0.0.1:1025 bridge-host`) and then remove it, or keep it knowing that it turns off certificate checks. `migrate`, the startup warning and `check_connection` tell the two cases apart.
+
+`migrate` points out this variable but doesn't remove it, because whether you can remove it depends on step 3 and on where Bridge runs.
 
 ### 3. Is anything else listening on Bridge's ports?
 

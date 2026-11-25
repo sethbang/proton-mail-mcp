@@ -17,6 +17,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isLoopbackHost } from "./validation.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -107,8 +108,12 @@ export function assessEntry(location: string, entry: ServerEntry): Finding {
     );
   }
   if (env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
+    // Host values are compared, never printed.
+    const hosts = [env.IMAP_HOST, env.PROTONMAIL_HOST].map((h) => (typeof h === "string" && h ? h : "127.0.0.1"));
     notes.push(
-      "NODE_TLS_REJECT_UNAUTHORIZED=0 turns off certificate checks for the whole server. 2.0 verifies Bridge's certificate itself: remove it, restart the client, and run check_connection. Not changed by --write.",
+      hosts.every((h) => isLoopbackHost(h))
+        ? "NODE_TLS_REJECT_UNAUTHORIZED=0 turns off certificate checks for the whole server. 2.0 verifies Bridge's certificate itself: remove it, restart the client, and run check_connection. Not changed by --write."
+        : "NODE_TLS_REJECT_UNAUTHORIZED=0 turns off certificate checks for the whole server, but this entry reaches a mail host other than this machine, and Bridge's certificate is only valid for 127.0.0.1. Keep it, or reach Bridge through a tunnel to 127.0.0.1 and then remove it. Not changed by --write.",
     );
   }
   const args = Array.isArray(entry.args) ? entry.args.filter((a): a is string => typeof a === "string") : [];

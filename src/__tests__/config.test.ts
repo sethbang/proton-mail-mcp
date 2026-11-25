@@ -8,6 +8,7 @@ import {
   endpointTimeouts,
   ConfigError,
   scrubUnexpandedPlaceholders,
+  insecureTlsNotice,
 } from "../config.js";
 
 let dir: string;
@@ -141,5 +142,17 @@ describe("scrubUnexpandedPlaceholders", () => {
     const settings = loadMailSettings(env);
     expect(settings.imap.port).toBe(1143);
     expect(settings.passwordSource).toBe("PROTONMAIL_PASSWORD_COMMAND");
+  });
+});
+
+describe("insecureTlsNotice", () => {
+  it("advises removal only when Bridge is on this machine", () => {
+    const local = loadMailSettings({ PROTONMAIL_HOST: "127.0.0.1" });
+    expect(insecureTlsNotice(local)).toMatch(/remove it/);
+    const remote = loadMailSettings({ IMAP_HOST: "bridge.lan", PROTONMAIL_HOST: "127.0.0.1" });
+    const text = insecureTlsNotice(remote);
+    expect(text).toMatch(/only valid for 127\.0\.0\.1/);
+    expect(text).toContain("bridge.lan");
+    expect(text).toMatch(/tunnel/);
   });
 });

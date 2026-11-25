@@ -767,7 +767,9 @@ function describeMailError(error: Error, name: string): string | undefined {
         error.message,
       ))
   ) {
-    if (!local) return `${name}: the server's TLS certificate was rejected${at} — check the host name.`;
+    if (!local) {
+      return `${name}: the server's TLS certificate was rejected${at}. If this is Proton Mail Bridge on another machine: its certificate is only valid for 127.0.0.1, so connect through a tunnel to 127.0.0.1 (e.g. ssh -L) instead. Otherwise check the host name.`;
+    }
     const named = ctx.host !== "127.0.0.1" && !isIPv4(ctx.host);
     return `${name}: Proton Mail Bridge's TLS certificate was rejected${at}. ${
       named
