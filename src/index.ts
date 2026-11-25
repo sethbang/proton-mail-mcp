@@ -311,6 +311,15 @@ const imapConfig: ImapConfig = {
 const emailService = new EmailService(emailConfig);
 const imapService = new ImapService(imapConfig);
 
+/** Zod check for one IMAP flag, reporting validateImapFlag's specific correction. */
+function flagCheck(flag: string, ctx: z.RefinementCtx): void {
+  try {
+    validateImapFlag(flag);
+  } catch (e) {
+    ctx.addIssue({ code: "custom", message: e instanceof Error ? e.message : String(e) });
+  }
+}
+
 /**
  * Zod check for a recipient list field: accepts the forms parseAddressList
  * does, and names the entries it can't use instead of a generic "each address
@@ -2297,28 +2306,18 @@ function registerTools(server: McpServer): void {
       {
         title: "Update message flags",
         description:
-          'Add or remove flags on an email message. System flags (RFC 3501): \\\\Seen (read), \\\\Flagged (starred), \\\\Answered, \\\\Draft, \\\\Deleted, \\\\Recent. User-defined keywords without a backslash prefix are also accepted (alphanumeric + underscore, e.g. "Important", "Custom_Tag"), but Proton Mail Bridge has been observed to silently drop user keywords — any flags the server did not actually apply are reported in the response as "no-op (not applied)".\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. The same UID can refer to different messages in different folders — always pair a UID with the folder it came from.',
+          'Add or remove flags on an email message. System flags (RFC 3501): \\\\Seen (read), \\\\Flagged (starred), \\\\Answered, \\\\Draft. \\\\Recent is server-managed and \\\\Deleted does not delete on Proton, so both are refused (use delete_message to delete). Flags are case-sensitive and need the backslash; near misses like \"Seen\" get a correction. User-defined keywords without a backslash prefix are also accepted (alphanumeric + underscore, e.g. "Important", "Custom_Tag"), but Proton Mail Bridge has been observed to silently drop user keywords — any flags the server did not actually apply are reported in the response as "no-op (not applied)".\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. The same UID can refer to different messages in different folders — always pair a UID with the folder it came from.',
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("Message UID"),
           folder: z.string().optional().default("INBOX").describe("Folder containing the message (default: INBOX)"),
           flagsToAdd: z
-            .array(
-              z.string().refine((f) => {
-                validateImapFlag(f);
-                return true;
-              }, "Invalid IMAP flag format"),
-            )
+            .array(z.string().superRefine(flagCheck))
             .optional()
             .default([])
             .describe('Flags to add (e.g. ["\\\\Seen", "\\\\Flagged"])'),
           flagsToRemove: z
-            .array(
-              z.string().refine((f) => {
-                validateImapFlag(f);
-                return true;
-              }, "Invalid IMAP flag format"),
-            )
+            .array(z.string().superRefine(flagCheck))
             .optional()
             .default([])
             .describe('Flags to remove (e.g. ["\\\\Seen"])'),
@@ -2882,24 +2881,14 @@ function registerTools(server: McpServer): void {
               "Search criteria selecting the messages to update (same fields as search_messages). Mutually exclusive with `uids`.",
             ),
           flagsToAdd: z
-            .array(
-              z.string().refine((f) => {
-                validateImapFlag(f);
-                return true;
-              }, "Invalid IMAP flag format"),
-            )
+            .array(z.string().superRefine(flagCheck))
             .optional()
             .default([])
             .describe(
               'Flags to add across all selected messages. System flags include the backslash (e.g. ["\\\\Seen"]); user keywords are bare (e.g. ["Important"]). At least one of flagsToAdd/flagsToRemove must be non-empty.',
             ),
           flagsToRemove: z
-            .array(
-              z.string().refine((f) => {
-                validateImapFlag(f);
-                return true;
-              }, "Invalid IMAP flag format"),
-            )
+            .array(z.string().superRefine(flagCheck))
             .optional()
             .default([])
             .describe('Flags to remove across all selected messages (e.g. ["\\\\Seen"] to mark unread).'),
@@ -3691,24 +3680,14 @@ function registerTools(server: McpServer): void {
               "RFC 5322 Message-ID of any message in the thread (e.g. `<abc@example.com>`); the whole reply chain is resolved from it.",
             ),
           flagsToAdd: z
-            .array(
-              z.string().refine((f) => {
-                validateImapFlag(f);
-                return true;
-              }, "Invalid IMAP flag format"),
-            )
+            .array(z.string().superRefine(flagCheck))
             .optional()
             .default([])
             .describe(
               'Flags to add to every message in the thread. System flags include the backslash (e.g. ["\\\\Seen", "\\\\Flagged"]); user keywords are bare alphanumerics (e.g. ["Important"]). At least one of flagsToAdd/flagsToRemove must be non-empty.',
             ),
           flagsToRemove: z
-            .array(
-              z.string().refine((f) => {
-                validateImapFlag(f);
-                return true;
-              }, "Invalid IMAP flag format"),
-            )
+            .array(z.string().superRefine(flagCheck))
             .optional()
             .default([])
             .describe(

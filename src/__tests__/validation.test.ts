@@ -165,7 +165,6 @@ describe("validateImapFlag", () => {
     expect(validateImapFlag("\\Flagged")).toBe("\\Flagged");
     expect(validateImapFlag("\\Answered")).toBe("\\Answered");
     expect(validateImapFlag("\\Draft")).toBe("\\Draft");
-    expect(validateImapFlag("\\Deleted")).toBe("\\Deleted");
   });
 
   it("accepts custom keyword flags", () => {
@@ -200,12 +199,18 @@ describe("validateImapFlag", () => {
       expect(msg).toContain("\\Flagged");
       expect(msg).toContain("\\Answered");
       expect(msg).toContain("\\Draft");
-      expect(msg).toContain("\\Deleted");
     }
   });
 
-  it("accepts \\Recent as a system flag", () => {
-    expect(validateImapFlag("\\Recent")).toBe("\\Recent");
+  it("refuses \\Recent and \\Deleted with what to use instead (QA 2026-11-25)", () => {
+    expect(() => validateImapFlag("\\Recent")).toThrow(/server manages it/);
+    expect(() => validateImapFlag("\\Deleted")).toThrow(/Use delete_message/);
+  });
+
+  it("corrects system flags written without the backslash or in another case", () => {
+    expect(() => validateImapFlag("Seen")).toThrow("Did you mean \\Seen?");
+    expect(() => validateImapFlag("\\seen")).toThrow("Did you mean \\Seen?");
+    expect(() => validateImapFlag("flagged")).toThrow("Did you mean \\Flagged?");
   });
 });
 

@@ -279,18 +279,35 @@ export function externalRecipientAddresses(recipientLists: (string | undefined)[
 }
 
 /**
- * RFC 3501 system flags. IMAP servers silently drop unknown `\`-prefixed flags
- * on STORE, so we whitelist the known set rather than accepting any `\Word`.
+ * System flags a client may set (RFC 3501). IMAP servers silently drop
+ * unknown `\`-prefixed flags on STORE, so only these are accepted.
+ * `\Recent` is set by the server alone, and `\Deleted` without an expunge
+ * just marks the message (it stays visible and is never removed by Proton),
+ * so both are refused with a pointer to what the caller wants.
  */
-const SYSTEM_FLAGS = new Set(["\\Seen", "\\Flagged", "\\Answered", "\\Draft", "\\Deleted", "\\Recent"]);
+const SYSTEM_FLAGS = new Set(["\\Seen", "\\Flagged", "\\Answered", "\\Draft"]);
+const ALL_SYSTEM_FLAGS = ["\\Seen", "\\Flagged", "\\Answered", "\\Draft", "\\Deleted", "\\Recent"];
 
 /**
- * Validate an IMAP flag string. Accepts RFC 3501 system flags only
- * (not arbitrary `\Word`), plus custom keywords (alphanumeric + underscore).
+ * Validate an IMAP flag string: a settable system flag, or a custom keyword
+ * (alphanumeric + underscore). Near misses get a pointed correction — QA
+ * (2026-11-25, pain point 17) found "Seen" silently treated as a keyword.
  */
 export function validateImapFlag(flag: string): string {
   if (SYSTEM_FLAGS.has(flag)) {
     return flag;
+  }
+  const system = ALL_SYSTEM_FLAGS.find((f) => f.slice(1).toLowerCase() === flag.replace(/^\\/, "").toLowerCase());
+  if (system === "\\Recent") {
+    throw new Error("\\Recent can't be set or cleared: the server manages it. Use \\Seen for read/unread.");
+  }
+  if (system === "\\Deleted") {
+    throw new Error(
+      "\\Deleted only marks a message; Proton never removes it that way. Use delete_message (or bulk_delete) to delete.",
+    );
+  }
+  if (system && system !== flag) {
+    throw new Error(`Invalid IMAP flag: ${flag}. Did you mean ${system}? System flags start with a backslash.`);
   }
   // Reject any other backslash-prefixed value — IMAP would silently drop it.
   if (flag.startsWith("\\")) {
