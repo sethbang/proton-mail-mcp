@@ -53,6 +53,12 @@ export interface MessageSummary {
    * stale-snapshot problem on Proton's label-cascade model.
    */
   messageId?: string;
+  /**
+   * Bridge's X-Pm-Internal-Id: the identity of the Proton message, shared by
+   * its mailbox copies and not by other messages with the same Message-ID.
+   * Fetched where copies are merged (threads); undefined elsewhere.
+   */
+  internalId?: string;
 }
 
 /** One page of a message listing. */
@@ -163,6 +169,8 @@ export interface MoveResult {
 export interface BulkMoveResult {
   moved: number;
   notFound: number[];
+  /** UIDs that exist but the server refused to move. */
+  failed?: number[];
   newUids: number[];
   destination: string;
 }
@@ -274,6 +282,8 @@ export interface PerFolderResult {
   folder: string;
   affected: number;
   notFound: number[];
+  /** UIDs that exist but the server refused to act on. */
+  failed?: number[];
   error?: string;
 }
 
@@ -2265,13 +2275,17 @@ export class ImapService {
     const byMsgId = new Map<string, ThreadMember[]>();
     const noMsgId: ThreadMember[] = [];
     for (const row of rows) {
-      if (!row.messageId) {
+      // One Proton message = one X-Pm-Internal-Id. Alias deliveries share a
+      // Message-ID but are separate messages (QA 2026-11-26), so the
+      // Message-ID is only the fallback key, for servers without the header.
+      const key = row.internalId ?? row.messageId;
+      if (!key) {
         noMsgId.push(row);
         continue;
       }
-      const list = byMsgId.get(row.messageId) ?? [];
+      const list = byMsgId.get(key) ?? [];
       list.push(row);
-      byMsgId.set(row.messageId, list);
+      byMsgId.set(key, list);
     }
     const rank = (folder: string) =>
       folder === seedFolder ? 0 : folder.toUpperCase() === "INBOX" ? 1 : /^all mail$/i.test(folder) ? 3 : 2;
@@ -2342,8 +2356,15 @@ export class ImapService {
     const uidList = [...uids].slice(0, limit);
     const fetchRange = uidList.join(",");
     const messages: MessageSummary[] = [];
-    for await (const msg of client.fetch(fetchRange, { uid: true, envelope: true, flags: true }, { uid: true })) {
-      messages.push(this.toSummary(msg));
+    for await (const msg of client.fetch(
+      fetchRange,
+      { uid: true, envelope: true, flags: true, headers: ["x-pm-internal-id"] },
+      { uid: true },
+    )) {
+      const summary = this.toSummary(msg);
+      const id = /^x-pm-internal-id:\s*(.+)$/im.exec(msg.headers?.toString("utf-8") ?? "")?.[1]?.trim();
+      if (id) summary.internalId = id;
+      messages.push(summary);
     }
     messages.sort((a, b) => {
       const da = a.date ? new Date(a.date).getTime() : 0;
@@ -2392,7 +2413,9 @@ export class ImapService {
               destination,
             ));
           }
-          if (result === false) return { moved: 0, notFound: uids, newUids: [], destination };
+          // Refused (e.g. out of All Mail): these UIDs exist, so they failed
+          // rather than went missing (QA 2026-11-26 reported them "notFound").
+          if (result === false) return { moved: 0, notFound, failed: toMove, newUids: [], destination };
         }
 
         const newUids = toMove.map((u) => result.uidMap?.get(u)).filter((v): v is number => typeof v === "number");
@@ -2496,6 +2519,7 @@ export class ImapService {
       return {
         deleted: move.moved,
         notFound: move.notFound,
+        failed: move.failed,
         newUids: move.newUids,
         destination: move.destination,
       };
@@ -3358,7 +3382,9 @@ export class ImapService {
     const orphans = members.filter(
       (m) =>
         /^all mail$/i.test(m.folder ?? "") &&
-        (!m.otherFolders || m.otherFolders.length === 0) &&
+        // Its only other copies (if any) are in All Mail too: alias copies
+        // used to be merged into one such row and never rerouted.
+        (m.otherFolders ?? []).every((f) => /^all mail$/i.test(f)) &&
         m.messageId &&
         !idsWithRealFolder.has(m.messageId),
     );
@@ -3384,8 +3410,14 @@ export class ImapService {
           try {
             const lock = await this.lockFolder(client, folder);
             try {
-              const result = await client.search({ header: { "Message-ID": mid } }, { uid: true });
-              if (result && result.length > 0) {
+              let result = (await client.search({ header: { "Message-ID": mid } }, { uid: true })) || [];
+              // Same Message-ID isn't the same message: keep the copy with
+              // this orphan's Internal-Id when Bridge provides one.
+              if (orphan.internalId && result.length > 0) {
+                const ids = await this.internalIds(client, result);
+                result = result.filter((u) => ids.get(u) === orphan.internalId);
+              }
+              if (result.length > 0) {
                 found = folder;
                 // Capture the UID *in this real folder* too. The orphan still
                 // carries its All Mail UID, which is invalid in `found` — leaving
@@ -3425,14 +3457,14 @@ export class ImapService {
         return { folder, affected: 0, notFound: [] };
       }
       const r = await this.bulkMove(folder, uids, destination);
-      return { folder, affected: r.moved, notFound: r.notFound };
+      return { folder, affected: r.moved, notFound: r.notFound, failed: r.failed };
     });
   }
 
   async deleteThread(messageId: string, permanent: boolean, acrossFolders: boolean): Promise<ThreadOpResult> {
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       const r = await this.bulkDelete(folder, uids, permanent);
-      return { folder, affected: r.deleted, notFound: r.notFound };
+      return { folder, affected: r.deleted, notFound: r.notFound, failed: r.failed };
     });
   }
 

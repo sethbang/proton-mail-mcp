@@ -844,18 +844,36 @@ function acrossFoldersDryRunHint(acrossFolders: boolean, scannedFolders?: string
 }
 
 function formatThreadResult(result: ThreadOpResult, verb: string, destination?: string): string {
+  const partial = threadResultIsPartial(result);
   const lines = [
-    `${verb} ${plural(result.total, "message")} across ${plural(result.perFolder.length, "folder")}${destination ? ` (destination: ${destination})` : ""}:`,
+    `${partial ? "[partial] " : ""}${verb} ${plural(result.total, "message")} across ${plural(result.perFolder.length, "folder")}${destination ? ` (destination: ${destination})` : ""}:`,
   ];
   for (const p of result.perFolder) {
-    const notFoundStr = p.notFound.length > 0 ? `, ${p.notFound.length} notFound` : "";
+    const notFoundStr = p.notFound.length > 0 ? `, ${p.notFound.length} not found` : "";
+    const failedStr = p.failed?.length ? `, ${p.failed.length} refused (UIDs ${p.failed.slice(0, 20).join(", ")})` : "";
     const errStr = p.error ? `, error: ${p.error}` : "";
-    lines.push(`  ${p.folder}: ${p.affected} affected${notFoundStr}${errStr}`);
+    lines.push(`  ${p.folder}: ${p.affected} affected${notFoundStr}${failedStr}${errStr}`);
   }
   if (result.alsoAffected.length > 0) {
-    lines.push(`Also affected, because Proton stores each message once: ${formatCopies(result.alsoAffected)}.`);
+    lines.push(
+      `Also shown in, and changing with them: ${formatCopies(result.alsoAffected)} (Bridge can take a minute or two to show it).`,
+    );
   }
+  if (partial) lines.push("Some messages were not changed; see the counts above. Nothing else was rolled back.");
   return lines.join("\n");
+}
+
+/** Whether any folder in a thread operation failed or refused messages (QA 2026-11-26). */
+function threadResultIsPartial(result: ThreadOpResult): boolean {
+  return result.perFolder.some((p) => !!p.error || (p.failed?.length ?? 0) > 0);
+}
+
+/** A thread operation's tool result, an error when it only partly succeeded. */
+function threadResult(result: ThreadOpResult, verb: string, destination?: string) {
+  return {
+    content: [{ type: "text" as const, text: formatThreadResult(result, verb, destination) }],
+    ...(threadResultIsPartial(result) ? { isError: true } : {}),
+  };
 }
 
 /** "Sent UID 19, INBOX UID 27". */
@@ -3943,7 +3961,7 @@ function registerTools(server: McpServer): void {
             return { content: [{ type: "text" as const, text }] };
           }
           const result = await imapService.moveThread(messageId, destination, acrossFolders);
-          return { content: [{ type: "text" as const, text: formatThreadResult(result, "Moved", destination) }] };
+          return threadResult(result, "Moved", destination);
         } catch (error) {
           console.error(`[Error] move_thread failed: ${error instanceof Error ? error.message : String(error)}`);
           return {
@@ -4011,14 +4029,7 @@ function registerTools(server: McpServer): void {
             return { content: [{ type: "text" as const, text }] };
           }
           const result = await imapService.deleteThread(messageId, permanent, acrossFolders);
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: formatThreadResult(result, permanent ? "Expunged" : "Soft-deleted"),
-              },
-            ],
-          };
+          return threadResult(result, permanent ? "Permanently deleted" : "Moved to Trash");
         } catch (error) {
           console.error(`[Error] delete_thread failed: ${error instanceof Error ? error.message : String(error)}`);
           return {
@@ -4095,7 +4106,7 @@ function registerTools(server: McpServer): void {
             return { content: [{ type: "text" as const, text }] };
           }
           const result = await imapService.flagThread(messageId, flagsToAdd, flagsToRemove, acrossFolders);
-          return { content: [{ type: "text" as const, text: formatThreadResult(result, "Updated flags on") }] };
+          return threadResult(result, "Updated flags on");
         } catch (error) {
           console.error(`[Error] flag_thread failed: ${error instanceof Error ? error.message : String(error)}`);
           return {

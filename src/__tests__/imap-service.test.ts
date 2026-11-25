@@ -4952,3 +4952,57 @@ describe("ImapService message identity (X-Pm-Internal-Id)", () => {
     await expect(makeService().resolveRealCopy("All Mail", 120)).rejects.toThrow(/doesn't allow moving or deleting/);
   });
 });
+
+/** QA 2026-11-26 bug 2: alias copies in a thread. */
+describe("ImapService threads with same-Message-ID copies", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const row = (folder: string, uid: number, internalId?: string) =>
+    ({
+      folder,
+      uid,
+      messageId: "<orig@x>",
+      internalId,
+      subject: "s",
+      from: "",
+      to: "",
+      date: "",
+      flags: [],
+    }) as ThreadMember;
+
+  it("keeps alias deliveries (same Message-ID, different Internal-Id) as separate messages", () => {
+    const { deduped } = ImapService.mergeThreadCopies(
+      [row("All Mail", 1, "A"), row("All Mail", 2, "B"), row("All Mail", 3, "C"), row("Folders/X", 7, "A")],
+      "INBOX",
+    );
+    expect(deduped).toHaveLength(3);
+    expect(deduped.find((m) => m.internalId === "A")).toMatchObject({ folder: "Folders/X", uid: 7 });
+  });
+
+  it("reroutes a message whose only other copies are in All Mail", async () => {
+    const service = makeService();
+    vi.spyOn(service, "getThreadByMessageId").mockResolvedValue([
+      { ...row("All Mail", 120, "A"), otherFolders: ["All Mail"], copies: [{ folder: "All Mail", uid: 121 }] },
+    ]);
+    mockList.mockResolvedValueOnce([{ path: "Folders/X", specialUse: "" }]);
+    mockSearch.mockResolvedValueOnce([42, 43]);
+    mockFetch.mockImplementation(
+      fetchFrom([
+        { uid: 42, headers: Buffer.from("X-Pm-Internal-Id: B\r\n") },
+        { uid: 43, headers: Buffer.from("X-Pm-Internal-Id: A\r\n") },
+      ]),
+    );
+    const [member] = await service.previewThread("<orig@x>", true);
+    expect(member).toMatchObject({ folder: "Folders/X", uid: 43 });
+  });
+
+  it("reports UIDs the server refused to move as failed, not missing", async () => {
+    mockFetch.mockImplementation(() => uidIter([1, 2]));
+    mockMessageMove.mockResolvedValueOnce(false);
+    mockStatus.mockResolvedValueOnce({ messages: 5 }); // destination exists
+    const result = await makeService().bulkMove("All Mail", [1, 2, 9], "Archive");
+    expect(result).toMatchObject({ moved: 0, notFound: [9], failed: [1, 2] });
+  });
+});
