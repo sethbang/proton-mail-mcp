@@ -686,11 +686,15 @@ async function verifySentCopy(input: { messageId?: string; replyTo?: string }): 
   let sentUidInfo = "";
   let replyToInfo = "";
   let sentVerified = false;
+  // How long the check took: sends were reported as slow (QA 2026-11-26),
+  // and this shows whether the time goes to Proton creating the Sent copy.
+  const started = Date.now();
+  const seconds = () => `${((Date.now() - started) / 1000).toFixed(1)} s`;
   try {
     if (input.messageId) {
       const meta = await imapService.findSentCopyMeta(input.messageId);
       if (meta.uid) {
-        sentUidInfo = ` Sent copy UID: ${meta.uid} in ${meta.folder}.`;
+        sentUidInfo = ` Sent copy UID: ${meta.uid} in ${meta.folder} (found after ${seconds()}).`;
         sentVerified = true;
       }
       if (input.replyTo) {
@@ -724,8 +728,7 @@ async function verifySentCopy(input: { messageId?: string; replyTo?: string }): 
     // purely from cumulative indexing lag — the send path is identical across
     // all four tools). Spell out "do not resend" so the token can't be mistaken
     // for a delivery failure.
-    sentUidInfo =
-      " The message WAS accepted by the SMTP server; `unverified` only means the Sent-folder copy didn't appear within the ~30s lookup window (Proton indexing lag, common under load). Do NOT resend — check Sent in Proton's web UI if you need to confirm.";
+    sentUidInfo = ` The message WAS accepted by the SMTP server; \`unverified\` only means the Sent-folder copy didn't appear within the lookup window (gave up after ${seconds()}; Proton indexing lag, common under load). Do NOT resend — check Sent in Proton's web UI if you need to confirm.`;
   }
   tokens.unshift(sentVerified ? "sent-copy:verified" : "sent-copy:unverified");
   return { tokens, sentVerified, sentUidInfo, replyToInfo };
@@ -3015,16 +3018,26 @@ function registerTools(server: McpServer): void {
           const { source, messageId } = prepareDraftForSending(draft.source, emailConfig.auth.user);
           await emailService.sendRaw(source, recipients);
 
-          const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId });
+          // Remove the draft straight away, before the Sent-copy wait, and
+          // only warn if it's really still there: Bridge may already have
+          // removed it (QA 2026-11-26 got a false "still in Drafts").
           let cleanup = ` Removed from ${draftsFolder}.`;
           try {
             await imapService.deleteMessage(draftsFolder, uid);
           } catch (err) {
-            console.error(
-              `[Warn] send_draft: couldn't remove draft UID ${uid}: ${err instanceof Error ? err.message : String(err)}`,
-            );
-            cleanup = ` Note: the draft (UID ${uid}) is still in ${draftsFolder}; delete it so it isn't sent twice.`;
+            const { existing } = await imapService
+              .filterExistingUids(draftsFolder, [uid])
+              .catch(() => ({ existing: [uid] }));
+            if (existing.length > 0) {
+              console.error(
+                `[Warn] send_draft: couldn't remove draft UID ${uid}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              cleanup = ` Note: the draft (UID ${uid}) is still in ${draftsFolder}; delete it so it isn't sent twice.`;
+            } else {
+              cleanup = ` It's no longer in ${draftsFolder}.`;
+            }
           }
+          const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId });
           const verb = sentVerified
             ? "Draft sent (Sent-copy verified)"
             : "Draft accepted by SMTP (Sent-copy unverified within the lookup window)";

@@ -11,6 +11,8 @@ const draft = Buffer.from(
     "Message-ID: <draft-1@pm.me>",
     "Date: Mon, 01 Jan 2024 00:00:00 +0000",
     "In-Reply-To: <orig@example.com>",
+    "X-Pm-Internal-Id: abc123==",
+    "X-Pm-Gluon-Id: 7f",
     "",
     "Body line",
     "Bcc: not a header, just body text",
@@ -26,6 +28,7 @@ describe("prepareDraftForSending", () => {
 
   it("removes the Bcc header, folded lines included, but not body text", () => {
     expect(head).not.toMatch(/secret/);
+    expect(head).not.toMatch(/X-Pm-/i);
     expect(body).toContain("Bcc: not a header, just body text");
   });
 

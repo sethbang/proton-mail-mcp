@@ -2,7 +2,8 @@
  * Preparing a saved draft's raw RFC 5322 source for sending (send_draft).
  *
  * A draft keeps its Bcc header so the recipients survive in Drafts; that
- * header must never reach the people the mail is sent to. The draft's
+ * header must never reach the people the mail is sent to, and neither may
+ * Bridge's internal X-Pm-* headers, which every draft carries. The draft's
  * Message-ID and Date are replaced too: the Message-ID still names the copy in
  * Drafts, and the Date is when the draft was written, not when it was sent.
  */
@@ -40,8 +41,10 @@ export function prepareDraftForSending(
   const domain = fromAddress.split("@")[1] || "localhost";
   const messageId = `<${randomUUID()}@${domain}>`;
   const kept = lines.filter((line) => {
-    const name = HEADER_NAME.exec(line)?.[1]?.toLowerCase();
-    return name !== "bcc" && name !== "message-id" && name !== "date";
+    const name = HEADER_NAME.exec(line)?.[1]?.toLowerCase() ?? "";
+    // X-Pm-*: Bridge's internal headers (Internal-Id, Gluon-Id, ...), which
+    // drafts carry (live probe, 2026-11-26) and recipients must not get.
+    return name !== "bcc" && name !== "message-id" && name !== "date" && !name.startsWith("x-pm-");
   });
   kept.push(`Message-ID: ${messageId}`, `Date: ${now.toUTCString().replace("GMT", "+0000")}`);
   const head = Buffer.from(kept.join(eol) + eol + eol, "latin1");
