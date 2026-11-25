@@ -496,6 +496,9 @@ export function sanitizeEmailHtml(html: string): string {
     allowedSchemesByTag: {
       img: ["cid", "data"],
     },
+    // A remote image loses its src (beacons), which used to leave an empty
+    // <img /> behind; drop the tag instead (QA 2026-11-25).
+    exclusiveFilter: (frame) => frame.tag === "img" && !frame.attribs.src,
     disallowedTagsMode: "discard",
     parser: { lowerCaseTags: true, lowerCaseAttributeNames: true },
   });

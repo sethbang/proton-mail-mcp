@@ -1059,3 +1059,12 @@ describe("resolveAttachmentFile (QA 2026-11-25 pain point 13)", () => {
     await expect(resolveAttachmentFile("nope.pdf", root)).rejects.toThrow(/No file "nope.pdf"/);
   });
 });
+
+describe("sanitizeEmailHtml: no empty image stubs (QA 2026-11-25)", () => {
+  it("drops a remote image entirely instead of leaving <img />", () => {
+    const out = sanitizeEmailHtml('<p>Hi</p><img src="https://tracker.example/p.gif" width="1"><img src="cid:logo">');
+    expect(out).not.toMatch(/<img(?![^>]*src)/);
+    expect(out).toContain('src="cid:logo"');
+    expect(out).not.toContain("tracker.example");
+  });
+});

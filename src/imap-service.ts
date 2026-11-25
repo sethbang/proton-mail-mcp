@@ -302,7 +302,12 @@ function isViewMailbox(mb: { path: string; specialUse?: string }): boolean {
 
 function formatAddress(addr?: MessageAddressObject[]): string {
   if (!addr || addr.length === 0) return "";
-  return addr.map((a) => (a.name ? `${a.name} <${a.address}>` : a.address || "")).join(", ");
+  // Bridge often repeats the address as the display name; print it once.
+  return addr
+    .map((a) =>
+      a.name && a.name.toLowerCase() !== (a.address ?? "").toLowerCase() ? `${a.name} <${a.address}>` : a.address || "",
+    )
+    .join(", ");
 }
 
 /** Default maximum body length in characters returned by readMessage. */
@@ -340,13 +345,18 @@ function findPartNumber(structure: MessageStructureObject, targetType: string): 
  */
 function stripHtml(html: string, stripUrls = false): string {
   const anchorOptions = stripUrls ? { ignoreHref: true } : { hideLinkHrefIfSameAsText: true };
+  // Newsletter layouts are nested tables of spacer cells, which convert to
+  // long runs of blank lines; collapse them (QA 2026-11-25).
   return convert(html, {
     wordwrap: false,
     selectors: [
       { selector: "a", options: anchorOptions },
       { selector: "img", format: "skip" },
     ],
-  });
+  })
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 /**
