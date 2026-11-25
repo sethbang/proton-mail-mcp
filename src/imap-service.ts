@@ -1596,46 +1596,106 @@ export class ImapService {
    * Move a message to a different folder.
    */
   /**
-   * For a message in INBOX or Sent, its copy in the other one, if any.
-   *
-   * Mail you send yourself is one Proton message shown in both INBOX and
-   * Sent. Moving or deleting either copy takes it out of both, which the QA
-   * audit (2026-11-25, pain point 2) found happening silently. Looked up
-   * before acting, on its own connection, so the caller can say so.
+   * Bridge's identity for a message (X-Pm-Internal-Id). Mailbox copies of
+   * one message share it; separate messages with the same Message-ID, such
+   * as alias deliveries or a self-sent message's Sent and received copies,
+   * don't (confirmed with a live header probe, 2026-11-26). Undefined when
+   * the header is missing, e.g. on a non-Bridge server.
    */
-  async findCounterpartCopy(folder: string, uid: number): Promise<MailboxCopy | undefined> {
-    let sent: string;
-    try {
-      sent = (await this.getSpecialFolders()).sent ?? "Sent";
-    } catch {
-      return undefined; // Advisory only: the action itself reports connection problems.
+  private async internalIds(client: ImapFlow, uids: number[]): Promise<Map<number, string>> {
+    const ids = new Map<number, string>();
+    if (uids.length === 0) return ids;
+    for await (const msg of client.fetch(uidSet(uids), { uid: true, headers: ["x-pm-internal-id"] }, { uid: true })) {
+      const m = /^x-pm-internal-id:\s*(.+)$/im.exec(msg.headers?.toString("utf-8") ?? "");
+      if (m) ids.set(msg.uid, m[1].trim());
     }
-    const other = folder.toUpperCase() === "INBOX" ? sent : folder === sent ? "INBOX" : undefined;
-    if (!other) return undefined;
+    return ids;
+  }
+
+  /**
+   * Same-message copies of (folder, uid) in `folders`: candidates found by
+   * Message-ID, kept only if their X-Pm-Internal-Id matches. Never matches on
+   * Message-ID alone.
+   */
+  private async sameMessageCopies(folder: string, uid: number, folders: string[]): Promise<MailboxCopy[]> {
     const client = this.createClient();
     try {
       await client.connect();
       let messageId: string | undefined;
+      let id: string | undefined;
       const lock = await this.lockFolder(client, folder);
       try {
         const msg = await client.fetchOne(String(uid), { uid: true, envelope: true }, { uid: true });
-        messageId = msg ? msg.envelope?.messageId : undefined;
+        if (!msg) throw new Error(`Message UID ${uid} not found in ${folder}`);
+        messageId = msg.envelope?.messageId;
+        id = (await this.internalIds(client, [uid])).get(uid);
       } finally {
         lock.release();
       }
-      if (!messageId) return undefined;
-      const otherLock = await this.lockFolder(client, other);
-      try {
-        const found = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
-        return found && found.length ? { folder: other, uid: found[found.length - 1] } : undefined;
-      } finally {
-        otherLock.release();
+      if (!messageId || !id) return [];
+      const copies: MailboxCopy[] = [];
+      for (const other of folders) {
+        if (other === folder) continue;
+        let otherLock;
+        try {
+          otherLock = await client.getMailboxLock(other);
+        } catch {
+          continue;
+        }
+        try {
+          const hits = (await client.search({ header: { "Message-ID": messageId } }, { uid: true })) || [];
+          for (const [u, otherId] of await this.internalIds(client, hits)) {
+            if (otherId === id) copies.push({ folder: other, uid: u });
+          }
+        } finally {
+          otherLock.release();
+        }
       }
-    } catch {
-      return undefined; // Advisory only; never block the move on it.
+      return copies;
     } finally {
       await client.logout().catch(() => {});
     }
+  }
+
+  /**
+   * For a message in INBOX or Sent, the same message's copy in the other one.
+   * Only the same Proton message (same X-Pm-Internal-Id) counts: a self-sent
+   * message's Sent and received copies are two messages, and acting on one
+   * doesn't change the other. Advisory; never blocks the action.
+   */
+  async findCounterpartCopy(folder: string, uid: number): Promise<MailboxCopy | undefined> {
+    try {
+      const sent = (await this.getSpecialFolders()).sent ?? "Sent";
+      const other = folder.toUpperCase() === "INBOX" ? sent : folder === sent ? "INBOX" : undefined;
+      if (!other) return undefined;
+      return (await this.sameMessageCopies(folder, uid, [other]))[0];
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The real folder and UID of a message seen through All Mail or Starred.
+   * Bridge refuses moves and expunges out of those views (QA 2026-11-26:
+   * "the server returned no confirmation", and a stuck \Deleted), so
+   * single-message actions start from the message's storage folder.
+   */
+  async resolveRealCopy(folder: string, uid: number): Promise<MailboxCopy> {
+    const client = this.createClient();
+    let candidates: string[];
+    try {
+      await client.connect();
+      candidates = (await ImapService.listEntries(client)).filter((m) => !isViewMailbox(m)).map((m) => m.path);
+    } finally {
+      await client.logout().catch(() => {});
+    }
+    const [real] = await this.sameMessageCopies(folder, uid, candidates);
+    if (!real) {
+      throw new Error(
+        `UID ${uid} in "${folder}" couldn't be matched to a message in a real folder, and Bridge doesn't allow moving or deleting from "${folder}". Find the message in its folder (e.g. search_messages there) and act on it there.`,
+      );
+    }
+    return real;
   }
 
   async moveMessage(folder: string, uid: number, destination: string): Promise<MoveResult> {

@@ -4897,3 +4897,58 @@ describe("uidSet", () => {
     expect(uidSet(uids).length).toBeLessThan(100);
   });
 });
+
+/**
+ * QA 2026-11-26: a Message-ID doesn't identify a Proton message. A live header
+ * probe showed a self-sent message's Sent and received copies share a
+ * Message-ID but have different X-Pm-Internal-Ids; mailbox copies of one
+ * message share it. Same-message decisions use the Internal-Id.
+ */
+describe("ImapService message identity (X-Pm-Internal-Id)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const withId = (uid: number, id: string) => ({
+    uid,
+    envelope: { messageId: "<shared@x>" },
+    headers: Buffer.from(`X-Pm-Internal-Id: ${id}\r\n`),
+  });
+
+  it("treats a Sent copy with the same Internal-Id as the same message", async () => {
+    mockList.mockResolvedValue([{ path: "Sent", specialUse: "\\Sent" }]);
+    mockFetchOne.mockResolvedValueOnce(withId(5, "A"));
+    mockSearch.mockResolvedValueOnce([9]);
+    mockFetch.mockImplementation(fetchFrom([withId(5, "A"), withId(9, "A")]));
+    expect(await makeService().findCounterpartCopy("INBOX", 5)).toEqual({ folder: "Sent", uid: 9 });
+  });
+
+  it("doesn't treat a different message with the same Message-ID as a copy", async () => {
+    mockList.mockResolvedValue([{ path: "Sent", specialUse: "\\Sent" }]);
+    mockFetchOne.mockResolvedValueOnce(withId(5, "A"));
+    mockSearch.mockResolvedValueOnce([9]);
+    mockFetch.mockImplementation(fetchFrom([withId(5, "A"), withId(9, "B")]));
+    expect(await makeService().findCounterpartCopy("INBOX", 5)).toBeUndefined();
+  });
+
+  it("resolves an All Mail UID to the same message in its real folder", async () => {
+    mockList.mockResolvedValue([
+      { path: "INBOX", specialUse: "\\Inbox" },
+      { path: "All Mail", specialUse: "\\All" },
+      { path: "Folders/Work", specialUse: "" },
+    ]);
+    mockFetchOne.mockResolvedValueOnce(withId(120, "A"));
+    // INBOX holds an alias copy (different message); Folders/Work holds this one.
+    mockSearch.mockResolvedValueOnce([3]).mockResolvedValueOnce([42]);
+    mockFetch.mockImplementation(fetchFrom([withId(120, "A"), withId(3, "B"), withId(42, "A")]));
+    expect(await makeService().resolveRealCopy("All Mail", 120)).toEqual({ folder: "Folders/Work", uid: 42 });
+  });
+
+  it("refuses when an All Mail UID can't be matched", async () => {
+    mockList.mockResolvedValue([{ path: "INBOX", specialUse: "\\Inbox" }]);
+    mockFetchOne.mockResolvedValueOnce(withId(120, "A"));
+    mockSearch.mockResolvedValueOnce([]);
+    mockFetch.mockImplementation(fetchFrom([withId(120, "A")]));
+    await expect(makeService().resolveRealCopy("All Mail", 120)).rejects.toThrow(/doesn't allow moving or deleting/);
+  });
+});

@@ -25,6 +25,7 @@ import {
 import type { MailSettings } from "./config.js";
 import { diagnose, formatReport } from "./doctor.js";
 import type { MailboxCopy, MessageSummary, SearchCriteria, ThreadMember, ThreadOpResult } from "./imap-service.js";
+import { isAggregateView } from "./imap-service.js";
 import {
   validateImapFlag,
   sanitizeErrorMessage,
@@ -238,9 +239,20 @@ function attachmentCountText(atts: { inline: boolean }[]): string {
  * Note for an action on one copy of a self-sent message: Proton stores it
  * once, so its INBOX and Sent copies move or go together.
  */
-function counterpartNote(copy: MailboxCopy | undefined, verb: string): string | undefined {
+function counterpartNote(copy: MailboxCopy | undefined): string | undefined {
   if (!copy) return undefined;
-  return `Note: this message was also in ${copy.folder} (UID ${copy.uid}). Proton stores it once, so it ${verb} there too.`;
+  return `Note: the same message is also shown in ${copy.folder} (UID ${copy.uid}), so it leaves there too. Bridge can take a minute or two to show that.`;
+}
+
+/**
+ * The message to act on: the given one, or for an All Mail / Starred UID the
+ * same message in its real folder (Bridge refuses moves and deletes from
+ * those views). Returns a note saying so when it redirected.
+ */
+async function realCopy(folder: string, uid: number): Promise<{ folder: string; uid: number; note?: string }> {
+  if (!isAggregateView(folder)) return { folder, uid };
+  const real = await imapService.resolveRealCopy(folder, uid);
+  return { ...real, note: `UID ${uid} in ${folder} is UID ${real.uid} in ${real.folder}; acted on it there.` };
 }
 
 /**
@@ -356,6 +368,16 @@ const imapConfig: ImapConfig = {
 // Initialize services
 const emailService = new EmailService(emailConfig);
 const imapService = new ImapService(imapConfig);
+
+/**
+ * Zod check for a flag to remove. Same as flagCheck, except \Deleted may be
+ * cleared: a refused expunge (e.g. from All Mail in 1.x or early 2.0) could
+ * leave it set, and removing it is the only way to undo that (QA 2026-11-26).
+ */
+function removableFlagCheck(flag: string, ctx: z.RefinementCtx): void {
+  if (flag === "\\Deleted") return;
+  flagCheck(flag, ctx);
+}
 
 /** Zod check for one IMAP flag, reporting validateImapFlag's specific correction. */
 function flagCheck(flag: string, ctx: z.RefinementCtx): void {
@@ -2338,6 +2360,8 @@ function registerTools(server: McpServer): void {
         debugLog(`[Tool] Executing tool: move_message (uid=${uid}, ${folder} → ${destination})`);
 
         try {
+          const target = await realCopy(folder, uid);
+          ({ folder, uid } = target);
           const counterpart = await imapService.findCounterpartCopy(folder, uid);
           const result = await imapService.moveMessage(folder, uid, destination);
           if (!result.success) {
@@ -2356,7 +2380,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Message UID ${uid} moved from ${folder} to ${destination}.${newUidInfo}${noteLine(labelSourceMoveNote(folder))}${noteLine(counterpartNote(counterpart, "has left"))}`,
+                text: `Message UID ${uid} moved from ${folder} to ${destination}.${newUidInfo}${noteLine(labelSourceMoveNote(folder))}${noteLine(counterpartNote(counterpart))}${noteLine(target.note)}`,
               },
             ],
           };
@@ -2396,6 +2420,8 @@ function registerTools(server: McpServer): void {
           if (permanentDeleteNeedsConfirm({ permanent, confirm })) {
             return permanentDeleteRefusal("delete_message");
           }
+          const target = await realCopy(folder, uid);
+          ({ folder, uid } = target);
           if (permanent) {
             // Through Trash: an expunge anywhere else only removes that
             // folder's label (QA 2026-11-26 bug 1).
@@ -2416,7 +2442,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `Message UID ${uid} permanently deleted (moved to ${result.trash} and removed from there). Bridge can take a minute or two to stop showing it in All Mail.`,
+                  text: `Message UID ${uid} permanently deleted (moved to ${result.trash} and removed from there). Bridge can take a minute or two to stop showing it in All Mail.${noteLine(target.note)}`,
                 },
               ],
             };
@@ -2455,7 +2481,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `Message UID ${uid} moved from ${folder} to ${trashFolder}.${newUidInfo}${noteLine(counterpartNote(counterpart, "has left"))}`,
+                  text: `Message UID ${uid} moved from ${folder} to ${trashFolder}.${newUidInfo}${noteLine(counterpartNote(counterpart))}${noteLine(target.note)}`,
                 },
               ],
             };
@@ -2487,7 +2513,7 @@ function registerTools(server: McpServer): void {
             .default([])
             .describe('Flags to add (e.g. ["\\\\Seen", "\\\\Flagged"])'),
           flagsToRemove: z
-            .array(z.string().superRefine(flagCheck))
+            .array(z.string().superRefine(removableFlagCheck))
             .optional()
             .default([])
             .describe('Flags to remove (e.g. ["\\\\Seen"])'),
@@ -3194,7 +3220,7 @@ function registerTools(server: McpServer): void {
               'Flags to add across all selected messages. System flags include the backslash (e.g. ["\\\\Seen"]); user keywords are bare (e.g. ["Important"]). At least one of flagsToAdd/flagsToRemove must be non-empty.',
             ),
           flagsToRemove: z
-            .array(z.string().superRefine(flagCheck))
+            .array(z.string().superRefine(removableFlagCheck))
             .optional()
             .default([])
             .describe('Flags to remove across all selected messages (e.g. ["\\\\Seen"] to mark unread).'),
@@ -4026,7 +4052,7 @@ function registerTools(server: McpServer): void {
               'Flags to add to every message in the thread. System flags include the backslash (e.g. ["\\\\Seen", "\\\\Flagged"]); user keywords are bare alphanumerics (e.g. ["Important"]). At least one of flagsToAdd/flagsToRemove must be non-empty.',
             ),
           flagsToRemove: z
-            .array(z.string().superRefine(flagCheck))
+            .array(z.string().superRefine(removableFlagCheck))
             .optional()
             .default([])
             .describe(
