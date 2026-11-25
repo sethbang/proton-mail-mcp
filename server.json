@@ -28,9 +28,21 @@
         },
         {
           "name": "PROTONMAIL_PASSWORD",
-          "description": "Your Proton Mail SMTP password (not your login password; generate one in Proton settings)",
-          "isRequired": true,
+          "description": "Your Proton Mail SMTP password (not your login password); with Bridge, the Bridge password. Set exactly one of PROTONMAIL_PASSWORD, PROTONMAIL_PASSWORD_FILE or PROTONMAIL_PASSWORD_COMMAND",
+          "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "PROTONMAIL_PASSWORD_FILE",
+          "description": "Alternative to PROTONMAIL_PASSWORD: path to a file containing the password",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "PROTONMAIL_PASSWORD_COMMAND",
+          "description": "Alternative to PROTONMAIL_PASSWORD: shell command that prints the password, e.g. a macOS Keychain lookup",
+          "isRequired": false,
+          "isSecret": false
         },
         {
           "name": "PROTONMAIL_HOST",

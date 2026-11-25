@@ -1,7 +1,8 @@
 import nodemailer from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import type SMTPTransport from "nodemailer/lib/smtp-transport/index.js";
-import { sanitizeFromName, sanitizeFilename } from "./validation.js";
+import { sanitizeFromName, sanitizeFilename, tagMailError } from "./validation.js";
+import type { MailErrorContext } from "./validation.js";
 
 /**
  * Interface for email configuration
@@ -67,6 +68,7 @@ export class EmailService {
   private transporter: nodemailer.Transporter;
   private fromEmail: string;
   private debug: boolean;
+  private context: MailErrorContext;
 
   /**
    * Create a new EmailService instance
@@ -80,6 +82,7 @@ export class EmailService {
     }
 
     this.fromEmail = config.auth.user;
+    this.context = { service: "SMTP", host: config.host, port: config.port };
     this.transporter = nodemailer.createTransport({
       host: config.host,
       port: config.port,
@@ -143,7 +146,7 @@ export class EmailService {
     } catch (error) {
       // Error is logged here for diagnostics; caller (index.ts) sanitizes before returning to MCP client
       console.error(`[Error] Failed to send email: ${error instanceof Error ? error.message : String(error)}`);
-      throw error;
+      throw tagMailError(error, this.context);
     }
   }
 
@@ -173,7 +176,7 @@ export class EmailService {
       console.error(
         `[Error] SMTP connection verification failed: ${error instanceof Error ? error.message : String(error)}`,
       );
-      throw error;
+      throw tagMailError(error, this.context);
     }
   }
 }

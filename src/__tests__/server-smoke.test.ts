@@ -15,12 +15,14 @@
  * (ECONNREFUSED) instead of burning the connection timeout.
  */
 
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { Client } from "@modelcontextprotocol/client";
 import type { Tool } from "@modelcontextprotocol/client";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -31,6 +33,7 @@ const SPAWN_TIMEOUT_MS = 20_000;
 
 /** Tools registered with no env gating at all. */
 const DEFAULT_TOOLS = [
+  "check_connection",
   "send_email",
   "reply_email",
   "reply_all_email",
@@ -66,6 +69,7 @@ const DEFAULT_TOOLS = [
 
 /** The subset that survives READONLY=true — nothing here mutates a mailbox. */
 const READONLY_MODE_TOOLS = [
+  "check_connection",
   "list_folders",
   "list_messages",
   "read_message",
@@ -90,6 +94,7 @@ const READONLY_MODE_TOOLS = [
  * network, or clock belongs in the first list and not this one.
  */
 const SIDE_EFFECT_FREE_TOOLS = [
+  "check_connection",
   "list_folders",
   "list_messages",
   "read_message",
@@ -358,5 +363,150 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       },
       SPAWN_TIMEOUT_MS,
     );
+  });
+
+  /**
+   * Everything above only *lists* tools. A server can list perfectly and still
+   * leave a tools/call hanging — which is exactly the failure a user hit with
+   * no test to catch it. These call a real tool against mail endpoints that
+   * fail in specific ways and assert the call settles, quickly, with an
+   * actionable message.
+   */
+  describe("tool calls against broken mail endpoints", () => {
+    const sockets = new Set<net.Socket>();
+    let silentServer: net.Server;
+    let silentPort: number;
+    let closedPort: number;
+
+    beforeAll(async () => {
+      // Accepts connections and never writes a byte: the port-squatter case.
+      silentServer = net.createServer((socket) => {
+        sockets.add(socket);
+        socket.on("error", () => {});
+      });
+      await new Promise<void>((r) => silentServer.listen(0, "127.0.0.1", r));
+      silentPort = (silentServer.address() as net.AddressInfo).port;
+
+      // Bind and release an ephemeral port so nothing is listening on it.
+      const tmp = net.createServer();
+      await new Promise<void>((r) => tmp.listen(0, "127.0.0.1", r));
+      closedPort = (tmp.address() as net.AddressInfo).port;
+      await new Promise((r) => tmp.close(r));
+    });
+
+    afterAll(async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise((r) => silentServer.close(r));
+    });
+
+    async function callTool(
+      name: string,
+      env: Record<string, string>,
+      clientOptions?: ClientOptions,
+    ): Promise<{ text: string; isError: boolean; ms: number }> {
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [SERVER_ENTRY],
+        env: {
+          PATH: process.env.PATH ?? "",
+          PROTONMAIL_USERNAME: "smoke@example.com",
+          PROTONMAIL_PASSWORD: "smoke-password",
+          PROTONMAIL_HOST: "127.0.0.1",
+          PROTONMAIL_PORT: String(closedPort),
+          IMAP_HOST: "127.0.0.1",
+          IMAP_PORT: String(closedPort),
+          ...env,
+        },
+        stderr: "pipe",
+      });
+      const client = new Client({ name: "server-smoke-test", version: "0.0.0" }, clientOptions);
+      try {
+        await client.connect(transport);
+        const t0 = Date.now();
+        const result = await client.callTool({ name, arguments: {} }, undefined, { timeout: 60_000 });
+        const content = (result.content ?? []) as Array<{ type: string; text?: string }>;
+        return {
+          text: content.map((c) => c.text ?? "").join("\n"),
+          isError: result.isError === true,
+          ms: Date.now() - t0,
+        };
+      } finally {
+        await client.close();
+      }
+    }
+
+    for (const [era, options] of [
+      ["2025", undefined],
+      ["2026-07-28", { versionNegotiation: { mode: { pin: "2026-07-28" as const } } }],
+    ] as const) {
+      it(
+        `answers a refused IMAP port immediately, pointing at doctor (${era} era)`,
+        async () => {
+          const { text, isError, ms } = await callTool("list_folders", {}, options);
+          expect(isError).toBe(true);
+          expect(ms).toBeLessThan(5_000);
+          expect(text).toContain(`IMAP 127.0.0.1:${closedPort}`);
+          expect(text).toContain("check_connection tool");
+          expect(text).toContain("proton-mail-mcp doctor");
+        },
+        SPAWN_TIMEOUT_MS,
+      );
+    }
+
+    it("answers within the loopback greeting timeout when the port never greets", async () => {
+      const { text, isError, ms } = await callTool("list_folders", { IMAP_PORT: String(silentPort) });
+      expect(isError).toBe(true);
+      // Loopback greetingTimeout is 10s (config.ts); the old 30s+300s path would blow this.
+      expect(ms).toBeLessThan(15_000);
+      expect(text).toContain("never sent a greeting");
+    }, 30_000);
+
+    it("check_connection reports the refused ports", async () => {
+      const { text, isError } = await callTool("check_connection", {});
+      expect(isError).toBe(true);
+      expect(text).toContain(`IMAP  127.0.0.1:${closedPort}`);
+      expect(text).toContain(`SMTP  127.0.0.1:${closedPort}`);
+      expect(text).toContain("connection refused");
+    }, 30_000);
+  });
+
+  describe("doctor CLI", () => {
+    function doctor(args: string[], env: Record<string, string>) {
+      return spawnSync(process.execPath, [SERVER_ENTRY, "doctor", ...args], {
+        env: { PATH: process.env.PATH ?? "", ...env },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+    }
+
+    it("runs without credentials and says what is missing, instead of exiting at startup", () => {
+      const r = doctor(["--no-scan"], { IMAP_PORT: "1", PROTONMAIL_HOST: "127.0.0.1", PROTONMAIL_PORT: "1" });
+      expect(r.status).toBe(1);
+      expect(r.stdout).toContain("PROTONMAIL_USERNAME is not set");
+      expect(r.stdout).toContain("no password set");
+    });
+
+    it("prints a parseable config with the password redacted", () => {
+      const r = doctor(["--no-scan", "--print-config"], {
+        PROTONMAIL_USERNAME: "smoke@example.com",
+        PROTONMAIL_PASSWORD: "super-secret-value",
+        PROTONMAIL_HOST: "127.0.0.1",
+        PROTONMAIL_PORT: "1",
+        IMAP_PORT: "1",
+      });
+      expect(r.stdout).not.toContain("super-secret-value");
+      const lines = r.stdout.split("\n");
+      const single = lines[lines.indexOf("Single server (forms with a 'paste config' box):") + 1];
+      const parsed = JSON.parse(single);
+      expect(parsed.args).toEqual([fs.realpathSync(SERVER_ENTRY)]);
+      expect(parsed.env.PROTONMAIL_PASSWORD).toBe("REPLACE_WITH_BRIDGE_PASSWORD");
+      expect(single).toMatch(/^[\x00-\x7F]*$/);
+    });
+
+    it("rejects unknown options", () => {
+      const r = doctor(["--bogus"], {});
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain("Unknown option");
+    });
   });
 });

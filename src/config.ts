@@ -1,0 +1,158 @@
+/**
+ * Connection settings shared by the MCP server and `proton-mail-mcp doctor`.
+ *
+ * Both must read the environment identically — a doctor that resolves the
+ * password or the timeouts differently from the server would diagnose a
+ * configuration the server never actually uses.
+ */
+import { execSync } from "node:child_process";
+import * as fs from "node:fs";
+import { isLoopbackHost } from "./validation.js";
+
+type Env = Record<string, string | undefined>;
+
+export interface MailEndpoint {
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string | undefined;
+  pass: string | undefined;
+  connectionTimeout: number;
+  greetingTimeout: number;
+  socketTimeout: number;
+}
+
+export interface MailSettings {
+  smtp: MailEndpoint;
+  imap: MailEndpoint;
+  /** Where the password came from, for diagnostics. Never the password itself. */
+  passwordSource: string | undefined;
+}
+
+/** A configuration problem whose message is safe to show (it never contains a secret). */
+export class ConfigError extends Error {}
+
+const PASSWORD_COMMAND_TIMEOUT_MS = 10_000;
+
+function parsePort(raw: string | undefined, fallback: number): number {
+  const n = parseInt(raw ?? "", 10);
+  return Number.isNaN(n) ? fallback : n;
+}
+
+/** Strip one trailing line ending — what `echo`, editors and `security -w` append. */
+function chompNewline(value: string): string {
+  return value.replace(/\r?\n$/, "");
+}
+
+/**
+ * Resolve the account password from exactly one of:
+ *   PROTONMAIL_PASSWORD          the literal value
+ *   PROTONMAIL_PASSWORD_FILE     a file containing it
+ *   PROTONMAIL_PASSWORD_COMMAND  a shell command that prints it, e.g. on macOS
+ *     security find-generic-password -s proton-bridge -a you@proton.me -w
+ *
+ * The indirect forms keep the secret out of every MCP client's config, so a
+ * rotated Bridge password is updated in one place instead of in each client.
+ * Setting more than one is an error rather than a silent precedence rule.
+ *
+ * Error messages name the variable but never echo file contents or command
+ * output, either of which might be the secret.
+ */
+export function resolvePassword(env: Env): { password: string | undefined; source: string | undefined } {
+  const set = (["PROTONMAIL_PASSWORD", "PROTONMAIL_PASSWORD_FILE", "PROTONMAIL_PASSWORD_COMMAND"] as const).filter(
+    (k) => env[k] !== undefined && env[k] !== "",
+  );
+  if (set.length > 1) {
+    throw new ConfigError(`Set only one of ${set.join(", ")} — they are alternative ways to supply the same password.`);
+  }
+  const [source] = set;
+  if (!source) return { password: undefined, source: undefined };
+
+  if (source === "PROTONMAIL_PASSWORD") {
+    return { password: env.PROTONMAIL_PASSWORD, source };
+  }
+
+  if (source === "PROTONMAIL_PASSWORD_FILE") {
+    const file = env.PROTONMAIL_PASSWORD_FILE!;
+    let content: string;
+    try {
+      content = fs.readFileSync(file, "utf8");
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code ?? "read error";
+      throw new ConfigError(`PROTONMAIL_PASSWORD_FILE could not be read (${code}): ${file}`);
+    }
+    const password = chompNewline(content);
+    if (!password) throw new ConfigError(`PROTONMAIL_PASSWORD_FILE is empty: ${file}`);
+    return { password, source };
+  }
+
+  let output: string;
+  try {
+    output = execSync(env.PROTONMAIL_PASSWORD_COMMAND!, {
+      encoding: "utf8",
+      timeout: PASSWORD_COMMAND_TIMEOUT_MS,
+      // stdin closed so an interactive prompt fails instead of blocking startup;
+      // stderr dropped because it is reported by exit status, not content.
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch (e) {
+    const err = e as { status?: number | null; signal?: string | null };
+    const why = err.signal
+      ? `killed by ${err.signal} (timeout ${PASSWORD_COMMAND_TIMEOUT_MS / 1000}s?)`
+      : `exit status ${err.status ?? "unknown"}`;
+    throw new ConfigError(`PROTONMAIL_PASSWORD_COMMAND failed: ${why}. Run it in a terminal to see why.`);
+  }
+  const password = chompNewline(output);
+  if (!password) throw new ConfigError("PROTONMAIL_PASSWORD_COMMAND printed nothing.");
+  return { password, source };
+}
+
+/**
+ * Timeouts for one endpoint.
+ *
+ * Bridge on loopback answers a TCP connect and its greeting in milliseconds,
+ * so 10s is generous there, and much better than 30s of apparent hang when
+ * the port is held by something that isn't Bridge. Remote hosts keep 30s.
+ *
+ * socketTimeout is idle time on an established connection and is deliberately
+ * not loopback-dependent: large fetches and searches need it, and a Bridge
+ * busy syncing can be slow to answer. IMAP gets 120s, explicitly — the
+ * imapflow default is 300s.
+ */
+export function endpointTimeouts(
+  host: string,
+  service: "IMAP" | "SMTP",
+): Pick<MailEndpoint, "connectionTimeout" | "greetingTimeout" | "socketTimeout"> {
+  const local = isLoopbackHost(host);
+  return {
+    connectionTimeout: local ? 10_000 : 30_000,
+    greetingTimeout: local ? 10_000 : 30_000,
+    socketTimeout: service === "IMAP" ? 120_000 : 60_000,
+  };
+}
+
+/** Read SMTP + IMAP settings from the environment. Throws ConfigError on a bad password source. */
+export function loadMailSettings(env: Env): MailSettings {
+  const { password, source } = resolvePassword(env);
+  const smtpHost = env.PROTONMAIL_HOST || "smtp.protonmail.ch";
+  const imapHost = env.IMAP_HOST || "127.0.0.1";
+  return {
+    smtp: {
+      host: smtpHost,
+      port: parsePort(env.PROTONMAIL_PORT, 587),
+      secure: env.PROTONMAIL_SECURE === "true",
+      user: env.PROTONMAIL_USERNAME,
+      pass: password,
+      ...endpointTimeouts(smtpHost, "SMTP"),
+    },
+    imap: {
+      host: imapHost,
+      port: parsePort(env.IMAP_PORT, 1143),
+      secure: env.IMAP_SECURE === "true",
+      user: env.IMAP_USERNAME || env.PROTONMAIL_USERNAME,
+      pass: env.IMAP_PASSWORD || password,
+      ...endpointTimeouts(imapHost, "IMAP"),
+    },
+    passwordSource: source,
+  };
+}

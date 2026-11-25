@@ -13,6 +13,9 @@ import * as fs from "node:fs/promises";
 import { marked } from "marked";
 import { EmailService, EmailConfig } from "./email-service.js";
 import { ImapService, ImapConfig } from "./imap-service.js";
+import { loadMailSettings, ConfigError } from "./config.js";
+import type { MailSettings } from "./config.js";
+import { diagnose, formatReport } from "./doctor.js";
 import type { SearchCriteria, ThreadOpResult } from "./imap-service.js";
 import {
   isValidEmailAddress,
@@ -37,13 +40,30 @@ import {
   externalRecipientAddresses,
 } from "./validation.js";
 
-// Get environment variables for SMTP configuration
-const PROTONMAIL_USERNAME = process.env.PROTONMAIL_USERNAME;
-const PROTONMAIL_PASSWORD = process.env.PROTONMAIL_PASSWORD;
-const PROTONMAIL_HOST = process.env.PROTONMAIL_HOST || "smtp.protonmail.ch";
-const rawPort = parseInt(process.env.PROTONMAIL_PORT || "587", 10);
-const PROTONMAIL_PORT = Number.isNaN(rawPort) ? 587 : rawPort;
-const PROTONMAIL_SECURE = process.env.PROTONMAIL_SECURE === "true";
+// `proton-mail-mcp doctor` is a one-shot diagnostic, not a server. Dispatch it
+// before anything below can exit on missing credentials or open stdio — the
+// doctor reports those problems itself. Top-level await holds back the rest of
+// this module until it finishes; it always exits.
+if (process.argv[2] === "doctor") {
+  const { runDoctorCli } = await import("./doctor.js");
+  process.exit(await runDoctorCli(process.argv.slice(3), process.env));
+}
+
+// Connection settings (SMTP + IMAP) are parsed in config.ts, shared with the
+// doctor so the two can never disagree about what the server will use.
+let mailSettings: MailSettings;
+try {
+  mailSettings = loadMailSettings(process.env);
+} catch (error) {
+  if (!(error instanceof ConfigError)) throw error;
+  console.error(`[Error] ${error.message}`);
+  process.exit(1);
+}
+const PROTONMAIL_USERNAME = mailSettings.smtp.user;
+const PROTONMAIL_PASSWORD = mailSettings.smtp.pass;
+const PROTONMAIL_HOST = mailSettings.smtp.host;
+const PROTONMAIL_PORT = mailSettings.smtp.port;
+const PROTONMAIL_SECURE = mailSettings.smtp.secure;
 const DEBUG = process.env.DEBUG === "true";
 const READONLY = process.env.READONLY === "true";
 // Outbound safety guard for throwaway/QA accounts. When set, the send-family
@@ -65,18 +85,16 @@ const ALLOW_EMPTY_FOLDER = process.env.ALLOW_EMPTY_FOLDER === "true";
 // disables the saveTo path entirely; download_attachment still returns base64.
 const ALLOW_FILE_DOWNLOAD_DIR = process.env.ALLOW_FILE_DOWNLOAD_DIR;
 
-// Get environment variables for IMAP configuration (Proton Mail Bridge)
-const IMAP_HOST = process.env.IMAP_HOST || "127.0.0.1";
-const rawImapPort = parseInt(process.env.IMAP_PORT || "1143", 10);
-const IMAP_PORT = Number.isNaN(rawImapPort) ? 1143 : rawImapPort;
-const IMAP_SECURE = process.env.IMAP_SECURE === "true";
-const IMAP_USERNAME = process.env.IMAP_USERNAME || PROTONMAIL_USERNAME;
-const IMAP_PASSWORD = process.env.IMAP_PASSWORD || PROTONMAIL_PASSWORD;
+// IMAP (Proton Mail Bridge)
+const IMAP_HOST = mailSettings.imap.host;
+const IMAP_SECURE = mailSettings.imap.secure;
+const IMAP_USERNAME = mailSettings.imap.user;
+const IMAP_PASSWORD = mailSettings.imap.pass;
 
 // Validate required environment variables
 if (!PROTONMAIL_USERNAME || !PROTONMAIL_PASSWORD) {
   console.error(
-    "[Error] Missing required environment variables: PROTONMAIL_USERNAME and PROTONMAIL_PASSWORD must be set",
+    "[Error] Missing required environment variables: PROTONMAIL_USERNAME and a password (PROTONMAIL_PASSWORD, PROTONMAIL_PASSWORD_FILE or PROTONMAIL_PASSWORD_COMMAND) must be set",
   );
   process.exit(1);
 }
@@ -150,22 +168,24 @@ const emailConfig: EmailConfig = {
     pass: PROTONMAIL_PASSWORD,
   },
   debug: DEBUG,
-  connectionTimeout: 30_000,
-  greetingTimeout: 30_000,
-  socketTimeout: 60_000,
+  connectionTimeout: mailSettings.smtp.connectionTimeout,
+  greetingTimeout: mailSettings.smtp.greetingTimeout,
+  socketTimeout: mailSettings.smtp.socketTimeout,
 };
 
 // Create IMAP service configuration
 const imapConfig: ImapConfig = {
   host: IMAP_HOST,
-  port: IMAP_PORT,
+  port: mailSettings.imap.port,
   secure: IMAP_SECURE,
   auth: {
     user: IMAP_USERNAME!,
     pass: IMAP_PASSWORD!,
   },
   debug: DEBUG,
-  connectionTimeout: 30_000,
+  connectionTimeout: mailSettings.imap.connectionTimeout,
+  greetingTimeout: mailSettings.imap.greetingTimeout,
+  socketTimeout: mailSettings.imap.socketTimeout,
 };
 
 // Initialize services
@@ -1381,6 +1401,34 @@ function registerTools(server: McpServer): void {
     );
 
   // ─── IMAP Tools ─────────────────────────────────────────────────────────────
+
+  server.registerTool(
+    "check_connection",
+    {
+      description:
+        "Diagnose the mail connections: checks that the configured IMAP (Proton Mail Bridge) and SMTP ports are reachable, speak the right protocol in the configured TLS mode, and accept the login. If a local port fails, scans Bridge's usual port ranges and reports which ports it is actually on. Sends no mail and opens no mailbox. Use this first when other tools fail with connection, timeout or authentication errors; the result says which setting to change.",
+      annotations: { readOnlyHint: true, idempotentHint: true },
+      inputSchema: z.object({}),
+    },
+    async () => {
+      debugLog("[Tool] Executing tool: check_connection");
+      try {
+        const report = await diagnose(mailSettings, {
+          verify: { IMAP: () => imapService.verifyConnection(), SMTP: () => emailService.verifyConnection() },
+        });
+        return {
+          content: [{ type: "text" as const, text: formatReport(report) }],
+          ...(report.ok ? {} : { isError: true }),
+        };
+      } catch (error) {
+        console.error(`[Error] check_connection failed: ${error instanceof Error ? error.message : String(error)}`);
+        return {
+          content: [{ type: "text" as const, text: `Connection check failed: ${sanitizeError(error)}` }],
+          isError: true,
+        };
+      }
+    },
+  );
 
   server.registerTool(
     "list_folders",

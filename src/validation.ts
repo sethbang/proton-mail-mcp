@@ -351,6 +351,7 @@ export function validateListId(value: string): string {
 import type { PathLike } from "node:fs";
 import * as nodePath from "node:path";
 import * as nodeFs from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import sanitizeHtmlLib from "sanitize-html";
 
 /**
@@ -527,6 +528,104 @@ export async function resolveAllowlistedPath(
 }
 
 /**
+ * True for hosts that resolve to this machine. Proton Mail Bridge only ever
+ * listens on loopback, so this is the gate for every Bridge-specific hint:
+ * the SMTP default is smtp.protonmail.ch, where "check Bridge's ports" would
+ * be actively misleading.
+ */
+export function isLoopbackHost(host: string | undefined): boolean {
+  if (!host) return false;
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || (isIPv4(h) && h.startsWith("127."));
+}
+
+/** Where a mail-protocol error came from. Attached by the services at the connection boundary. */
+export interface MailErrorContext {
+  service: "IMAP" | "SMTP";
+  host: string;
+  port: number;
+}
+
+const MAIL_CONTEXT = Symbol("mailContext");
+
+/**
+ * Attach the service/host/port an error came from, so sanitizeErrorMessage can
+ * say *which* connection failed and give advice that fits it. Non-enumerable,
+ * so it never shows up in logged or serialized errors. Returns the same error
+ * for `throw tagMailError(err, ctx)`. Non-Error values pass through untouched.
+ */
+export function tagMailError<T>(error: T, ctx: MailErrorContext): T {
+  if (error instanceof Error && !(MAIL_CONTEXT in error)) {
+    Object.defineProperty(error, MAIL_CONTEXT, { value: ctx, enumerable: false });
+  }
+  return error;
+}
+
+export function getMailErrorContext(error: unknown): MailErrorContext | undefined {
+  return error instanceof Error ? (error as Error & { [MAIL_CONTEXT]?: MailErrorContext })[MAIL_CONTEXT] : undefined;
+}
+
+// Read by the model in a tool result, which can call check_connection but not
+// a CLI; the doctor command is for the human reading the same text.
+const DOCTOR_HINT =
+  "Call the check_connection tool (or run `proton-mail-mcp doctor`) to see what is listening and which setting to change.";
+
+/**
+ * Classify the failures that come from a misconfigured mail connection, using
+ * the structured fields imapflow and nodemailer set rather than message text.
+ * imapflow in particular reports a rejected login as the bare message
+ * "Command failed" with `authenticationFailed: true` — invisible to the
+ * text-matching fallback below.
+ *
+ * Returns undefined when the error isn't one of these, so the caller falls
+ * through to the generic categorization.
+ */
+function describeMailError(error: Error, name: string): string | undefined {
+  const e = error as Error & { code?: string; authenticationFailed?: boolean; address?: string; port?: number };
+  const ctx = getMailErrorContext(error);
+  // Untagged errors (e.g. a raw ECONNREFUSED) still carry address/port.
+  const host = ctx?.host ?? e.address;
+  const local = isLoopbackHost(host);
+  const at = ctx ? ` (${ctx.service} ${ctx.host}:${ctx.port})` : "";
+
+  if (e.authenticationFailed === true || e.code === "EAUTH") {
+    if (!ctx) return `${name}: authentication failed`;
+    return local
+      ? `${name}: authentication failed${at} — Proton Mail Bridge rejected the login. Bridge uses its own generated Bridge password (Bridge → your account → mailbox details), not your Proton account password, and issues a new one if the account is removed and re-added.`
+      : `${name}: authentication failed${at} — check the configured username and password.`;
+  }
+
+  if (e.code === "GREETING_TIMEOUT" || /greeting never received/i.test(error.message)) {
+    const where = ctx ? `${ctx.service} ${ctx.host}:${ctx.port}` : "the configured port";
+    return `${name}: the server at ${where} accepted the connection but never sent a greeting — ${
+      local
+        ? `either something other than Proton Mail Bridge owns this port, or the port expects TLS and ${ctx?.service === "SMTP" ? "PROTONMAIL_SECURE" : "IMAP_SECURE"} is false. ${DOCTOR_HINT}`
+        : "check the port and the TLS setting."
+    }`;
+  }
+
+  if (e.code === "ETIMEOUT" || e.code === "NoConnection") {
+    return `${name}: connection timed out — the mail server${at} stopped responding mid-operation.${
+      local ? " Proton Mail Bridge can stall while it is syncing a large mailbox; retry shortly." : ""
+    }`;
+  }
+
+  // nodemailer reports refusals as code ESOCKET with ECONNREFUSED in the message.
+  if (ctx && (e.code === "ECONNREFUSED" || /econnrefused/i.test(error.message))) {
+    return local
+      ? `${name}: connection refused${at} — Proton Mail Bridge is not listening there. Bridge moves to other ports when its defaults are taken, so compare with Bridge's settings. ${DOCTOR_HINT}`
+      : `${name}: connection refused${at} — check the host and port.`;
+  }
+
+  if (ctx && local && /wrong version number|before secure tls connection|ssl routines/i.test(error.message)) {
+    const flag = ctx.service === "SMTP" ? "PROTONMAIL_SECURE" : "IMAP_SECURE";
+    return `${name}: TLS handshake failed${at} — the port's TLS mode doesn't match ${flag}; try flipping it. ${DOCTOR_HINT}`;
+  }
+
+  return undefined;
+}
+
+/**
  * Produce a safe error message for MCP clients. Returns the error class name
  * and a generic category instead of the raw message, which may contain credentials.
  * Full error details are logged to stderr separately.
@@ -537,6 +636,9 @@ export function sanitizeErrorMessage(error: unknown): string {
   }
 
   const name = error.constructor.name || "Error";
+
+  const described = describeMailError(error, name);
+  if (described) return described;
 
   // Categorize by common error patterns
   const msg = error.message.toLowerCase();

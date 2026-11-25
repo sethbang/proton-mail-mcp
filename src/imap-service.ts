@@ -1,7 +1,7 @@
 import { ImapFlow } from "imapflow";
 import type { FetchMessageObject, MessageAddressObject, MessageStructureObject, SearchObject } from "imapflow";
 import { convert } from "html-to-text";
-import { validateFolderPath, validatePartNumber, assertSinceBeforeNotIdentical } from "./validation.js";
+import { validateFolderPath, validatePartNumber, assertSinceBeforeNotIdentical, tagMailError } from "./validation.js";
 import { SpecialFolderResolver, type SpecialFolders } from "./special-folders.js";
 
 export type { SpecialFolders } from "./special-folders.js";
@@ -16,6 +16,14 @@ export interface ImapConfig {
   };
   debug?: boolean;
   connectionTimeout?: number;
+  /** Max wait for the server greeting once TCP is up (imapflow default: 16s). */
+  greetingTimeout?: number;
+  /**
+   * Max idle time on an established socket before the operation fails.
+   * imapflow's default is 300s, which is how a stalled server turned into a
+   * tool call that appeared to hang forever. Set explicitly by index.ts.
+   */
+  socketTimeout?: number;
   maxAttachmentSize?: number;
 }
 
@@ -307,14 +315,39 @@ export class ImapService {
   }
 
   private createClient(): ImapFlow {
-    return new ImapFlow({
-      host: this.config.host,
-      port: this.config.port,
+    const { host, port } = this.config;
+    const client = new ImapFlow({
+      host,
+      port,
       secure: this.config.secure,
       auth: this.config.auth,
       logger: false,
       connectionTimeout: this.config.connectionTimeout ?? 30_000,
+      greetingTimeout: this.config.greetingTimeout,
+      socketTimeout: this.config.socketTimeout,
     });
+    // imapflow reports errors that arrive after connect() has already settled
+    // (e.g. a socket timeout mid-way through its post-login session setup) as
+    // an 'error' event. With no listener, EventEmitter throws, which surfaces
+    // as an unhandled rejection — and index.ts exits the process on those. The
+    // operation itself has already rejected by then, so logging is enough.
+    client.on("error", (err: Error) => {
+      this.log(`[IMAP] Late connection error (${host}:${port}): ${err.message}`);
+    });
+    // Every operation opens a fresh client and calls connect() first, so this
+    // one wrapper is the connection boundary for all of them: refusals,
+    // greeting timeouts, TLS mismatches and rejected logins all surface here.
+    // Tagging them lets sanitizeErrorMessage name the connection and give
+    // advice that fits it (see describeMailError).
+    const connect = client.connect.bind(client);
+    client.connect = async () => {
+      try {
+        await connect();
+      } catch (error) {
+        throw tagMailError(error, { service: "IMAP", host, port });
+      }
+    };
+    return client;
   }
 
   private log(message: string): void {
@@ -384,6 +417,20 @@ export class ImapService {
     // the `\Noselect` check instead of being mistaken for a selectable leaf.
     const looksSelectable = hasMessages || (hasNoChildren && hasLiveStatus);
     return !looksSelectable && (flagNoSelect || (mb.listed === false && !hasLiveStatus));
+  }
+
+  /**
+   * Connect, authenticate and log out — nothing else. Used by the doctor and
+   * the check_connection tool to test credentials without touching a mailbox.
+   * Rejects with the same tagged errors as every other operation.
+   */
+  async verifyConnection(): Promise<void> {
+    const client = this.createClient();
+    try {
+      await client.connect();
+    } finally {
+      await client.logout().catch(() => {});
+    }
   }
 
   /**

@@ -25,6 +25,7 @@ const mockMessageCopy = vi.fn();
 vi.mock("imapflow", () => ({
   ImapFlow: vi.fn().mockImplementation(function () {
     return {
+      on: vi.fn(),
       connect: mockConnect,
       logout: mockLogout,
       list: mockList,

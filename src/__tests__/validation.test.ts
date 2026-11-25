@@ -866,3 +866,65 @@ describe("looksLikeAddressInDisplayName", () => {
     expect(looksLikeAddressInDisplayName("Spoofer＠example.com")).toBe(false);
   });
 });
+
+import { isLoopbackHost, tagMailError, getMailErrorContext } from "../validation.js";
+
+describe("isLoopbackHost", () => {
+  it("matches loopback forms only", () => {
+    for (const h of ["127.0.0.1", "127.1.2.3", "localhost", "LOCALHOST", "::1", "[::1]"]) {
+      expect(isLoopbackHost(h), h).toBe(true);
+    }
+    for (const h of ["smtp.protonmail.ch", "10.0.0.1", "", undefined, "127.example.com"]) {
+      expect(isLoopbackHost(h), String(h)).toBe(false);
+    }
+  });
+});
+
+describe("sanitizeErrorMessage — tagged mail errors", () => {
+  const smtpLocal = { service: "SMTP" as const, host: "127.0.0.1", port: 1029 };
+  const smtpRemote = { service: "SMTP" as const, host: "smtp.protonmail.ch", port: 587 };
+
+  it("keeps the context non-enumerable and first-tag-wins", () => {
+    const err = tagMailError(new Error("x"), smtpLocal);
+    tagMailError(err, smtpRemote);
+    expect(getMailErrorContext(err)).toEqual(smtpLocal);
+    expect(Object.keys(err)).toEqual([]);
+    expect(JSON.stringify(err)).toBe("{}");
+  });
+
+  it("explains a nodemailer EAUTH on loopback as a Bridge password problem", () => {
+    const err = Object.assign(new Error("Invalid login: 454 4.7.0 unknown error"), { code: "EAUTH" });
+    const msg = sanitizeErrorMessage(tagMailError(err, smtpLocal));
+    expect(msg).toContain("authentication failed (SMTP 127.0.0.1:1029)");
+    expect(msg).toContain("Bridge password");
+  });
+
+  it("gives remote hosts generic advice, never Bridge advice", () => {
+    const auth = Object.assign(new Error("Invalid login"), { code: "EAUTH" });
+    expect(sanitizeErrorMessage(tagMailError(auth, smtpRemote))).not.toContain("Bridge");
+    const refused = Object.assign(new Error("connect ECONNREFUSED 1.2.3.4:587"), { code: "ESOCKET" });
+    const msg = sanitizeErrorMessage(tagMailError(refused, smtpRemote));
+    expect(msg).toContain("connection refused (SMTP smtp.protonmail.ch:587)");
+    expect(msg).not.toContain("Bridge");
+  });
+
+  it("explains nodemailer's greeting timeout and names the TLS flag", () => {
+    const err = Object.assign(new Error("Greeting never received"), { code: "ETIMEDOUT" });
+    const msg = sanitizeErrorMessage(tagMailError(err, { ...smtpLocal, port: 1025 }));
+    expect(msg).toContain("SMTP 127.0.0.1:1025 accepted the connection but never sent a greeting");
+    expect(msg).toContain("PROTONMAIL_SECURE");
+    expect(msg).toContain("proton-mail-mcp doctor");
+  });
+
+  it("flags a TLS handshake failure on loopback as a SECURE mismatch", () => {
+    const err = new Error("Client network socket disconnected before secure TLS connection was established");
+    const msg = sanitizeErrorMessage(tagMailError(err, smtpLocal));
+    expect(msg).toContain("TLS handshake failed");
+    expect(msg).toContain("PROTONMAIL_SECURE");
+  });
+
+  it("leaves untagged auth errors exactly as before", () => {
+    const err = Object.assign(new Error("Command failed"), { authenticationFailed: true });
+    expect(sanitizeErrorMessage(err)).toBe("Error: authentication failed");
+  });
+});

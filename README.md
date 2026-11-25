@@ -200,6 +200,10 @@ Save an email as a draft without sending it. The draft is placed in the user's `
 
 ### Reading
 
+#### `check_connection`
+
+Diagnose the IMAP (Bridge) and SMTP connections. No parameters, sends no mail, opens no mailbox. Reports for each endpoint whether the configured port is listening, whether it greets as the right protocol in the configured TLS mode, and whether the login is accepted. When a local port fails, it scans Bridge's usual port ranges and names the port Bridge is actually on. Same checks as [`proton-mail-mcp doctor`](#troubleshooting), from inside the client.
+
 #### `list_folders`
 
 List all mailbox folders with message and unread counts. No parameters. Counts come from a cached IMAP STATUS that Proton Bridge can serve stale — for an exact count (e.g. before deleting or emptying a folder), use `count_messages` or `folder_stats`, which query the live mailbox. The output includes a footer reminding callers of this.
@@ -589,10 +593,14 @@ Add or remove flags on all messages in a thread. Per-folder by default; set `acr
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PROTONMAIL_USERNAME` | -- | Your Proton Mail email address |
-| `PROTONMAIL_PASSWORD` | -- | Your SMTP password ([not your login password](https://proton.me/support/smtp-submission)) |
+| `PROTONMAIL_PASSWORD` | -- | Your SMTP password ([not your login password](https://proton.me/support/smtp-submission)); with Bridge, the Bridge password |
+| `PROTONMAIL_PASSWORD_FILE` | -- | Alternative: path to a file containing the password (one trailing newline is ignored) |
+| `PROTONMAIL_PASSWORD_COMMAND` | -- | Alternative: shell command that prints the password, run once at startup (10s limit). See [Keeping the password out of client configs](#keeping-the-password-out-of-client-configs) |
 | `PROTONMAIL_HOST` | `smtp.protonmail.ch` | SMTP host |
 | `PROTONMAIL_PORT` | `587` | SMTP port |
 | `PROTONMAIL_SECURE` | `false` | Use TLS (`true` for port 465) |
+
+Set exactly one of `PROTONMAIL_PASSWORD`, `PROTONMAIL_PASSWORD_FILE`, `PROTONMAIL_PASSWORD_COMMAND`; setting more than one is a startup error.
 
 **IMAP (for read/search tools):**
 
@@ -613,6 +621,41 @@ Add or remove flags on all messages in a thread. Per-folder by default; set `acr
 | `RESTRICT_OUTBOUND_TO_SELF` | `false` | Lock the send-family tools to self-sends only: a live `send_email`/`reply_email`/`reply_all_email`/`forward_email` to any recipient other than `PROTONMAIL_USERNAME` is refused (with the blocked external addresses named). No per-call override. Off by default (blocking external mail is wrong for a general-purpose server); independent of `READONLY`. Use `dryRun: true` to preview the would-block outcome. Intended for throwaway/QA accounts to stop agents fanning real mail to external addresses in seed data. |
 | `ALLOW_EMPTY_FOLDER` | `false` | Register the `empty_folder` tool. **Not recommended** — see the [`empty_folder`](#empty_folder) section for why. Independent of `READONLY` (which still disables it). |
 | `ALLOW_FILE_DOWNLOAD_DIR` | _unset_ | Allowlist directory enabling `download_attachment.saveTo`. When unset, the `saveTo` parameter is rejected and attachments always return as inline base64. When set to an existing directory, `saveTo` paths resolve inside it; absolute paths, `..` traversal, and symlink escapes are rejected. |
+
+### Keeping the password out of client configs
+
+Bridge issues a new password whenever an account is removed and re-added, and every client config holding the old one breaks. Store it once and point each client at it instead. On macOS, with Keychain:
+
+```sh
+security add-generic-password -s proton-bridge -a you@proton.me -w   # prompts for the Bridge password
+```
+
+```json
+"PROTONMAIL_PASSWORD_COMMAND": "security find-generic-password -s proton-bridge -a you@proton.me -w"
+```
+
+On Linux, `secret-tool lookup service proton-bridge` (libsecret) or `pass show proton-bridge` work the same way, or use `PROTONMAIL_PASSWORD_FILE` with a `chmod 600` file. After rotating the password, update the one stored copy and restart the client. The command's output is never logged, and a failing command is reported by exit status only.
+
+## Troubleshooting
+
+When tools fail, or a tool call seems to hang, run the doctor with the same environment your client uses:
+
+```sh
+npx -y proton-mail-mcp doctor                  # from a source checkout: node build/index.js doctor
+npx -y proton-mail-mcp doctor --print-config   # plus a ready-to-paste client config
+```
+
+> The `npx` form needs a release that includes the doctor (after 1.0.2). On 1.0.2 and earlier it starts the server instead and waits on stdin; use a source checkout until then.
+
+It checks, for IMAP and SMTP separately:
+
+- **Is anything listening on the configured port?** Bridge moves to the next free port when its default (IMAP 1143, SMTP 1025) is taken, without warning, which strands every client config. When a local port fails, the doctor scans Bridge's usual ranges and prints the fix, e.g. `fix   IMAP_PORT=1144`.
+- **Is it actually a mail server, in the configured TLS mode?** It catches a port held by an unrelated program (which accepts connections and never answers) and a `*_SECURE` flag that doesn't match the port.
+- **Is the login accepted?** A rejection usually means a stale Bridge password (Bridge -> your account -> mailbox details).
+
+The probes only read each server's greeting. Credentials go only to the configured endpoint, and scan results are suggestions, never applied automatically. `--print-config` replaces a literal password with a placeholder and prints the config in three shapes: a single server object (for clients with a "paste config" box), a full `mcpServers` file, and `KEY=VALUE` lines. The JSON is generated, so it never contains the curly quotes that copying from a rendered page can introduce.
+
+The same checks are available inside a client as the [`check_connection`](#check_connection) tool, and connection errors from every other tool now say which endpoint failed and how to fix it.
 
 ## Proton Mail Bridge quirks
 
