@@ -71,6 +71,25 @@ interface PageCursor {
   uid: number;
 }
 
+/**
+ * A UID set for an IMAP command, with consecutive UIDs collapsed into
+ * ranges: [1,2,3,7,8] becomes "1:3,7:8". A folder-sized set sent as a plain
+ * comma list runs to hundreds of kilobytes (All Mail can hold 50k+ messages)
+ * and IMAP servers cap command length; as ranges it is usually a few dozen
+ * bytes, since SEARCH results are mostly contiguous.
+ */
+export function uidSet(uids: number[]): string {
+  const sorted = [...new Set(uids)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  for (let i = 0; i < sorted.length;) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j] + 1) j++;
+    parts.push(j > i ? `${sorted[i]}:${sorted[j]}` : String(sorted[i]));
+    i = j + 1;
+  }
+  return parts.join(",");
+}
+
 /** Opaque to callers: "<date key ms>-<uid>" of the last row on the previous page. */
 function encodeCursor(row: { key: number; uid: number }): string {
   return `${row.key}-${row.uid}`;
@@ -720,7 +739,7 @@ export class ImapService {
   async uidsNewestFirst(client: ImapFlow, uids: number[]): Promise<Array<{ uid: number; key: number }>> {
     if (uids.length === 0) return [];
     const rows: Array<{ uid: number; key: number }> = [];
-    for await (const msg of client.fetch(uids.join(","), { uid: true, internalDate: true }, { uid: true })) {
+    for await (const msg of client.fetch(uidSet(uids), { uid: true, internalDate: true }, { uid: true })) {
       rows.push({ uid: msg.uid, key: ImapService.dateKey(msg) });
     }
     return rows.sort(ImapService.byDateDesc);
@@ -1083,7 +1102,7 @@ export class ImapService {
 
     const needle = ImapService.normalizeForMatch(subject);
     const matched: number[] = [];
-    for await (const msg of client.fetch(candidates.join(","), { uid: true, envelope: true }, { uid: true })) {
+    for await (const msg of client.fetch(uidSet(candidates), { uid: true, envelope: true }, { uid: true })) {
       if (ImapService.normalizeForMatch(msg.envelope?.subject ?? "").includes(needle)) matched.push(msg.uid);
     }
     return matched.sort((a, b) => a - b);
@@ -1518,7 +1537,7 @@ export class ImapService {
   private async existingUidSet(client: ImapFlow, uids: number[]): Promise<Set<number>> {
     if (uids.length === 0) return new Set();
     const existing = new Set<number>();
-    for await (const msg of client.fetch(uids.join(","), { uid: true }, { uid: true })) {
+    for await (const msg of client.fetch(uidSet(uids), { uid: true }, { uid: true })) {
       existing.add(msg.uid);
     }
     return existing;
@@ -1872,8 +1891,7 @@ export class ImapService {
 
         if (options.dryRun) return result.length;
 
-        const uidRange = result.join(",");
-        await client.messageFlagsAdd(uidRange, ["\\Seen"], { uid: true });
+        await client.messageFlagsAdd(uidSet(result), ["\\Seen"], { uid: true });
         return result.length;
       } finally {
         lock.release();
@@ -2858,7 +2876,7 @@ export class ImapService {
           try {
             const uids = (await client.search({ all: true }, { uid: true })) || [];
             if (uids.length === 0) continue;
-            const result = await client.messageMove(uids.join(","), moveContentsTo, { uid: true });
+            const result = await client.messageMove(uidSet(uids), moveContentsTo, { uid: true });
             if (result === false) {
               throw new Error(
                 `Couldn't move the mail in "${mb}" to "${moveContentsTo}" (does it exist?). Nothing was deleted.`,
@@ -2913,7 +2931,7 @@ export class ImapService {
         }
         // messageDelete performs STORE +\Deleted and EXPUNGE in one atomic step,
         // so partial failures don't leave messages flagged-but-not-expunged.
-        await client.messageDelete(uids.join(","), { uid: true });
+        await client.messageDelete(uidSet(uids), { uid: true });
         return { expunged: uids.length };
       } finally {
         lock.release();
@@ -2985,7 +3003,7 @@ export class ImapService {
 
         if (scanUids.length > 0) {
           for await (const msg of client.fetch(
-            scanUids.join(","),
+            uidSet(scanUids),
             { uid: true, envelope: true, size: true },
             { uid: true },
           )) {
@@ -3078,7 +3096,7 @@ export class ImapService {
         let scanned = 0;
 
         if (scanUids.length > 0) {
-          for await (const msg of client.fetch(scanUids.join(","), { uid: true, envelope: true }, { uid: true })) {
+          for await (const msg of client.fetch(uidSet(scanUids), { uid: true, envelope: true }, { uid: true })) {
             scanned += 1;
             const fromArr = msg.envelope?.from;
             if (!fromArr || fromArr.length === 0) continue;

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { ImapService } from "../imap-service.js";
+import { ImapService, uidSet } from "../imap-service.js";
 import type { ThreadMember } from "../imap-service.js";
 import type { ImapConfig } from "../imap-service.js";
 
@@ -103,7 +103,12 @@ function uidIterWithFlags(
  */
 function fetchFrom<T extends { uid: number }>(messages: T[]) {
   return (range: string) => {
-    const wanted = new Set(String(range).split(",").map(Number));
+    // "1:3,7" -> {1,2,3,7}: UID sets arrive as ranges (see uidSet).
+    const wanted = new Set<number>();
+    for (const part of String(range).split(",")) {
+      const [a, b] = part.split(":").map(Number);
+      for (let u = a; u <= (b ?? a); u++) wanted.add(u);
+    }
     return (async function* () {
       for (const m of messages) if (wanted.has(m.uid)) yield m;
     })();
@@ -3582,7 +3587,7 @@ describe("ImapService", () => {
       mockMessageMove.mockResolvedValueOnce({ uidMap: new Map() }).mockResolvedValueOnce({ uidMap: new Map() });
       mockMailboxDelete.mockResolvedValueOnce(undefined);
       const result = await makeService().deleteFolder("Folders/QA", { moveContentsTo: "Archive" });
-      expect(mockMessageMove).toHaveBeenCalledWith("1,2", "Archive", { uid: true });
+      expect(mockMessageMove).toHaveBeenCalledWith("1:2", "Archive", { uid: true });
       expect(mockMessageMove).toHaveBeenCalledWith("5", "Archive", { uid: true });
       expect(result.moved).toBe(3);
       expect(mockMailboxDelete).toHaveBeenCalledWith("Folders/QA");
@@ -3721,7 +3726,7 @@ describe("ImapService", () => {
       const result = await service.emptyFolder("Trash");
 
       expect(result.expunged).toBe(3);
-      expect(mockMessageDelete).toHaveBeenCalledWith("10,11,12", { uid: true });
+      expect(mockMessageDelete).toHaveBeenCalledWith("10:12", { uid: true });
       // Old code path used messageFlagsAdd + a non-existent expunge() — neither should fire now.
       expect(mockMessageFlagsAdd).not.toHaveBeenCalled();
     });
@@ -4804,5 +4809,17 @@ describe("ImapService mailbox name resolution", () => {
     const result = await makeService().updateLabels("INBOX", 7, ["qa1125label"], []);
     expect(mockMessageCopy).toHaveBeenCalledWith("7", "Labels/QA1125Label", { uid: true });
     expect(result.added).toEqual(["Labels/QA1125Label"]);
+  });
+});
+
+describe("uidSet", () => {
+  it("collapses consecutive UIDs into ranges", () => {
+    expect(uidSet([7, 1, 2, 3, 8, 3, 10])).toBe("1:3,7:8,10");
+    expect(uidSet([5])).toBe("5");
+  });
+
+  it("keeps a folder-sized set short enough for an IMAP command line", () => {
+    const uids = Array.from({ length: 50_000 }, (_, i) => i + 1).filter((u) => u % 10_000 !== 0);
+    expect(uidSet(uids).length).toBeLessThan(100);
   });
 });
