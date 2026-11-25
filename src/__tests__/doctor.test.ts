@@ -208,6 +208,28 @@ describe("diagnose", () => {
     expect((await diagnose(loadMailSettings(base), opts)).warnings).toEqual([]);
   });
 
+  it("treats a port that greets but can't do STARTTLS as not Bridge (e.g. Mailpit on 1025)", async () => {
+    const catcher = await listen("220 mailpit ESMTP\r\n");
+    const imap = await listen("* OK Proton Mail Bridge\r\n");
+    const settings = loadMailSettings({
+      PROTONMAIL_USERNAME: "u",
+      PROTONMAIL_PASSWORD: "p",
+      PROTONMAIL_HOST: "127.0.0.1",
+      PROTONMAIL_PORT: String(catcher),
+      IMAP_PORT: String(imap),
+    });
+    const noStartTls = async () => {
+      const err = Object.assign(new Error("wrong version number"), { startTlsRequired: true });
+      throw tagMailError(err, { service: "SMTP", host: "127.0.0.1", port: catcher });
+    };
+    const report = await diagnose(settings, { verify: { IMAP: ok, SMTP: noStartTls }, scan: false });
+    const text = formatReport(report);
+    expect(text).toContain("didn't complete STARTTLS, so the login wasn't sent");
+    expect(text).toContain("Mailpit");
+    expect(text).not.toContain("answered, but not with");
+    expect(text).not.toMatch(/flipping/);
+  });
+
   it("lists missing credentials as problems", async () => {
     const settings = loadMailSettings({ PROTONMAIL_HOST: "127.0.0.1", PROTONMAIL_PORT: "1", IMAP_PORT: "1" });
     const report = await diagnose(settings, { verify: { IMAP: ok, SMTP: ok }, scan: false });

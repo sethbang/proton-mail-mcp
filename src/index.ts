@@ -757,6 +757,8 @@ function buildSendDryRun(opts: {
   subject: string;
   bodyChars: number;
   isHtml: boolean;
+  /** For a saved draft: its size as stored, shown instead of body length and format. */
+  messageBytes?: number;
   attachmentCount?: number;
   sanitized?: boolean;
   outbound: { external: string[]; blocked: boolean };
@@ -776,7 +778,9 @@ function buildSendDryRun(opts: {
   if (bccSet.size > 0) lines.push(`  BCC: ${[...bccSet].join(", ")} (hidden from the other recipients)`);
   lines.push(`  Subject: ${opts.subject}`);
   lines.push(
-    `  Body: ${opts.bodyChars} char(s)${opts.isHtml ? ", HTML" : ", plain text"}${opts.sanitized ? " (sanitized)" : ""}`,
+    opts.messageBytes !== undefined
+      ? `  Message: ${opts.messageBytes} bytes as saved in Drafts (headers, body and attachments)`
+      : `  Body: ${opts.bodyChars} char(s)${opts.isHtml ? ", HTML" : ", plain text"}${opts.sanitized ? " (sanitized)" : ""}`,
   );
   if (opts.attachmentCount && opts.attachmentCount > 0) {
     lines.push(`  Attachments: ${opts.attachmentCount}`);
@@ -2952,8 +2956,9 @@ function registerTools(server: McpServer): void {
               cc: draft.cc || undefined,
               bcc: draft.bcc || undefined,
               subject: draft.subject,
-              bodyChars: draft.source.length,
+              bodyChars: 0,
               isHtml: false,
+              messageBytes: draft.source.length,
               outbound,
             });
           }

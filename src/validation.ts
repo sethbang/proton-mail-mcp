@@ -720,6 +720,21 @@ const CERT_ERROR_CODES = new Set([
   "CERT_HAS_EXPIRED",
 ]);
 
+/**
+ * A login refused because STARTTLS couldn't be completed on a plaintext
+ * port. Set by the services (see `startTlsRequired`) rather than guessed
+ * from text, because nodemailer reports it as a generic TLS record error.
+ */
+export function isStarttlsFailure(error: unknown): boolean {
+  const e = error as { tlsFailed?: boolean; startTlsRequired?: boolean; message?: string; code?: string };
+  return (
+    e?.startTlsRequired === true ||
+    e?.tlsFailed === true ||
+    e?.code === "ETLS" ||
+    /does not support STARTTLS|initiating TLS/i.test(e?.message ?? "")
+  );
+}
+
 function describeMailError(error: Error, name: string): string | undefined {
   const e = error as Error & { code?: string; authenticationFailed?: boolean; address?: string; port?: number };
   const ctx = getMailErrorContext(error);
@@ -776,6 +791,15 @@ function describeMailError(error: Error, name: string): string | undefined {
         ? `Bridge's certificate is issued for 127.0.0.1, so set the host to 127.0.0.1 instead of ${ctx.host}.`
         : "Bridge's certificate is self-signed and this machine doesn't trust it. Bridge adds it to the system keychain on macOS; otherwise export it (Bridge → Settings → Advanced → Export TLS certificates) and point NODE_EXTRA_CA_CERTS at the exported certificate file in the server's environment."
     }`;
+  }
+
+  // No STARTTLS where the configured mode needs it: refused outright
+  // (imapflow), or offered but not completed (nodemailer, whose requireTLS
+  // then fails mid-handshake). On loopback that's not Bridge, which always
+  // offers it; local mail catchers on Bridge's ports (Mailpit, MailHog use
+  // 1025) don't.
+  if (ctx && local && isStarttlsFailure(error)) {
+    return `${name}: ${ctx.service} ${ctx.host}:${ctx.port} didn't complete STARTTLS, so the login wasn't sent. That's probably not Proton Mail Bridge, which always offers it: another program (local mail catchers such as Mailpit and MailHog use 1025) may own this port. ${DOCTOR_HINT}`;
   }
 
   if (ctx && local && /wrong version number|before secure tls connection|ssl routines/i.test(error.message)) {

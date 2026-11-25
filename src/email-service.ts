@@ -72,6 +72,7 @@ export class EmailService {
   private fromEmail: string;
   private debug: boolean;
   private context: MailErrorContext;
+  private secure: boolean;
 
   /**
    * Create a new EmailService instance
@@ -86,6 +87,7 @@ export class EmailService {
 
     this.fromEmail = config.auth.user;
     this.context = { service: "SMTP", host: config.host, port: config.port };
+    this.secure = config.secure;
     this.transporter = nodemailer.createTransport({
       host: config.host,
       port: config.port,
@@ -105,6 +107,22 @@ export class EmailService {
       // smtp.protonmail.ch always offer STARTTLS.
       requireTLS: !config.secure,
     });
+  }
+
+  /**
+   * Flag a TLS failure on a plaintext port as a failed STARTTLS. With
+   * requireTLS, nodemailer issues STARTTLS even when the server doesn't offer
+   * it and reports the result as a generic TLS record error ("wrong version
+   * number"), which would otherwise read as a wrong *_SECURE setting.
+   */
+  private markStartTls(error: unknown): unknown {
+    const e = error as { message?: string; code?: string; startTlsRequired?: boolean };
+    const tlsRecordFailure = /wrong version number|ssl routines|before secure TLS|initiating TLS|STARTTLS/i.test(
+      e?.message ?? "",
+    );
+    const certificate = /certificate|self[- ]signed|altnames/i.test(e?.message ?? "");
+    if (!this.secure && e && typeof e === "object" && tlsRecordFailure && !certificate) e.startTlsRequired = true;
+    return error;
   }
 
   /**
@@ -156,7 +174,7 @@ export class EmailService {
     } catch (error) {
       // Error is logged here for diagnostics; caller (index.ts) sanitizes before returning to MCP client
       console.error(`[Error] Failed to send email: ${error instanceof Error ? error.message : String(error)}`);
-      throw tagMailError(error, this.context);
+      throw tagMailError(this.markStartTls(error), this.context);
     }
   }
 
@@ -183,7 +201,7 @@ export class EmailService {
       return await this.transporter.sendMail({ envelope: { from: this.fromEmail, to: recipients }, raw: source });
     } catch (error) {
       console.error(`[Error] Failed to send draft: ${error instanceof Error ? error.message : String(error)}`);
-      throw tagMailError(error, this.context);
+      throw tagMailError(this.markStartTls(error), this.context);
     }
   }
 
@@ -204,7 +222,7 @@ export class EmailService {
       console.error(
         `[Error] SMTP connection verification failed: ${error instanceof Error ? error.message : String(error)}`,
       );
-      throw tagMailError(error, this.context);
+      throw tagMailError(this.markStartTls(error), this.context);
     }
   }
 }

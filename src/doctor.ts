@@ -21,7 +21,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { loadMailSettings, ConfigError, SMTP_DEFAULT_NOTICE, insecureTlsNotice } from "./config.js";
 import type { MailEndpoint, MailSettings } from "./config.js";
-import { isLoopbackHost, sanitizeErrorMessage } from "./validation.js";
+import { isLoopbackHost, sanitizeErrorMessage, isStarttlsFailure } from "./validation.js";
 import { ImapService } from "./imap-service.js";
 import { EmailService } from "./email-service.js";
 
@@ -173,6 +173,7 @@ async function diagnoseEndpoint(
   const local = isLoopbackHost(ep.host);
 
   const probe = await probeBanner(ep.host, ep.port, ep.secure, 3_000);
+  let startTlsFailed = false;
 
   if (probe.outcome === "banner" && isGreeting(service, probe.banner)) {
     report.lines.push(
@@ -186,15 +187,21 @@ async function diagnoseEndpoint(
       await verify();
       report.lines.push("ok    login accepted");
       report.ok = true;
+      return report;
     } catch (error) {
       report.lines.push(`FAIL  login: ${sanitizeErrorMessage(error)}`);
+      // It greeted, but it isn't Bridge if it can't do STARTTLS: look for
+      // where Bridge actually is, as for a port that didn't answer.
+      if (!(local && isStarttlsFailure(error))) return report;
+      startTlsFailed = true;
     }
-    return report;
   }
 
   // The configured mode failed. A greeting in the *other* mode means the port
   // is right and only the TLS flag is wrong — a common, cheap fix.
-  if (probe.outcome === "banner") {
+  if (startTlsFailed) {
+    // Reported above; go straight to finding Bridge's real port.
+  } else if (probe.outcome === "banner") {
     report.lines.push(
       `FAIL  ${where} answered, but not with an ${service} greeting: ${JSON.stringify(probe.banner?.slice(0, 80))}`,
     );
