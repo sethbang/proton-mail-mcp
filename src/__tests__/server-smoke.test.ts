@@ -165,7 +165,12 @@ type ClientOptions = ConstructorParameters<typeof Client>[1];
 async function connectAndList(
   clientOptions?: ClientOptions,
   extraEnv: Record<string, string> = {},
-): Promise<{ era: string | undefined; tools: Tool[] }> {
+): Promise<{
+  era: string | undefined;
+  tools: Tool[];
+  serverVersion: { name: string; version: string; title?: string } | undefined;
+  instructions: string | undefined;
+}> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [SERVER_ENTRY],
@@ -189,7 +194,12 @@ async function connectAndList(
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();
-    return { era: client.getProtocolEra(), tools };
+    return {
+      era: client.getProtocolEra(),
+      tools,
+      serverVersion: client.getServerVersion(),
+      instructions: client.getInstructions(),
+    };
   } finally {
     await client.close();
   }
@@ -276,6 +286,34 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       }
     });
 
+    it("gives every tool a title and an explicit openWorldHint", () => {
+      for (const tool of tools) {
+        expect(tool.title, `${tool.name} has no title`).toBeTruthy();
+        expect(typeof tool.annotations?.openWorldHint, `${tool.name} has no openWorldHint`).toBe("boolean");
+      }
+      // Only the tools that put mail in front of other people reach outside the mailbox.
+      expect(
+        tools
+          .filter((t) => t.annotations?.openWorldHint)
+          .map((t) => t.name)
+          .sort(),
+      ).toEqual(["forward_email", "reply_all_email", "reply_email", "send_email"]);
+    });
+
+    it("marks every tool that removes or relocates mail as destructive", () => {
+      for (const name of [
+        "delete_message",
+        "bulk_delete",
+        "delete_thread",
+        "delete_folder",
+        "move_message",
+        "bulk_move",
+      ]) {
+        const tool = tools.find((t) => t.name === name);
+        expect(tool?.annotations?.destructiveHint, `${name} is not annotated destructiveHint`).toBe(true);
+      }
+    });
+
     it("withholds readOnlyHint from download_attachment, which can write to disk", () => {
       const tool = tools.find((t) => t.name === "download_attachment");
       expect(tool?.annotations?.readOnlyHint).toBe(false);
@@ -322,6 +360,65 @@ describe("MCP server surface (stdio, end-to-end)", () => {
    * The tool surface is asserted on both paths deliberately: a server can
    * negotiate an era correctly and still serve a different set of tools on it.
    */
+  describe("server identity", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
+
+    it(
+      "reports package.json's version and sends instructions on both eras",
+      async () => {
+        const pinned: ClientOptions = { versionNegotiation: { mode: { pin: "2026-07-28" } } };
+        for (const opts of [undefined, pinned]) {
+          const { serverVersion, instructions } = await connectAndList(opts);
+          expect(serverVersion).toMatchObject({ name: "proton-mail-mcp", version: pkg.version });
+          expect(instructions).toContain("check_connection");
+          expect(instructions).toContain("UIDs are per-folder");
+        }
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
+    it(
+      "tells the model when it is read-only",
+      async () => {
+        const { instructions } = await connectAndList(undefined, { READONLY: "true" });
+        expect(instructions).toContain("READONLY mode");
+      },
+      SPAWN_TIMEOUT_MS,
+    );
+
+    it("keeps server.json and manifest.json versions in step with package.json", () => {
+      const serverJson = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "server.json"), "utf8"));
+      const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
+      expect(serverJson.version).toBe(pkg.version);
+      expect(serverJson.packages[0].version).toBe(pkg.version);
+      expect(manifest.version).toBe(pkg.version);
+    });
+
+    /**
+     * The MCP Bundle's manifest is a second, hand-written description of the
+     * server. Pin it to the real one so the two can't drift.
+     */
+    it("lists the default tool set in manifest.json", () => {
+      const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
+      expect(manifest.tools.map((t: { name: string }) => t.name).sort()).toEqual([...DEFAULT_TOOLS].sort());
+    });
+
+    it("maps manifest.json settings only onto variables the server documents", () => {
+      const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
+      const serverJson = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "server.json"), "utf8"));
+      const documented = new Set(serverJson.packages[0].environmentVariables.map((v: { name: string }) => v.name));
+      const env: Record<string, string> = manifest.server.mcp_config.env;
+      for (const [name, value] of Object.entries(env)) {
+        expect(documented.has(name), `${name} is not in server.json`).toBe(true);
+        const key = /^\$\{user_config\.(\w+)\}$/.exec(value)?.[1];
+        expect(key && manifest.user_config[key], `${name} maps to unknown setting ${value}`).toBeTruthy();
+        // An optional setting without a default reaches the server as the literal placeholder.
+        const setting = manifest.user_config[key!];
+        expect(setting.required || setting.default !== undefined, `${key} needs a default`).toBe(true);
+      }
+    });
+  });
+
   describe("protocol era negotiation", () => {
     it(
       "serves the 2025 era to a default client",

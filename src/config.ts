@@ -34,6 +34,27 @@ export class ConfigError extends Error {}
 
 const PASSWORD_COMMAND_TIMEOUT_MS = 10_000;
 
+/** A `${user_config.x}` reference a bundle host left unexpanded. */
+const UNEXPANDED_PLACEHOLDER = /^\$\{user_config\.[^}]*\}$/;
+
+/**
+ * Delete environment variables that still hold an unexpanded
+ * `${user_config.x}` placeholder, and return their names.
+ *
+ * An MCP Bundle maps its settings form onto environment variables through
+ * these placeholders. mcpb's reference implementation leaves the placeholder
+ * text in place when an optional field has neither a value nor a default.
+ * Read as a real value, that text would become a password file path, a
+ * password command or a port, and break startup in confusing ways. The
+ * bundled manifest gives every optional field a default, so this only guards
+ * against hosts and hand-edited manifests that don't.
+ */
+export function scrubUnexpandedPlaceholders(env: Env): string[] {
+  const scrubbed = Object.keys(env).filter((k) => UNEXPANDED_PLACEHOLDER.test(env[k] ?? ""));
+  for (const k of scrubbed) delete env[k];
+  return scrubbed;
+}
+
 function parsePort(raw: string | undefined, fallback: number): number {
   const n = parseInt(raw ?? "", 10);
   return Number.isNaN(n) ? fallback : n;
@@ -49,7 +70,7 @@ function chompNewline(value: string): string {
  *   PROTONMAIL_PASSWORD          the literal value
  *   PROTONMAIL_PASSWORD_FILE     a file containing it
  *   PROTONMAIL_PASSWORD_COMMAND  a shell command that prints it, e.g. on macOS
- *     security find-generic-password -s proton-bridge -a you@proton.me -w
+ *     /usr/bin/security find-generic-password -s proton-bridge -a you@proton.me -w
  *
  * The indirect forms keep the secret out of every MCP client's config, so a
  * rotated Bridge password is updated in one place instead of in each client.

@@ -40,6 +40,16 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that gi
 
 ## Quick Start
 
+### Claude Desktop: install the bundle
+
+The server is also packaged as an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (`.mcpb`). With a bundle, Claude Desktop installs the server and shows a settings form for your address, Bridge password and ports, so there is no JSON to edit.
+
+1. Get `proton-mail-mcp-<version>.mcpb`. Build it from a clone with `npm install && npm run build && npm run mcpb:pack`; it is written to `dist/`.
+2. Double-click the file, or drag it into Claude Desktop's **Settings → Extensions**.
+3. Fill in the settings from Proton Mail Bridge's mailbox details. To send through Bridge, set **SMTP host** to `127.0.0.1` and **SMTP port** to Bridge's SMTP port.
+
+If something doesn't connect, ask Claude to run `check_connection`.
+
 ### Add to your MCP client
 
 Add the following to your client's MCP server configuration (Claude Desktop, Claude Code, Cursor, etc.):
@@ -627,12 +637,14 @@ Set exactly one of `PROTONMAIL_PASSWORD`, `PROTONMAIL_PASSWORD_FILE`, `PROTONMAI
 Bridge issues a new password whenever an account is removed and re-added, and every client config holding the old one breaks. Store it once and point each client at it instead. On macOS, with Keychain:
 
 ```sh
-security add-generic-password -s proton-bridge -a you@proton.me -w   # prompts for the Bridge password
+security add-generic-password -s proton-bridge -a you@proton.me -T /usr/bin/security -w   # prompts for the Bridge password
 ```
 
 ```json
-"PROTONMAIL_PASSWORD_COMMAND": "security find-generic-password -s proton-bridge -a you@proton.me -w"
+"PROTONMAIL_PASSWORD_COMMAND": "/usr/bin/security find-generic-password -s proton-bridge -a you@proton.me -w"
 ```
+
+`-T /usr/bin/security` lets the lookup read the item without a Keychain approval dialog. Without it, macOS asks the first time; the command has 10 seconds and no terminal, so a dialog left unanswered fails startup. Click **Always Allow**, or delete the item and add it again with `-T`. Desktop apps start servers with a minimal `PATH`, so give the command's absolute path (`/usr/bin/security`, `/opt/homebrew/bin/op`, and so on).
 
 On Linux, `secret-tool lookup service proton-bridge` (libsecret) or `pass show proton-bridge` work the same way, or use `PROTONMAIL_PASSWORD_FILE` with a `chmod 600` file. After rotating the password, update the one stored copy and restart the client. The command's output is never logged, and a failing command is reported by exit status only.
 
@@ -677,6 +689,8 @@ npm run test:watch     # Run tests in watch mode
 npm run lint           # Lint with ESLint
 npm run format         # Format with Prettier
 npm run inspector      # Launch MCP inspector
+npm run mcpb:validate  # Validate manifest.json against the MCP Bundle schema
+npm run mcpb:pack      # Build dist/proton-mail-mcp-<version>.mcpb (run after build)
 ```
 
 ## Acknowledgments

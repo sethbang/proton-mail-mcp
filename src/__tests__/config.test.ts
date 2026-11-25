@@ -2,7 +2,13 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resolvePassword, loadMailSettings, endpointTimeouts, ConfigError } from "../config.js";
+import {
+  resolvePassword,
+  loadMailSettings,
+  endpointTimeouts,
+  ConfigError,
+  scrubUnexpandedPlaceholders,
+} from "../config.js";
 
 let dir: string;
 beforeAll(() => {
@@ -105,5 +111,27 @@ describe("loadMailSettings", () => {
     const s = loadMailSettings({ PROTONMAIL_PORT: "abc", IMAP_PORT: "" });
     expect(s.smtp.port).toBe(587);
     expect(s.imap.port).toBe(1143);
+  });
+});
+
+describe("scrubUnexpandedPlaceholders", () => {
+  it("removes only values that are a whole unexpanded ${user_config.x} reference", () => {
+    const env: Record<string, string | undefined> = {
+      PROTONMAIL_PASSWORD: "${user_config.password}",
+      PROTONMAIL_PASSWORD_COMMAND: "printf ok",
+      IMAP_PORT: "${user_config.imap_port}",
+      PROTONMAIL_USERNAME: "u@example.com",
+      ODD: "prefix ${user_config.x}",
+    };
+    expect(scrubUnexpandedPlaceholders(env).sort()).toEqual(["IMAP_PORT", "PROTONMAIL_PASSWORD"]);
+    expect(env).toEqual({
+      PROTONMAIL_PASSWORD_COMMAND: "printf ok",
+      PROTONMAIL_USERNAME: "u@example.com",
+      ODD: "prefix ${user_config.x}",
+    });
+    // Without the scrub this would be "Set only one of…" and a NaN-free but wrong port.
+    const settings = loadMailSettings(env);
+    expect(settings.imap.port).toBe(1143);
+    expect(settings.passwordSource).toBe("PROTONMAIL_PASSWORD_COMMAND");
   });
 });

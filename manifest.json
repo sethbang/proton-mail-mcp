@@ -1,0 +1,178 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/main/schemas/mcpb-manifest-v0.2.schema.json",
+  "manifest_version": "0.2",
+  "name": "proton-mail-mcp",
+  "display_name": "Proton Mail (unofficial)",
+  "version": "1.0.2",
+  "description": "Unofficial Proton Mail MCP — send, read, search and organize email over SMTP and Proton Mail Bridge IMAP. Not affiliated with Proton AG.",
+  "long_description": "Runs locally and talks to Proton Mail through Proton Mail Bridge (IMAP for reading, searching and organizing; SMTP for sending). Install and sign in to Proton Mail Bridge first, then copy the IMAP/SMTP ports and the Bridge password from Bridge's mailbox settings into this extension's settings.\n\nIf a tool fails with a connection or login error, ask Claude to run **check_connection**: it reports which port or setting is wrong and what Bridge is actually listening on.\n\nTurn on **Read-only mode** to hide every tool that sends, moves, deletes or changes mail.",
+  "author": {
+    "name": "Seth Bang",
+    "url": "https://github.com/sethbang"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sethbang/proton-mail-mcp.git"
+  },
+  "homepage": "https://sethbang.github.io/proton-mail-mcp/",
+  "documentation": "https://github.com/sethbang/proton-mail-mcp#readme",
+  "support": "https://github.com/sethbang/proton-mail-mcp/issues",
+  "license": "MIT",
+  "keywords": ["proton", "proton-mail", "protonmail", "email", "imap", "smtp", "bridge"],
+  "server": {
+    "type": "node",
+    "entry_point": "build/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/build/index.js"],
+      "env": {
+        "PROTONMAIL_USERNAME": "${user_config.username}",
+        "PROTONMAIL_PASSWORD": "${user_config.password}",
+        "PROTONMAIL_PASSWORD_COMMAND": "${user_config.password_command}",
+        "PROTONMAIL_HOST": "${user_config.smtp_host}",
+        "PROTONMAIL_PORT": "${user_config.smtp_port}",
+        "PROTONMAIL_SECURE": "${user_config.smtp_secure}",
+        "IMAP_HOST": "${user_config.imap_host}",
+        "IMAP_PORT": "${user_config.imap_port}",
+        "IMAP_SECURE": "${user_config.imap_secure}",
+        "READONLY": "${user_config.readonly}",
+        "RESTRICT_OUTBOUND_TO_SELF": "${user_config.restrict_outbound_to_self}",
+        "ALLOW_FILE_DOWNLOAD_DIR": "${user_config.download_dir}"
+      }
+    }
+  },
+  "user_config": {
+    "username": {
+      "type": "string",
+      "title": "Proton Mail address",
+      "description": "The address you sign in to Proton Mail Bridge with, e.g. you@proton.me.",
+      "required": true
+    },
+    "password": {
+      "type": "string",
+      "title": "Bridge password",
+      "description": "The password shown in Proton Mail Bridge under your account's mailbox details. This is not your Proton account password. Leave empty if you use a password command instead.",
+      "sensitive": true,
+      "required": false,
+      "default": ""
+    },
+    "password_command": {
+      "type": "string",
+      "title": "Password command (alternative)",
+      "description": "Instead of storing the password here: a shell command that prints it, e.g. /usr/bin/security find-generic-password -s proton-bridge -a you@proton.me -w. Use the command's absolute path. It has 10 seconds and no terminal, so a Keychain approval prompt must already be answered (Always Allow). Fill in exactly one of Bridge password and Password command.",
+      "required": false,
+      "default": ""
+    },
+    "imap_host": {
+      "type": "string",
+      "title": "IMAP host",
+      "description": "Proton Mail Bridge's IMAP host. Leave as 127.0.0.1 unless Bridge runs on another machine.",
+      "required": false,
+      "default": "127.0.0.1"
+    },
+    "imap_port": {
+      "type": "number",
+      "title": "IMAP port",
+      "description": "The IMAP port shown in Bridge's mailbox details. Bridge picks another port when 1143 is taken.",
+      "required": false,
+      "default": 1143,
+      "min": 1,
+      "max": 65535
+    },
+    "imap_secure": {
+      "type": "boolean",
+      "title": "IMAP uses SSL",
+      "description": "On if Bridge's IMAP security is set to SSL; off for STARTTLS (Bridge's default).",
+      "required": false,
+      "default": false
+    },
+    "smtp_host": {
+      "type": "string",
+      "title": "SMTP host",
+      "description": "Use 127.0.0.1 to send through Bridge. The default, smtp.protonmail.ch, needs a Proton SMTP token instead of the Bridge password.",
+      "required": false,
+      "default": "smtp.protonmail.ch"
+    },
+    "smtp_port": {
+      "type": "number",
+      "title": "SMTP port",
+      "description": "With Bridge, the SMTP port shown in Bridge's mailbox details. With smtp.protonmail.ch, 587.",
+      "required": false,
+      "default": 587,
+      "min": 1,
+      "max": 65535
+    },
+    "smtp_secure": {
+      "type": "boolean",
+      "title": "SMTP uses SSL",
+      "description": "On if the SMTP port expects SSL from the first byte (Bridge's SSL mode, or port 465); off for STARTTLS.",
+      "required": false,
+      "default": false
+    },
+    "readonly": {
+      "type": "boolean",
+      "title": "Read-only mode",
+      "description": "Hide every tool that sends, moves, deletes or changes mail.",
+      "required": false,
+      "default": false
+    },
+    "restrict_outbound_to_self": {
+      "type": "boolean",
+      "title": "Only send to myself",
+      "description": "Refuse to send mail to anyone but your own address. Useful while testing.",
+      "required": false,
+      "default": false
+    },
+    "download_dir": {
+      "type": "directory",
+      "title": "Attachment download folder",
+      "description": "Optional. A folder download_attachment may save files into. Without it, attachments are returned inline.",
+      "required": false,
+      "default": ""
+    }
+  },
+  "tools": [
+    {
+      "name": "check_connection",
+      "description": "Diagnose the IMAP and SMTP connections and say which setting to change"
+    },
+    { "name": "list_folders", "description": "List mail folders and labels" },
+    { "name": "list_messages", "description": "List messages in a folder" },
+    { "name": "read_message", "description": "Read one message's headers and body" },
+    { "name": "get_thread", "description": "Get every message in a conversation" },
+    { "name": "search_messages", "description": "Search by sender, subject, body, date, flags and more" },
+    { "name": "list_attachments", "description": "List a message's attachments" },
+    { "name": "download_attachment", "description": "Download an attachment" },
+    { "name": "count_messages", "description": "Count messages matching a search" },
+    { "name": "folder_stats", "description": "Message and unread counts for a folder" },
+    { "name": "top_senders", "description": "Most frequent senders in a folder" },
+    { "name": "send_email", "description": "Send an email" },
+    { "name": "reply_email", "description": "Reply to a message" },
+    { "name": "reply_all_email", "description": "Reply to all recipients of a message" },
+    { "name": "forward_email", "description": "Forward a message" },
+    { "name": "save_draft", "description": "Save a draft" },
+    { "name": "move_message", "description": "Move a message to another folder" },
+    { "name": "delete_message", "description": "Move a message to Trash, or delete it permanently" },
+    { "name": "update_message_flags", "description": "Mark read, unread, flagged and so on" },
+    { "name": "update_message_labels", "description": "Add or remove labels on a message" },
+    { "name": "mark_all_read", "description": "Mark every message in a folder read" },
+    { "name": "bulk_move", "description": "Move many messages" },
+    { "name": "bulk_delete", "description": "Delete many messages" },
+    { "name": "bulk_update_flags", "description": "Change flags on many messages" },
+    { "name": "bulk_update_labels", "description": "Change labels on many messages" },
+    { "name": "move_thread", "description": "Move a whole conversation" },
+    { "name": "delete_thread", "description": "Delete a whole conversation" },
+    { "name": "flag_thread", "description": "Change flags on a whole conversation" },
+    { "name": "create_folder", "description": "Create a folder" },
+    { "name": "create_label", "description": "Create a label" },
+    { "name": "rename_folder", "description": "Rename a folder" },
+    { "name": "delete_folder", "description": "Delete a folder" }
+  ],
+  "tools_generated": true,
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": {
+      "node": ">=24.0.0"
+    }
+  }
+}
