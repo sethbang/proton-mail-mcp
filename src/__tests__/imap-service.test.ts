@@ -4957,12 +4957,27 @@ describe("ImapService message identity (X-Pm-Internal-Id)", () => {
     expect(await makeService().resolveRealCopy("All Mail", 120)).toEqual({ folder: "Folders/Work", uid: 42 });
   });
 
-  it("refuses when an All Mail UID can't be matched", async () => {
+  it("returns nothing for a message that is in no folder", async () => {
     mockList.mockResolvedValue([{ path: "INBOX", specialUse: "\\Inbox" }]);
     mockFetchOne.mockResolvedValueOnce(withId(120, "A"));
     mockSearch.mockResolvedValueOnce([]);
     mockFetch.mockImplementation(fetchFrom([withId(120, "A")]));
-    await expect(makeService().resolveRealCopy("All Mail", 120)).rejects.toThrow(/doesn't allow moving or deleting/);
+    expect(await makeService().resolveRealCopy("All Mail", 120)).toBeUndefined();
+  });
+
+  it("files a folderless message by copying it from All Mail and checking it arrived (live-probed 2026-11-27)", async () => {
+    mockFetchOne.mockResolvedValueOnce(withId(136, "A"));
+    mockMessageCopy.mockResolvedValueOnce({ uidMap: new Map([[136, 15]]) });
+    mockFetch.mockImplementation(fetchFrom([withId(15, "A")]));
+    expect(await makeService().fileFromView("All Mail", 136, "Archive")).toEqual({ folder: "Archive", uid: 15 });
+    expect(mockMessageCopy).toHaveBeenCalledWith("136", "Archive", { uid: true });
+  });
+
+  it("doesn't claim success if what arrived is a different message", async () => {
+    mockFetchOne.mockResolvedValueOnce(withId(136, "A"));
+    mockMessageCopy.mockResolvedValueOnce({ uidMap: new Map([[136, 15]]) });
+    mockFetch.mockImplementation(fetchFrom([withId(15, "B")]));
+    await expect(makeService().fileFromView("All Mail", 136, "Archive")).rejects.toThrow(/couldn't confirm/);
   });
 });
 
@@ -5020,8 +5035,8 @@ describe("ImapService threads with same-Message-ID copies", () => {
   });
 
   it("refuses bulk moves out of All Mail up front, saying where to act instead", async () => {
-    await expect(makeService().bulkMove("All Mail", [1], "Archive")).rejects.toThrow(/real folders/);
-    await expect(makeService().bulkDelete("Starred", [1], false)).rejects.toThrow(/real folders/);
+    await expect(makeService().bulkMove("All Mail", [1], "Archive")).rejects.toThrow(/real folder/);
+    await expect(makeService().bulkDelete("Starred", [1], false)).rejects.toThrow(/real folder/);
     expect(mockMessageMove).not.toHaveBeenCalled();
   });
 });

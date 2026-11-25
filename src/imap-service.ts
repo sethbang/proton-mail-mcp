@@ -1744,12 +1744,13 @@ export class ImapService {
   }
 
   /**
-   * The real folder and UID of a message seen through All Mail or Starred.
-   * Bridge refuses moves and expunges out of those views (QA 2026-11-26:
-   * "the server returned no confirmation", and a stuck \Deleted), so
-   * single-message actions start from the message's storage folder.
+   * The real folder and UID of a message seen through All Mail or Starred,
+   * or undefined when it is in no folder at all (only in All Mail, which
+   * 1.x's folder deletes and permanent deletes left behind). Bridge refuses
+   * moves and expunges out of those views (QA 2026-11-26), so actions start
+   * from the storage folder, or file a folderless message with fileFromView.
    */
-  async resolveRealCopy(folder: string, uid: number): Promise<MailboxCopy> {
+  async resolveRealCopy(folder: string, uid: number): Promise<MailboxCopy | undefined> {
     const client = this.createClient();
     let candidates: string[];
     try {
@@ -1758,13 +1759,64 @@ export class ImapService {
     } finally {
       await client.logout().catch(() => {});
     }
-    const [real] = await this.sameMessageCopies(folder, uid, candidates);
-    if (!real) {
-      throw new Error(
-        `UID ${uid} in "${folder}" couldn't be matched to a message in a real folder, and Bridge doesn't allow moving or deleting from "${folder}". Find the message in its folder (e.g. search_messages there) and act on it there.`,
-      );
+    return (await this.sameMessageCopies(folder, uid, candidates))[0];
+  }
+
+  /**
+   * File a message that is in no folder: COPY it from the view into
+   * `destination` and confirm, by X-Pm-Internal-Id, that the same message
+   * arrived. A live probe (2026-11-27) showed Bridge accepts this COPY and
+   * keeps the message's identity. Returns its UID there.
+   */
+  async fileFromView(folder: string, uid: number, destination: string): Promise<MailboxCopy> {
+    validateFolderPath(destination);
+    assertFolderDestination(destination);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      let id: string | undefined;
+      let messageId: string | undefined;
+      let copied: Awaited<ReturnType<ImapFlow["messageCopy"]>>;
+      const lock = await this.lockFolder(client, folder);
+      try {
+        const msg = await client.fetchOne(
+          String(uid),
+          { uid: true, envelope: true, headers: ["x-pm-internal-id"] },
+          { uid: true },
+        );
+        if (!msg) throw new Error(`Message UID ${uid} not found in ${folder}`);
+        id = parseInternalId(msg.headers);
+        messageId = msg.envelope?.messageId;
+        copied = await client.messageCopy(String(uid), destination, { uid: true });
+      } finally {
+        lock.release();
+      }
+      if (copied === false) {
+        throw new Error(`Couldn't file UID ${uid} from ${folder} into ${destination}: the server refused the copy.`);
+      }
+      const mapped = copied.uidMap?.get(uid);
+      const destLock = await this.lockFolder(client, destination);
+      try {
+        const candidates =
+          mapped !== undefined
+            ? [mapped]
+            : messageId
+              ? (await client.search({ header: { "Message-ID": messageId } }, { uid: true })) || []
+              : [];
+        const ids = await this.internalIds(client, candidates);
+        const match = candidates.find((u) => !id || ids.get(u) === id);
+        if (match === undefined) {
+          throw new Error(
+            `Copied UID ${uid} into ${destination}, but couldn't confirm it arrived there. Check ${destination}.`,
+          );
+        }
+        return { folder: destination, uid: match };
+      } finally {
+        destLock.release();
+      }
+    } finally {
+      await client.logout().catch(() => {});
     }
-    return real;
   }
 
   async moveMessage(folder: string, uid: number, destination: string): Promise<MoveResult> {
@@ -2443,7 +2495,7 @@ export class ImapService {
     validateFolderPath(folder);
     if (isAggregateView(folder)) {
       throw new Error(
-        `"${folder}" only shows messages stored in other folders, and Bridge doesn't allow moving or deleting from it. Run the same search in the messages' real folders (e.g. INBOX, Archive, Folders/…) and act there, or use move_message / delete_message, which resolve an All Mail UID to its real folder.`,
+        `"${folder}" only shows messages stored in other folders, and Bridge doesn't allow moving or deleting from it directly. bulk_move / bulk_delete and move_message / delete_message handle ${folder} UIDs by acting on each message's real folder (or filing it if it has none).`,
       );
     }
     validateFolderPath(destination);

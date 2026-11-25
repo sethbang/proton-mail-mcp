@@ -248,14 +248,104 @@ function counterpartNote(copy: MailboxCopy | undefined): string | undefined {
 }
 
 /**
- * The message to act on: the given one, or for an All Mail / Starred UID the
- * same message in its real folder (Bridge refuses moves and deletes from
- * those views). Returns a note saying so when it redirected.
+ * The message to act on, for a move or delete into `destination`:
+ *  - not a view: the given one;
+ *  - an All Mail / Starred UID with a real folder: that copy (Bridge refuses
+ *    moves and deletes out of the views);
+ *  - an All Mail UID in no folder at all: filed straight into
+ *    `destination` (COPY from All Mail, verified), so `filed` is set and the
+ *    move is already done.
  */
-async function realCopy(folder: string, uid: number): Promise<{ folder: string; uid: number; note?: string }> {
+async function viewTarget(
+  folder: string,
+  uid: number,
+  destination: string,
+): Promise<{ folder: string; uid: number; note?: string; filed?: MailboxCopy }> {
   if (!isAggregateView(folder)) return { folder, uid };
   const real = await imapService.resolveRealCopy(folder, uid);
-  return { ...real, note: `UID ${uid} in ${folder} is UID ${real.uid} in ${real.folder}; acted on it there.` };
+  if (real) {
+    return { ...real, note: `UID ${uid} in ${folder} is UID ${real.uid} in ${real.folder}; acted on it there.` };
+  }
+  const filed = await imapService.fileFromView(folder, uid, destination);
+  return {
+    folder,
+    uid,
+    filed,
+    note: `UID ${uid} in ${folder} was in no folder, so it was filed directly into ${filed.folder} (now UID ${filed.uid}).`,
+  };
+}
+
+/** Bulk moves and deletes out of All Mail / Starred resolve one message at a time, so they're capped. */
+const VIEW_BULK_LIMIT = 100;
+
+/**
+ * bulk_move / bulk_delete whose source is All Mail or Starred. Bridge
+ * refuses moves out of those views, so each message is acted on from its
+ * real folder, or filed straight into the destination when it is in no
+ * folder (as move_message does). The dry run resolves the same way, so it
+ * predicts what the live run does (QA 2026-11-27: the dry run promised
+ * "Would move 21" and the live run moved none).
+ */
+async function bulkFromView(
+  folder: string,
+  uids: number[],
+  destination: string,
+  mode: "move" | "trash" | "permanent",
+  dryRun: boolean,
+) {
+  if (uids.length > VIEW_BULK_LIMIT) {
+    throw new Error(
+      `${plural(uids.length, "message")} selected in ${folder}. Messages there are resolved one at a time to their real folders, so at most ${VIEW_BULK_LIMIT} per call; narrow the match (e.g. since/before) or run the same search in the real folders.`,
+    );
+  }
+  const verb = mode === "permanent" ? "permanently delete" : `move to ${destination}`;
+  if (dryRun) {
+    const lines: string[] = [];
+    for (const uid of uids) {
+      const real = await imapService.resolveRealCopy(folder, uid);
+      lines.push(
+        real
+          ? `  UID ${uid}: from ${real.folder} (UID ${real.uid})`
+          : `  UID ${uid}: in no folder; would be filed into ${destination}${mode === "permanent" ? " and removed there" : ""}`,
+      );
+    }
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: `[Dry-run] Would ${verb} ${plural(uids.length, "message")} from ${folder}, each from its real folder:\n${lines.join("\n")}`,
+        },
+      ],
+    };
+  }
+  let done = 0;
+  const failed: string[] = [];
+  for (const uid of uids) {
+    try {
+      const target = await viewTarget(folder, uid, destination);
+      if (mode === "permanent") {
+        const from = target.filed ?? target;
+        const r = await imapService.permanentlyDelete(from.folder, [from.uid]);
+        if (r.failed.length || r.notFound.length) throw new Error("not confirmed");
+      } else if (!target.filed) {
+        const r = await imapService.moveMessage(target.folder, target.uid, destination);
+        if (!r.success) throw new Error("the server returned no confirmation");
+      }
+      done++;
+    } catch (e) {
+      failed.push(`UID ${uid} (${e instanceof Error ? e.message : String(e)})`);
+    }
+  }
+  const past = mode === "permanent" ? "permanently deleted" : `moved to ${destination}`;
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: `${plural(done, "message")} from ${folder} ${past}, each from its real folder (or filed directly if it was in none).${failed.length ? `\n[partial] Not done: ${failed.slice(0, 20).join("; ")}.` : ""}`,
+      },
+    ],
+    ...(failed.length ? { isError: true } : {}),
+  };
 }
 
 /**
@@ -2505,7 +2595,12 @@ function registerTools(server: McpServer): void {
         debugLog(`[Tool] Executing tool: move_message (uid=${uid}, ${folder} → ${destination})`);
 
         try {
-          const target = await realCopy(folder, uid);
+          const target = await viewTarget(folder, uid, destination);
+          if (target.filed) {
+            return {
+              content: [{ type: "text" as const, text: `Message moved to ${target.filed.folder}. ${target.note}` }],
+            };
+          }
           ({ folder, uid } = target);
           const counterpart = await imapService.findCounterpartCopy(folder, uid);
           const result = await imapService.moveMessage(folder, uid, destination);
@@ -2565,8 +2660,19 @@ function registerTools(server: McpServer): void {
           if (permanentDeleteNeedsConfirm({ permanent, confirm })) {
             return permanentDeleteRefusal("delete_message", false);
           }
-          const target = await realCopy(folder, uid);
-          ({ folder, uid } = target);
+          const trash = (await imapService.getSpecialFolders()).trash ?? "Trash";
+          const target = await viewTarget(folder, uid, trash);
+          if (target.filed) {
+            if (!permanent) {
+              return {
+                content: [{ type: "text" as const, text: `Message moved to ${trash}. ${target.note}` }],
+              };
+            }
+            // Filed into Trash; now remove it there.
+            ({ folder, uid } = target.filed);
+          } else {
+            ({ folder, uid } = target);
+          }
           if (permanent) {
             // Through Trash: an expunge anywhere else only removes that
             // folder's label (QA 2026-11-26 bug 1).
@@ -3243,6 +3349,18 @@ function registerTools(server: McpServer): void {
         }),
       },
       async ({ folder, uids, match, destination, dryRun }) => {
+        if (isAggregateView(folder)) {
+          try {
+            validateBulkInput({ uids, match });
+            const selected = uids ?? (await imapService.resolveUidsFromCriteria(folder, match as SearchCriteria));
+            return await bulkFromView(folder, selected, destination, "move", dryRun);
+          } catch (error) {
+            return {
+              content: [{ type: "text" as const, text: `Failed to bulk move: ${sanitizeError(error)}` }],
+              isError: true,
+            };
+          }
+        }
         debugLog(`[Tool] Executing tool: bulk_move (folder=${folder}, dest=${destination}, dryRun=${dryRun})`);
         try {
           validateBulkInput({ uids, match });
@@ -3325,6 +3443,21 @@ function registerTools(server: McpServer): void {
         }),
       },
       async ({ folder, uids, match, permanent, confirm, dryRun }) => {
+        if (isAggregateView(folder)) {
+          try {
+            validateBulkInput({ uids, match });
+            if (permanentDeleteNeedsConfirm({ permanent, confirm, dryRun }))
+              return permanentDeleteRefusal("bulk_delete");
+            const selected = uids ?? (await imapService.resolveUidsFromCriteria(folder, match as SearchCriteria));
+            const trash = (await imapService.getSpecialFolders()).trash ?? "Trash";
+            return await bulkFromView(folder, selected, trash, permanent ? "permanent" : "trash", dryRun);
+          } catch (error) {
+            return {
+              content: [{ type: "text" as const, text: `Failed to bulk delete: ${sanitizeError(error)}` }],
+              isError: true,
+            };
+          }
+        }
         debugLog(`[Tool] Executing tool: bulk_delete (folder=${folder}, permanent=${permanent}, dryRun=${dryRun})`);
         try {
           validateBulkInput({ uids, match });
