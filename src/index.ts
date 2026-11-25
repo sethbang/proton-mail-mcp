@@ -3019,7 +3019,10 @@ function registerTools(server: McpServer): void {
               // Permanent expunge — drafts in Trash add noise to the user's
               // mailbox without preserving anything useful (the new draft is
               // the durable version).
-              await imapService.deleteMessage(draftsFolder, replaceDraftUid);
+              // Through Trash: expunging in Drafts may only remove the Drafts
+              // label and leave the old draft alive in All Mail (QA 2026-11-26).
+              const removed = await imapService.permanentlyDelete(draftsFolder, [replaceDraftUid]);
+              if (removed.failed.length) throw new Error("the server didn't confirm the old draft was removed");
               replaceInfo = ` Replaced prior draft UID ${replaceDraftUid}.`;
             } catch (err) {
               // Soft-fail: the new draft is durable; surface that we couldn't
@@ -3120,7 +3123,10 @@ function registerTools(server: McpServer): void {
           // removed it (QA 2026-11-26 got a false "still in Drafts").
           let cleanup = ` Removed from ${draftsFolder}.`;
           try {
-            await imapService.deleteMessage(draftsFolder, uid);
+            // Through Trash, like a permanent delete: expunging in Drafts may
+            // only remove the Drafts label.
+            const removed = await imapService.permanentlyDelete(draftsFolder, [uid]);
+            if (removed.failed.length) throw new Error("the server didn't confirm the draft was removed");
           } catch (err) {
             const { existing } = await imapService
               .filterExistingUids(draftsFolder, [uid])

@@ -5015,8 +5015,14 @@ describe("ImapService threads with same-Message-ID copies", () => {
     mockFetch.mockImplementation(() => uidIter([1, 2]));
     mockMessageMove.mockResolvedValueOnce(false);
     mockStatus.mockResolvedValueOnce({ messages: 5 }); // destination exists
-    const result = await makeService().bulkMove("All Mail", [1, 2, 9], "Archive");
+    const result = await makeService().bulkMove("INBOX", [1, 2, 9], "Archive");
     expect(result).toMatchObject({ moved: 0, notFound: [9], failed: [1, 2] });
+  });
+
+  it("refuses bulk moves out of All Mail up front, saying where to act instead", async () => {
+    await expect(makeService().bulkMove("All Mail", [1], "Archive")).rejects.toThrow(/real folders/);
+    await expect(makeService().bulkDelete("Starred", [1], false)).rejects.toThrow(/real folders/);
+    expect(mockMessageMove).not.toHaveBeenCalled();
   });
 });
 

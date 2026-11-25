@@ -98,6 +98,12 @@ export function uidSet(uids: number[]): string {
   return parts.join(",");
 }
 
+/** X-Pm-Internal-Id from fetched header lines, with folded continuation lines joined. */
+function parseInternalId(headers: Buffer | undefined): string | undefined {
+  const text = (headers?.toString("utf-8") ?? "").replace(/\r?\n[ \t]+/g, " ");
+  return /^x-pm-internal-id:\s*(.+)$/im.exec(text)?.[1]?.trim() || undefined;
+}
+
 /** Short fingerprint of what a cursor pages through (folder, and search criteria). */
 function cursorScope(scope: string): string {
   return createHash("sha256").update(scope).digest("hex").slice(0, 8);
@@ -1669,8 +1675,8 @@ export class ImapService {
     const ids = new Map<number, string>();
     if (uids.length === 0) return ids;
     for await (const msg of client.fetch(uidSet(uids), { uid: true, headers: ["x-pm-internal-id"] }, { uid: true })) {
-      const m = /^x-pm-internal-id:\s*(.+)$/im.exec(msg.headers?.toString("utf-8") ?? "");
-      if (m) ids.set(msg.uid, m[1].trim());
+      const id = parseInternalId(msg.headers);
+      if (id) ids.set(msg.uid, id);
     }
     return ids;
   }
@@ -2416,7 +2422,7 @@ export class ImapService {
       { uid: true },
     )) {
       const summary = this.toSummary(msg);
-      const id = /^x-pm-internal-id:\s*(.+)$/im.exec(msg.headers?.toString("utf-8") ?? "")?.[1]?.trim();
+      const id = parseInternalId(msg.headers);
       if (id) summary.internalId = id;
       messages.push(summary);
     }
@@ -2435,6 +2441,11 @@ export class ImapService {
    */
   async bulkMove(folder: string, uids: number[], destination: string): Promise<BulkMoveResult> {
     validateFolderPath(folder);
+    if (isAggregateView(folder)) {
+      throw new Error(
+        `"${folder}" only shows messages stored in other folders, and Bridge doesn't allow moving or deleting from it. Run the same search in the messages' real folders (e.g. INBOX, Archive, Folders/…) and act there, or use move_message / delete_message, which resolve an All Mail UID to its real folder.`,
+      );
+    }
     validateFolderPath(destination);
     assertMoveDestination(folder, destination);
     this.log(`[IMAP] Bulk-moving ${uids.length} UIDs from ${folder} to ${destination}`);
