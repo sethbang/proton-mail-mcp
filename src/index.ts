@@ -12,6 +12,8 @@ import { z } from "zod";
 import * as fs from "node:fs/promises";
 import { marked } from "marked";
 import { EmailService, EmailConfig } from "./email-service.js";
+import type { EmailMessage } from "./email-service.js";
+import { prepareDraftForSending } from "./draft-message.js";
 import { ImapService, ImapConfig } from "./imap-service.js";
 import { loadMailSettings, ConfigError, scrubUnexpandedPlaceholders, SMTP_DEFAULT_NOTICE } from "./config.js";
 import type { MailSettings } from "./config.js";
@@ -40,6 +42,7 @@ import {
   parseAddressList,
   formatParsedAddress,
   addressesIn,
+  isSelfAddress,
 } from "./validation.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
@@ -241,6 +244,24 @@ async function previewRows(folder: string, uids: number[]): Promise<string> {
   } catch {
     return `\nUIDs (up to 50): ${uids.slice(0, 50).join(", ")}`;
   }
+}
+
+/**
+ * Save a reply or forward to Drafts instead of sending it, so a person can
+ * review it first. The draft keeps its threading headers and Bcc.
+ */
+async function saveAsDraftResult(message: EmailMessage, what: string) {
+  const draftsFolder = (await imapService.getSpecialFolders()).drafts ?? "Drafts";
+  const raw = await emailService.buildRawMessage(message, { keepBcc: true });
+  const { uid } = await imapService.saveDraft(draftsFolder, raw);
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: `[draft] ${what} saved to ${draftsFolder}${uid ? ` as UID ${uid}` : ""}, not sent. Review it, then send it with send_draft${uid ? ` (uid: ${uid})` : ""}.`,
+      },
+    ],
+  };
 }
 
 /** A note on its own paragraph, or nothing. */
@@ -1069,14 +1090,34 @@ function registerTools(server: McpServer): void {
             .describe(
               "If true, resolve the reply recipients (and reply-all fan-out) + subject WITHOUT sending — returns a preview so you can confirm who would receive the reply before it goes out.",
             ),
+          saveAsDraft: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe(
+              "If true, save the message to Drafts (threading headers included) instead of sending it, so a person can review it. Send it later with send_draft.",
+            ),
         }),
       },
-      async ({ uid, folder, body, isHtml, markdownBody, sanitizeHtml, cc, bcc, replyAll, includeQuote, dryRun }) => {
+      async ({
+        uid,
+        folder,
+        body,
+        isHtml,
+        markdownBody,
+        sanitizeHtml,
+        cc,
+        bcc,
+        replyAll,
+        includeQuote,
+        dryRun,
+        saveAsDraft,
+      }) => {
         debugLog(
           `[Tool] Executing tool: reply_email (uid=${uid}, folder=${folder}, replyAll=${replyAll})${dryRun ? " (dryRun)" : ""}`,
         );
 
-        if (!dryRun && !sendRateLimiter.check()) {
+        if (!dryRun && !saveAsDraft && !sendRateLimiter.check()) {
           return {
             content: [{ type: "text" as const, text: "Rate limit exceeded. Maximum 10 emails per minute." }],
             isError: true,
@@ -1147,9 +1188,10 @@ function registerTools(server: McpServer): void {
               outbound,
             });
           }
-          enforceOutbound(outbound);
+          // A draft isn't sent; the outbound guard applies when it is (send_draft).
+          if (!saveAsDraft) enforceOutbound(outbound);
 
-          const info = await emailService.sendEmail({
+          const message: EmailMessage = {
             to,
             subject,
             body: fullBody,
@@ -1158,7 +1200,9 @@ function registerTools(server: McpServer): void {
             bcc: dedupedBcc,
             inReplyTo,
             references,
-          });
+          };
+          if (saveAsDraft) return await saveAsDraftResult(message, "Reply");
+          const info = await emailService.sendEmail(message);
 
           const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId: info.messageId });
           const sanitizedInfo = resolved.sanitized ? " HTML body was sanitized through the allowlist." : "";
@@ -1243,11 +1287,18 @@ function registerTools(server: McpServer): void {
             .describe(
               "If true, resolve the full reply-all recipient fan-out (sender + original To + CC, minus self) WITHOUT sending — returns a preview so you can confirm exactly who would receive the reply. Strongly recommended before a live reply-all on unfamiliar mail.",
             ),
+          saveAsDraft: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe(
+              "If true, save the message to Drafts (threading headers included) instead of sending it, so a person can review it. Send it later with send_draft.",
+            ),
         }),
       },
-      async ({ uid, folder, body, isHtml, markdownBody, sanitizeHtml, cc, bcc, includeQuote, dryRun }) => {
+      async ({ uid, folder, body, isHtml, markdownBody, sanitizeHtml, cc, bcc, includeQuote, dryRun, saveAsDraft }) => {
         debugLog(`[Tool] Executing tool: reply_all_email (uid=${uid}, folder=${folder})${dryRun ? " (dryRun)" : ""}`);
-        if (!dryRun && !sendRateLimiter.check()) {
+        if (!dryRun && !saveAsDraft && !sendRateLimiter.check()) {
           return {
             content: [{ type: "text" as const, text: "Rate limit exceeded. Maximum 10 emails per minute." }],
             isError: true,
@@ -1298,9 +1349,10 @@ function registerTools(server: McpServer): void {
               outbound,
             });
           }
-          enforceOutbound(outbound);
+          // A draft isn't sent; the outbound guard applies when it is (send_draft).
+          if (!saveAsDraft) enforceOutbound(outbound);
 
-          const info = await emailService.sendEmail({
+          const message: EmailMessage = {
             to,
             subject,
             body: fullBody,
@@ -1309,7 +1361,9 @@ function registerTools(server: McpServer): void {
             bcc: dedupedBcc,
             inReplyTo,
             references,
-          });
+          };
+          if (saveAsDraft) return await saveAsDraftResult(message, "Reply-all");
+          const info = await emailService.sendEmail(message);
           const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId: info.messageId });
           const sanitizedInfo = resolved.sanitized ? " HTML body was sanitized through the allowlist." : "";
           const leadingVerb = sentVerified
@@ -1412,6 +1466,13 @@ function registerTools(server: McpServer): void {
             .describe(
               "If true, resolve recipients (To/CC/BCC) + subject + attachment count WITHOUT sending or downloading attachment bytes — returns a preview so you can confirm who would receive the forward.",
             ),
+          saveAsDraft: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe(
+              "If true, save the message to Drafts (threading headers included) instead of sending it, so a person can review it. Send it later with send_draft.",
+            ),
         }),
       },
       async ({
@@ -1427,12 +1488,13 @@ function registerTools(server: McpServer): void {
         includeAttachments,
         attachmentParts,
         dryRun,
+        saveAsDraft,
       }) => {
         debugLog(
           `[Tool] Executing tool: forward_email (uid=${uid}, folder=${folder}, to=${to})${dryRun ? " (dryRun)" : ""}`,
         );
 
-        if (!dryRun && !sendRateLimiter.check()) {
+        if (!dryRun && !saveAsDraft && !sendRateLimiter.check()) {
           return {
             content: [{ type: "text" as const, text: "Rate limit exceeded. Maximum 10 emails per minute." }],
             isError: true,
@@ -1526,7 +1588,8 @@ function registerTools(server: McpServer): void {
               outbound,
             });
           }
-          enforceOutbound(outbound);
+          // A draft isn't sent; the outbound guard applies when it is (send_draft).
+          if (!saveAsDraft) enforceOutbound(outbound);
 
           // Live path: now download the selected attachment bytes.
           let forwardAttachments: { filename: string; content: string; contentType: string }[] | undefined;
@@ -1542,7 +1605,7 @@ function registerTools(server: McpServer): void {
             }
           }
 
-          const info = await emailService.sendEmail({
+          const message: EmailMessage = {
             to: dedupedTo,
             subject,
             body: fullBody,
@@ -1556,7 +1619,9 @@ function registerTools(server: McpServer): void {
             // Forwards go to new recipients outside the original thread, so we omit
             // both threading headers and let the forward start its own conversation.
             attachments: forwardAttachments,
-          });
+          };
+          if (saveAsDraft) return await saveAsDraftResult(message, "Forward");
+          const info = await emailService.sendEmail(message);
 
           const attachmentSuffix =
             forwardAttachments && forwardAttachments.length > 0
@@ -2591,8 +2656,13 @@ function registerTools(server: McpServer): void {
             .min(1)
             .optional()
             .describe(
-              "Optional UID of a previous draft in the Drafts folder to atomically replace. The new draft is APPENDed first; the old one is deleted only after the append succeeds, so a failed append never destroys the original. Errors if the UID doesn't exist in Drafts.",
+              "Optional UID of a previous draft in the Drafts folder to replace. The new draft is a complete replacement: fields you leave out here (cc, bcc, replyTo...) are not carried over from the old one, so pass them again. The new draft is saved first and the old one deleted only after that succeeds. Refused when the old draft looks unrelated (different subject and no recipient in common) unless `replaceUnrelated: true`.",
             ),
+          replaceUnrelated: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe("Allow replaceDraftUid to replace a draft with a different subject and no shared recipient."),
         }),
       },
       async ({
@@ -2608,6 +2678,7 @@ function registerTools(server: McpServer): void {
         fromName,
         allowAddressLikeFromName,
         replaceDraftUid,
+        replaceUnrelated,
       }) => {
         debugLog(`[Tool] Executing tool: save_draft`);
 
@@ -2639,26 +2710,47 @@ function registerTools(server: McpServer): void {
           const special = await imapService.getSpecialFolders();
           const draftsFolder = special.drafts ?? "Drafts";
 
-          const rawMessage = await emailService.buildRawMessage({
-            to: dedupeAddressList(to) ?? to,
-            subject,
-            body: resolved.body,
-            isHtml: resolved.isHtml,
-            cc: dedupeAddressList(cc),
-            bcc: dedupeAddressList(bcc),
-            replyTo,
-            fromName,
-          });
+          const rawMessage = await emailService.buildRawMessage(
+            {
+              to: dedupeAddressList(to) ?? to,
+              subject,
+              body: resolved.body,
+              isHtml: resolved.isHtml,
+              cc: dedupeAddressList(cc),
+              bcc: dedupeAddressList(bcc),
+              replyTo,
+              fromName,
+            },
+            { keepBcc: true },
+          );
 
           // Validate the replace target up front so an unknown UID is rejected
           // before we waste an APPEND. `existsInDrafts` returns false for both
           // "doesn't exist" and "exists in a different folder" — the caller
           // should pass the UID from a prior save_draft response.
           if (replaceDraftUid !== undefined) {
-            const { existing } = await imapService.filterExistingUids(draftsFolder, [replaceDraftUid]);
-            if (existing.length === 0) {
+            const [old] = await imapService.describeUids(draftsFolder, [replaceDraftUid], 1);
+            if (!old) {
               throw new Error(
                 `replaceDraftUid ${replaceDraftUid} not found in Drafts (${draftsFolder}). Pass the UID returned by a prior save_draft call.`,
+              );
+            }
+            // QA 2026-11-25 pain 16: any UID in Drafts was accepted, so a wrong
+            // one silently replaced an unrelated draft.
+            const sameSubject =
+              old.subject
+                .replace(/^(re|fwd?):\s*/i, "")
+                .trim()
+                .toLowerCase() ===
+              subject
+                .replace(/^(re|fwd?):\s*/i, "")
+                .trim()
+                .toLowerCase();
+            const oldTo = new Set(addressesIn(old.to));
+            const shared = addressesIn(to).some((a) => oldTo.has(a));
+            if (!sameSubject && !shared && !replaceUnrelated) {
+              throw new Error(
+                `Draft UID ${replaceDraftUid} looks unrelated ("${old.subject}" to ${old.to || "nobody"}), so it wasn't replaced. Check the UID, or pass replaceUnrelated: true to replace it anyway.`,
               );
             }
           }
@@ -2702,6 +2794,104 @@ function registerTools(server: McpServer): void {
           console.error(`[Error] Failed to save draft: ${error instanceof Error ? error.message : String(error)}`);
           return {
             content: [{ type: "text" as const, text: `Failed to save draft: ${sanitizeError(error)}` }],
+            isError: true,
+          };
+        }
+      },
+    );
+
+  if (!READONLY)
+    server.registerTool(
+      "send_draft",
+      {
+        title: "Send draft",
+        description:
+          "Send a draft saved in the Drafts folder (by save_draft, a reply/forward with saveAsDraft, or the Proton apps), then remove it from Drafts. It goes to the draft's To, Cc and Bcc recipients exactly as written; Bcc recipients are not shown to the others. The same safeguards as send_email apply: the rate limit, RESTRICT_OUTBOUND_TO_SELF, and Sent-copy verification. Use dryRun: true to see the recipients and subject first.",
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        inputSchema: z.object({
+          uid: z.number().int().min(1).describe("UID of the draft in the Drafts folder (save_draft returns it)."),
+          dryRun: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe("If true, show who the draft would go to without sending it."),
+        }),
+      },
+      async ({ uid, dryRun }) => {
+        debugLog(`[Tool] Executing tool: send_draft (uid=${uid})${dryRun ? " (dryRun)" : ""}`);
+        if (!dryRun && !sendRateLimiter.check()) {
+          return {
+            content: [
+              { type: "text" as const, text: "Rate limit exceeded: maximum 10 emails per minute. Try again shortly." },
+            ],
+            isError: true,
+          };
+        }
+        try {
+          const draftsFolder = (await imapService.getSpecialFolders()).drafts ?? "Drafts";
+          const draft = await imapService.fetchMessageSource(draftsFolder, uid);
+          const fromAddr = addressesIn(draft.from)[0] ?? "";
+          if (!isSelfAddress(fromAddr, emailConfig.auth.user)) {
+            throw new Error(
+              `Draft UID ${uid} is from ${draft.from || "no sender"}, not this account (${emailConfig.auth.user}), so it wasn't sent.`,
+            );
+          }
+          const recipients = [
+            ...new Set([...addressesIn(draft.to), ...addressesIn(draft.cc), ...addressesIn(draft.bcc)]),
+          ];
+          if (recipients.length === 0) {
+            throw new Error(`Draft UID ${uid} has no recipients. Add them with save_draft (replaceDraftUid: ${uid}).`);
+          }
+          const outbound = evaluateOutbound([draft.to, draft.cc, draft.bcc]);
+          if (dryRun) {
+            return buildSendDryRun({
+              label: "Draft",
+              to: draft.to,
+              cc: draft.cc || undefined,
+              bcc: draft.bcc || undefined,
+              subject: draft.subject,
+              bodyChars: draft.source.length,
+              isHtml: false,
+              outbound,
+            });
+          }
+          enforceOutbound(outbound);
+
+          // Bcc stripped from the headers, a fresh Message-ID and Date: the
+          // draft's own still name the copy in Drafts and when it was written.
+          const { source, messageId } = prepareDraftForSending(draft.source, emailConfig.auth.user);
+          await emailService.sendRaw(source, recipients);
+
+          const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId });
+          let cleanup = ` Removed from ${draftsFolder}.`;
+          try {
+            await imapService.deleteMessage(draftsFolder, uid);
+          } catch (err) {
+            console.error(
+              `[Warn] send_draft: couldn't remove draft UID ${uid}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            cleanup = ` Note: the draft (UID ${uid}) is still in ${draftsFolder}; delete it so it isn't sent twice.`;
+          }
+          const verb = sentVerified
+            ? "Draft sent (Sent-copy verified)"
+            : "Draft accepted by SMTP (Sent-copy unverified within the lookup window)";
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `[${tokens.join(" ")}] ${verb} to ${recipients.join(", ")}. (Message-ID: ${messageId})${sentUidInfo}${cleanup}`,
+              },
+            ],
+          };
+        } catch (error) {
+          console.error(`[Error] send_draft failed: ${error instanceof Error ? error.message : String(error)}`);
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `${dryRun ? "Dry run stopped" : "Failed to send draft"}: ${sanitizeError(error)}`,
+              },
+            ],
             isError: true,
           };
         }

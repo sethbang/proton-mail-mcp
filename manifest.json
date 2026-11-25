@@ -151,6 +151,7 @@
     { "name": "reply_all_email", "description": "Reply to all recipients of a message" },
     { "name": "forward_email", "description": "Forward a message" },
     { "name": "save_draft", "description": "Save a draft" },
+    { "name": "send_draft", "description": "Send a saved draft" },
     { "name": "move_message", "description": "Move a message to another folder" },
     { "name": "delete_message", "description": "Move a message to Trash, or delete it permanently" },
     { "name": "update_message_flags", "description": "Mark read, unread, flagged and so on" },

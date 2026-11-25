@@ -50,6 +50,7 @@ const DEFAULT_TOOLS = [
   "get_thread",
   "mark_all_read",
   "save_draft",
+  "send_draft",
   "bulk_move",
   "bulk_delete",
   "bulk_update_flags",
@@ -297,7 +298,7 @@ describe("MCP server surface (stdio, end-to-end)", () => {
           .filter((t) => t.annotations?.openWorldHint)
           .map((t) => t.name)
           .sort(),
-      ).toEqual(["forward_email", "reply_all_email", "reply_email", "send_email"]);
+      ).toEqual(["forward_email", "reply_all_email", "reply_email", "send_draft", "send_email"]);
     });
 
     it("marks every tool that removes or relocates mail as destructive", () => {

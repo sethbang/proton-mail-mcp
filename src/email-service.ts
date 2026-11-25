@@ -157,9 +157,27 @@ export class EmailService {
    * Build a raw RFC 5322 message without sending it.
    * Used for IMAP APPEND (e.g. saving drafts).
    */
-  async buildRawMessage(message: EmailMessage): Promise<Buffer> {
-    const composer = new MailComposer(this.buildMessageOptions(message));
-    return composer.compile().build();
+  async buildRawMessage(message: EmailMessage, options: { keepBcc?: boolean } = {}): Promise<Buffer> {
+    const node = new MailComposer(this.buildMessageOptions(message)).compile();
+    // Drafts keep their Bcc header so the recipients are still there when the
+    // draft is sent; MailComposer drops it by default, as it should for mail
+    // on the wire.
+    if (options.keepBcc) node.keepBcc = true;
+    return node.build();
+  }
+
+  /**
+   * Send an already-built message (a saved draft) to the given envelope
+   * recipients. The caller removes any Bcc header first: the source goes out
+   * exactly as given.
+   */
+  async sendRaw(source: Buffer, recipients: string[]): Promise<SMTPTransport.SentMessageInfo> {
+    try {
+      return await this.transporter.sendMail({ envelope: { from: this.fromEmail, to: recipients }, raw: source });
+    } catch (error) {
+      console.error(`[Error] Failed to send draft: ${error instanceof Error ? error.message : String(error)}`);
+      throw tagMailError(error, this.context);
+    }
   }
 
   /**

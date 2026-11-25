@@ -1,0 +1,49 @@
+/**
+ * Preparing a saved draft's raw RFC 5322 source for sending (send_draft).
+ *
+ * A draft keeps its Bcc header so the recipients survive in Drafts; that
+ * header must never reach the people the mail is sent to. The draft's
+ * Message-ID and Date are replaced too: the Message-ID still names the copy in
+ * Drafts, and the Date is when the draft was written, not when it was sent.
+ */
+import { randomUUID } from "node:crypto";
+
+const HEADER_NAME = /^([!-9;-~]+):/;
+
+/** Split raw source into its header lines (folded lines joined to the header they continue) and body. */
+function splitHeaders(raw: Buffer): { lines: string[]; body: Buffer; eol: string } {
+  const text = raw.toString("latin1");
+  const crlf = text.indexOf("\r\n\r\n");
+  const lf = text.indexOf("\n\n");
+  const useCrlf = crlf !== -1 && (lf === -1 || crlf <= lf);
+  const end = useCrlf ? crlf : lf;
+  if (end === -1) throw new Error("The draft has no header/body separator, so it can't be sent as is.");
+  const eol = useCrlf ? "\r\n" : "\n";
+  const lines: string[] = [];
+  for (const line of text.slice(0, end).split(eol)) {
+    if (/^[ \t]/.test(line) && lines.length) lines[lines.length - 1] += eol + line;
+    else lines.push(line);
+  }
+  return { lines, body: raw.subarray(end + eol.length * 2), eol };
+}
+
+/**
+ * The draft's source with Bcc removed and a fresh Message-ID and Date.
+ * Returns the new source and its Message-ID (for verifying the Sent copy).
+ */
+export function prepareDraftForSending(
+  raw: Buffer,
+  fromAddress: string,
+  now: Date = new Date(),
+): { source: Buffer; messageId: string } {
+  const { lines, body, eol } = splitHeaders(raw);
+  const domain = fromAddress.split("@")[1] || "localhost";
+  const messageId = `<${randomUUID()}@${domain}>`;
+  const kept = lines.filter((line) => {
+    const name = HEADER_NAME.exec(line)?.[1]?.toLowerCase();
+    return name !== "bcc" && name !== "message-id" && name !== "date";
+  });
+  kept.push(`Message-ID: ${messageId}`, `Date: ${now.toUTCString().replace("GMT", "+0000")}`);
+  const head = Buffer.from(kept.join(eol) + eol + eol, "latin1");
+  return { source: Buffer.concat([head, body]), messageId };
+}

@@ -1192,6 +1192,48 @@ export class ImapService {
   }
 
   /**
+   * A message's raw source and its envelope (decoded subject and addresses,
+   * Bcc included), for sending a saved draft.
+   */
+  async fetchMessageSource(
+    folder: string,
+    uid: number,
+  ): Promise<{
+    source: Buffer;
+    subject: string;
+    from: string;
+    to: string;
+    cc: string;
+    bcc: string;
+    messageId: string;
+  }> {
+    validateFolderPath(folder);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const lock = await this.lockFolder(client, folder);
+      try {
+        const msg = await client.fetchOne(String(uid), { uid: true, envelope: true, source: true }, { uid: true });
+        if (!msg || !msg.source) throw new Error(`Message UID ${uid} not found in ${folder}`);
+        const env = msg.envelope;
+        return {
+          source: msg.source,
+          subject: env?.subject ?? "",
+          from: formatAddress(env?.from),
+          to: formatAddress(env?.to),
+          cc: formatAddress(env?.cc),
+          bcc: formatAddress(env?.bcc),
+          messageId: env?.messageId ?? "",
+        };
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
    * Summaries (date, sender, subject) of up to `max` of `uids`, newest first,
    * so a dry-run can show what it would touch instead of bare UIDs.
    */
