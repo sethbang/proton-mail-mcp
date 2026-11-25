@@ -1111,3 +1111,16 @@ describe("isTextContentType (download_attachment asText)", () => {
       expect(isTextContentType(t), t).toBe(false);
   });
 });
+
+describe("buildReplyAllRecipients: extra Cc stays in Cc (QA 2026-11-27)", () => {
+  it("never promotes an extra Cc to To", () => {
+    expect(buildReplyAllRecipients("me@pm.me", "me@pm.me", "", "me@pm.me", "someone@example.com")).toEqual({
+      to: "me@pm.me",
+      cc: "someone@example.com",
+    });
+    expect(buildReplyAllRecipients("Alice <alice@x.y>", "me@pm.me", "", "me@pm.me", "bob@x.y")).toEqual({
+      to: "Alice <alice@x.y>",
+      cc: "bob@x.y",
+    });
+  });
+});

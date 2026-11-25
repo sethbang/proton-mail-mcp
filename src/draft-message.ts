@@ -36,6 +36,7 @@ export function prepareDraftForSending(
   raw: Buffer,
   fromAddress: string,
   now: Date = new Date(),
+  threading?: { inReplyTo: string; references: string[] },
 ): { source: Buffer; messageId: string } {
   const { lines, body, eol } = splitHeaders(raw);
   const domain = fromAddress.split("@")[1] || "localhost";
@@ -44,9 +45,16 @@ export function prepareDraftForSending(
     const name = HEADER_NAME.exec(line)?.[1]?.toLowerCase() ?? "";
     // X-Pm-*: Bridge's internal headers (Internal-Id, Gluon-Id, ...), which
     // drafts carry (live probe, 2026-11-26) and recipients must not get.
+    if (threading && (name === "in-reply-to" || name === "references")) return false;
     return name !== "bcc" && name !== "message-id" && name !== "date" && !name.startsWith("x-pm-");
   });
   kept.push(`Message-ID: ${messageId}`, `Date: ${now.toUTCString().replace("GMT", "+0000")}`);
+  // Threading for a reply, rebuilt from the original: Bridge keeps none on a
+  // saved draft (live probe, 2026-11-27).
+  if (threading) {
+    kept.push(`In-Reply-To: ${threading.inReplyTo}`);
+    if (threading.references.length) kept.push(`References: ${threading.references.join(" ")}`);
+  }
   const head = Buffer.from(kept.join(eol) + eol + eol, "latin1");
   return { source: Buffer.concat([head, body]), messageId };
 }

@@ -133,6 +133,8 @@ const DESCRIBED_NESTED_PARAMS = [
   "save_draft.attachments[].contentType",
   "save_draft.attachments[].filename",
   "save_draft.attachments[].path",
+  "send_draft.threadWith.folder",
+  "send_draft.threadWith.uid",
   "send_email.attachments[].content",
   "send_email.attachments[].contentType",
   "send_email.attachments[].filename",

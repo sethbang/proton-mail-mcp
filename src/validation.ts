@@ -236,20 +236,32 @@ export function buildReplyAllRecipients(
   extraCc?: string,
 ): { to: string; cc?: string } | null {
   const seen = new Set<string>();
-  const ordered: string[] = [];
-  for (const fragment of [originalFrom, originalTo, originalCc, extraCc]) {
-    if (!fragment) continue;
-    for (const parsed of parseAddressList(fragment).addresses) {
-      const addr = parsed.address.toLowerCase();
-      // Plus-addresses of the account are the account too (QA pain point 11).
-      if (isSelfAddress(addr, userAddress) || seen.has(addr)) continue;
-      seen.add(addr);
-      ordered.push(formatParsedAddress(parsed));
+  const collect = (fragments: (string | undefined)[]): string[] => {
+    const out: string[] = [];
+    for (const fragment of fragments) {
+      if (!fragment) continue;
+      for (const parsed of parseAddressList(fragment).addresses) {
+        const addr = parsed.address.toLowerCase();
+        // Plus-addresses of the account are the account too (QA pain point 11).
+        if (isSelfAddress(addr, userAddress) || seen.has(addr)) continue;
+        seen.add(addr);
+        out.push(formatParsedAddress(parsed));
+      }
     }
+    return out;
+  };
+  // To comes only from the original's participants; caller-supplied extra
+  // Cc stays in Cc. It used to share one list, so on a message addressed only
+  // to yourself the first extra Cc became the To recipient (QA 2026-11-27).
+  const participants = collect([originalFrom, originalTo, originalCc]);
+  const extras = collect([extraCc]);
+  if (participants.length === 0) {
+    if (extras.length === 0) return null;
+    return { to: userAddress, cc: extras.join(", ") };
   }
-  if (ordered.length === 0) return null;
-  const [primary, ...rest] = ordered;
-  return { to: primary, cc: rest.length > 0 ? rest.join(", ") : undefined };
+  const [primary, ...rest] = participants;
+  const cc = [...rest, ...extras];
+  return { to: primary, cc: cc.length > 0 ? cc.join(", ") : undefined };
 }
 
 /**

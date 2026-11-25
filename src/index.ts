@@ -281,15 +281,22 @@ async function previewRows(folder: string, uids: number[]): Promise<string> {
  * Save a reply or forward to Drafts instead of sending it, so a person can
  * review it first. The draft keeps its threading headers and Bcc.
  */
-async function saveAsDraftResult(message: EmailMessage, what: string) {
+async function saveAsDraftResult(message: EmailMessage, what: string, original?: { folder: string; uid: number }) {
   const draftsFolder = (await imapService.getSpecialFolders()).drafts ?? "Drafts";
   const raw = await emailService.buildRawMessage(message, { keepBcc: true });
   const { uid } = await imapService.saveDraft(draftsFolder, raw);
+  const sendArgs = uid ? `uid: ${uid}` : "the draft's uid";
+  // Bridge keeps no threading headers on a saved draft (live probe,
+  // 2026-11-27: In-Reply-To dropped, References reduced to the draft's own
+  // internal ID). send_draft can put them back from the original.
+  const threading = original
+    ? ` Bridge doesn't keep a draft's threading headers, so to send it as a reply in the same thread, call send_draft with ${sendArgs}, threadWith: { folder: "${original.folder}", uid: ${original.uid} }.`
+    : ` Send it with send_draft (${sendArgs}).`;
   return {
     content: [
       {
         type: "text" as const,
-        text: `[draft] ${what} saved to ${draftsFolder}${uid ? ` as UID ${uid}` : ""}, not sent. Review it, then send it with send_draft${uid ? ` (uid: ${uid})` : ""}.`,
+        text: `[draft] ${what} saved to ${draftsFolder}${uid ? ` as UID ${uid}` : ""}, not sent. Review it first.${threading}`,
       },
     ],
   };
@@ -336,6 +343,25 @@ function sanitizedText(resolved: { sanitized: boolean; sanitizeNotes: string[] }
   if (!resolved.sanitized) return "";
   const changed = resolved.sanitizeNotes.length ? `: ${resolved.sanitizeNotes.join("; ")}` : "";
   return ` ${what} was sanitized through the allowlist${changed}.`;
+}
+
+/**
+ * Threading headers for a reply to `original`: In-Reply-To is its
+ * Message-ID, and References is its own References chain plus its
+ * Message-ID (RFC 5322 §3.6.4), so mail clients can place the reply even
+ * when they lack the middle of the thread. Bridge's internal
+ * `@protonmail.internalid` references are left out: they mean nothing to
+ * other clients.
+ */
+function threadingFor(original: { messageId: string; extraHeaders?: Record<string, string> }): {
+  inReplyTo: string;
+  references: string[];
+} {
+  const chain = (original.extraHeaders?.references ?? "").match(/<[^>]+>/g) ?? [];
+  const references = [...new Set([...chain, original.messageId])].filter(
+    (r) => r && !/@protonmail\.internalid>$/i.test(r),
+  );
+  return { inReplyTo: original.messageId, references };
 }
 
 /** A note on its own paragraph, or nothing. */
@@ -1274,7 +1300,7 @@ function registerTools(server: McpServer): void {
             .optional()
             .default(false)
             .describe(
-              "If true, save the message to Drafts (threading headers included) instead of sending it, so a person can review it. Send it later with send_draft.",
+              "If true, save the message to Drafts instead of sending it, so a person can review it. Send it later with send_draft; for a reply, pass the original as send_draft's threadWith, since Bridge doesn't keep a draft's threading headers (the result says exactly what to pass).",
             ),
         }),
       },
@@ -1304,7 +1330,10 @@ function registerTools(server: McpServer): void {
         }
 
         try {
-          const original = await imapService.readMessage(folder, uid, { maxBodyLength: ORIGINAL_BODY_LIMIT });
+          const original = await imapService.readMessage(folder, uid, {
+            maxBodyLength: ORIGINAL_BODY_LIMIT,
+            showHeaders: true,
+          });
           const resolved = resolveBody({ body, isHtml, markdownBody, sanitizeHtml });
           if (!resolved.body) {
             throw new Error("Provide either `body` or `markdownBody`.");
@@ -1312,7 +1341,7 @@ function registerTools(server: McpServer): void {
 
           // Build threading headers
           const inReplyTo = original.messageId;
-          const references = original.messageId;
+          const { references } = threadingFor(original);
 
           // Build subject
           const subject = /^re:/i.test(original.subject) ? original.subject : `Re: ${original.subject}`;
@@ -1381,7 +1410,7 @@ function registerTools(server: McpServer): void {
             inReplyTo,
             references,
           };
-          if (saveAsDraft) return await saveAsDraftResult(message, "Reply");
+          if (saveAsDraft) return await saveAsDraftResult(message, "Reply", { folder, uid });
           const info = await emailService.sendEmail(message);
 
           const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId: info.messageId });
@@ -1476,7 +1505,7 @@ function registerTools(server: McpServer): void {
             .optional()
             .default(false)
             .describe(
-              "If true, save the message to Drafts (threading headers included) instead of sending it, so a person can review it. Send it later with send_draft.",
+              "If true, save the message to Drafts instead of sending it, so a person can review it. Send it later with send_draft; for a reply, pass the original as send_draft's threadWith, since Bridge doesn't keep a draft's threading headers (the result says exactly what to pass).",
             ),
         }),
       },
@@ -1489,13 +1518,16 @@ function registerTools(server: McpServer): void {
           };
         }
         try {
-          const original = await imapService.readMessage(folder, uid, { maxBodyLength: ORIGINAL_BODY_LIMIT });
+          const original = await imapService.readMessage(folder, uid, {
+            maxBodyLength: ORIGINAL_BODY_LIMIT,
+            showHeaders: true,
+          });
           const resolved = resolveBody({ body, isHtml, markdownBody, sanitizeHtml });
           if (!resolved.body) {
             throw new Error("Provide either `body` or `markdownBody`.");
           }
           const inReplyTo = original.messageId;
-          const references = original.messageId;
+          const { references } = threadingFor(original);
           const subject = /^re:/i.test(original.subject) ? original.subject : `Re: ${original.subject}`;
           const dedupedCc = dedupeAddressList(cc);
           const dedupedBcc = dedupeAddressList(bcc);
@@ -1547,7 +1579,7 @@ function registerTools(server: McpServer): void {
             inReplyTo,
             references,
           };
-          if (saveAsDraft) return await saveAsDraftResult(message, "Reply-all");
+          if (saveAsDraft) return await saveAsDraftResult(message, "Reply-all", { folder, uid });
           const info = await emailService.sendEmail(message);
           const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId: info.messageId });
           const sanitizedInfo = sanitizedText(resolved, "HTML body");
@@ -1660,7 +1692,7 @@ function registerTools(server: McpServer): void {
             .optional()
             .default(false)
             .describe(
-              "If true, save the message to Drafts (threading headers included) instead of sending it, so a person can review it. Send it later with send_draft.",
+              "If true, save the message to Drafts instead of sending it, so a person can review it. Send it later with send_draft; for a reply, pass the original as send_draft's threadWith, since Bridge doesn't keep a draft's threading headers (the result says exactly what to pass).",
             ),
         }),
       },
@@ -3064,6 +3096,15 @@ function registerTools(server: McpServer): void {
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("UID of the draft in the Drafts folder (save_draft returns it)."),
+          threadWith: z
+            .object({
+              folder: z.string().min(1).describe("Folder of the message being replied to"),
+              uid: z.number().int().min(1).describe("UID of the message being replied to"),
+            })
+            .optional()
+            .describe(
+              "For a reply: the message it answers. Bridge drops a draft's In-Reply-To/References, so these are rebuilt from this message to keep the reply in its thread. saveAsDraft results give the exact value.",
+            ),
           dryRun: z
             .boolean()
             .optional()
@@ -3071,7 +3112,7 @@ function registerTools(server: McpServer): void {
             .describe("If true, show who the draft would go to without sending it."),
         }),
       },
-      async ({ uid, dryRun }) => {
+      async ({ uid, threadWith, dryRun }) => {
         debugLog(`[Tool] Executing tool: send_draft (uid=${uid})${dryRun ? " (dryRun)" : ""}`);
         if (!dryRun && !sendRateLimiter.check()) {
           return {
@@ -3115,7 +3156,20 @@ function registerTools(server: McpServer): void {
 
           // Bcc stripped from the headers, a fresh Message-ID and Date: the
           // draft's own still name the copy in Drafts and when it was written.
-          const { source, messageId } = prepareDraftForSending(draft.source, emailConfig.auth.user);
+          let threading: { inReplyTo: string; references: string[] } | undefined;
+          if (threadWith) {
+            const parent = await imapService.readMessage(threadWith.folder, threadWith.uid, {
+              maxBodyLength: 100,
+              showHeaders: true,
+            });
+            threading = threadingFor(parent);
+          }
+          const { source, messageId } = prepareDraftForSending(
+            draft.source,
+            emailConfig.auth.user,
+            new Date(),
+            threading,
+          );
           await emailService.sendRaw(source, recipients);
 
           // Remove the draft straight away, before the Sent-copy wait, and

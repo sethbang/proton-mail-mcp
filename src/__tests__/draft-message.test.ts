@@ -45,3 +45,19 @@ describe("prepareDraftForSending", () => {
     expect(() => prepareDraftForSending(Buffer.from("To: a@b.c"), "me@pm.me")).toThrow(/separator/);
   });
 });
+
+describe("prepareDraftForSending with threadWith (QA 2026-11-27)", () => {
+  it("replaces Bridge's leftover References with the original's threading", () => {
+    const raw = Buffer.from(
+      "From: me@pm.me\r\nTo: a@x.y\r\nReferences: <own@protonmail.internalid>\r\nSubject: Re: hi\r\n\r\nbody\r\n",
+    );
+    const { source } = prepareDraftForSending(raw, "me@pm.me", new Date(), {
+      inReplyTo: "<orig@x.y>",
+      references: ["<root@x.y>", "<orig@x.y>"],
+    });
+    const head = source.toString().split("\r\n\r\n")[0];
+    expect(head).toContain("In-Reply-To: <orig@x.y>");
+    expect(head).toContain("References: <root@x.y> <orig@x.y>");
+    expect(head).not.toContain("protonmail.internalid");
+  });
+});
