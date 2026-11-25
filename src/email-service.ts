@@ -98,6 +98,12 @@ export class EmailService {
       greetingTimeout: config.greetingTimeout ?? 30_000,
       socketTimeout: config.socketTimeout ?? 60_000,
       tls: config.tls,
+      // Without SSL, insist on STARTTLS before AUTH: nodemailer otherwise
+      // authenticates in the clear when it isn't offered. 1025, Bridge's SMTP
+      // port, is also the default of local mail catchers (Mailpit, MailHog),
+      // which would otherwise be handed the Bridge password. Bridge and
+      // smtp.protonmail.ch always offer STARTTLS.
+      requireTLS: !config.secure,
     });
   }
 

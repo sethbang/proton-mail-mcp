@@ -606,7 +606,7 @@ Add or remove flags on all messages in a thread. Per-folder by default; set `acr
 | `PROTONMAIL_PASSWORD` | -- | The Bridge password (from Bridge's mailbox details, not your Proton login password). With `smtp.protonmail.ch`, an [SMTP token](https://proton.me/support/smtp-submission) |
 | `PROTONMAIL_PASSWORD_FILE` | -- | Alternative: path to a file containing the password (one trailing newline is ignored) |
 | `PROTONMAIL_PASSWORD_COMMAND` | -- | Alternative: shell command that prints the password, run once at startup (10s limit). See [Keeping the password out of client configs](#keeping-the-password-out-of-client-configs) |
-| `PROTONMAIL_HOST` | `127.0.0.1` | SMTP host. Defaults to Proton Mail Bridge; before 1.1.0 the default was `smtp.protonmail.ch` |
+| `PROTONMAIL_HOST` | `127.0.0.1` | SMTP host. Defaults to Proton Mail Bridge; before 2.0.0 the default was `smtp.protonmail.ch` |
 | `PROTONMAIL_PORT` | `1025` | SMTP port. Bridge's default; check Bridge's mailbox details if it moved. `587` for `smtp.protonmail.ch` |
 | `PROTONMAIL_SECURE` | `false` | `false`: STARTTLS (Bridge's default). `true`: TLS from the first byte (Bridge's SSL mode, or port 465) |
 

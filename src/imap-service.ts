@@ -428,6 +428,11 @@ export class ImapService {
       greetingTimeout: this.config.greetingTimeout,
       socketTimeout: this.config.socketTimeout,
       tls: this.config.tls,
+      // Without SSL, insist on STARTTLS before logging in. imapflow otherwise
+      // falls back to sending the password in the clear when the server
+      // doesn't offer STARTTLS, e.g. another program squatting on Bridge's
+      // port. Bridge always offers it.
+      doSTARTTLS: this.config.secure ? undefined : true,
     });
     // imapflow reports errors that arrive after connect() has already settled
     // (e.g. a socket timeout mid-way through its post-login session setup) as

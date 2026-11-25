@@ -248,3 +248,42 @@ describe("SMTP against a Bridge-shaped certificate", () => {
     expect(err.message).toMatch(/altnames/);
   });
 });
+
+/**
+ * A local mail catcher (Mailpit, MailHog) defaults to port 1025, Bridge's
+ * SMTP port, and offers no STARTTLS. Without SSL the client must refuse to
+ * authenticate rather than hand it the Bridge password in the clear.
+ */
+describe("SMTP without STARTTLS", () => {
+  it("never sends AUTH to a plaintext server that doesn't offer STARTTLS", async () => {
+    const seen: string[] = [];
+    const server = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.write("220 mailpit ESMTP\r\n");
+      socket.on("data", (chunk) => {
+        for (const line of chunk.toString("utf8").split("\r\n").filter(Boolean)) {
+          seen.push(line);
+          if (/^EHLO/i.test(line)) socket.write("250-mailpit\r\n250 AUTH PLAIN LOGIN\r\n");
+          else if (/^QUIT/i.test(line)) socket.end("221 bye\r\n");
+          else socket.write("250 ok\r\n");
+        }
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as net.AddressInfo).port;
+
+    const smtp = new EmailService({
+      host: "127.0.0.1",
+      port,
+      secure: false,
+      auth: { user: "u@example.com", pass: "bridge-password" },
+      connectionTimeout: 3_000,
+      greetingTimeout: 3_000,
+      socketTimeout: 3_000,
+      tls: tlsOptionsFor("127.0.0.1"),
+    });
+    await expect(smtp.verifyConnection()).rejects.toThrow();
+    expect(seen.some((l) => /^AUTH/i.test(l))).toBe(false);
+  });
+});

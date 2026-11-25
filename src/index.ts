@@ -15,7 +15,13 @@ import { EmailService, EmailConfig } from "./email-service.js";
 import type { EmailMessage, EmailAttachment } from "./email-service.js";
 import { prepareDraftForSending } from "./draft-message.js";
 import { ImapService, ImapConfig } from "./imap-service.js";
-import { loadMailSettings, ConfigError, scrubUnexpandedPlaceholders, SMTP_DEFAULT_NOTICE } from "./config.js";
+import {
+  loadMailSettings,
+  ConfigError,
+  scrubUnexpandedPlaceholders,
+  SMTP_DEFAULT_NOTICE,
+  INSECURE_TLS_NOTICE,
+} from "./config.js";
 import type { MailSettings } from "./config.js";
 import { diagnose, formatReport } from "./doctor.js";
 import type { MailboxCopy, MessageSummary, SearchCriteria, ThreadMember, ThreadOpResult } from "./imap-service.js";
@@ -4107,11 +4113,14 @@ function buildServer(): McpServer {
 async function main() {
   debugLog("[Setup] Starting Proton Mail MCP server...");
 
-  // SMTP's default host changed from smtp.protonmail.ch to Bridge in 1.1.0.
+  // SMTP's default host changed from smtp.protonmail.ch to Bridge in 2.0.0.
   // Say so once at startup, so a config that relied on the old default can
   // tell why sends now go to 127.0.0.1.
   if (mailSettings.smtpHostDefaulted) {
     console.error(`[Info] ${SMTP_DEFAULT_NOTICE}`);
+  }
+  if (mailSettings.insecureTls) {
+    console.error(`[Warning] ${INSECURE_TLS_NOTICE}`);
   }
 
   // Warn if connecting to remote hosts without TLS

@@ -194,6 +194,20 @@ describe("diagnose", () => {
     expect(explicit).not.toContain("PROTONMAIL_HOST is not set");
   });
 
+  it("warns that NODE_TLS_REJECT_UNAUTHORIZED=0 is no longer needed, without failing", async () => {
+    const base = {
+      PROTONMAIL_USERNAME: "u",
+      PROTONMAIL_PASSWORD: "p",
+      PROTONMAIL_HOST: "127.0.0.1",
+      PROTONMAIL_PORT: "1",
+      IMAP_PORT: "1",
+    };
+    const opts = { verify: { IMAP: ok, SMTP: ok }, scan: false };
+    const insecure = await diagnose(loadMailSettings({ ...base, NODE_TLS_REJECT_UNAUTHORIZED: "0" }), opts);
+    expect(formatReport(insecure)).toMatch(/warn {2}NODE_TLS_REJECT_UNAUTHORIZED=0 is set/);
+    expect((await diagnose(loadMailSettings(base), opts)).warnings).toEqual([]);
+  });
+
   it("lists missing credentials as problems", async () => {
     const settings = loadMailSettings({ PROTONMAIL_HOST: "127.0.0.1", PROTONMAIL_PORT: "1", IMAP_PORT: "1" });
     const report = await diagnose(settings, { verify: { IMAP: ok, SMTP: ok }, scan: false });

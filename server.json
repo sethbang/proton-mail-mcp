@@ -46,7 +46,7 @@
         },
         {
           "name": "PROTONMAIL_HOST",
-          "description": "SMTP host. Defaults to Proton Mail Bridge; use smtp.protonmail.ch for Proton's SMTP submission service (the default before 1.1.0)",
+          "description": "SMTP host. Defaults to Proton Mail Bridge; use smtp.protonmail.ch for Proton's SMTP submission service (the default before 2.0.0)",
           "default": "127.0.0.1",
           "isRequired": false,
           "isSecret": false

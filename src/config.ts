@@ -28,7 +28,7 @@ export interface MailEndpoint {
 
 /**
  * Defaults point both protocols at Proton Mail Bridge with its out-of-the-box
- * ports and STARTTLS, since the read tools need Bridge anyway. Before 1.1.0
+ * ports and STARTTLS, since the read tools need Bridge anyway. Before 2.0.0
  * SMTP defaulted to smtp.protonmail.ch:587 (Proton's SMTP submission service,
  * which needs an SMTP token rather than the Bridge password).
  */
@@ -38,14 +38,24 @@ export const DEFAULT_IMAP = { host: "127.0.0.1", port: 1143 } as const;
 /** Shown at startup and by the doctor while PROTONMAIL_HOST is unset. */
 export const SMTP_DEFAULT_NOTICE =
   `PROTONMAIL_HOST is not set, so mail is sent through Proton Mail Bridge at ${DEFAULT_SMTP.host}. ` +
-  "Before 1.1.0 the default was smtp.protonmail.ch:587; to keep using Proton's SMTP submission service, " +
+  "Before 2.0.0 the default was smtp.protonmail.ch:587; to keep using Proton's SMTP submission service, " +
   "set PROTONMAIL_HOST=smtp.protonmail.ch and PROTONMAIL_PORT=587.";
+
+/**
+ * Shown at startup and by the doctor while NODE_TLS_REJECT_UNAUTHORIZED=0 is
+ * set. Before 2.0.0 it was the workaround for IMAP over STARTTLS failing on
+ * Bridge's certificate; 2.0.0 verifies that certificate properly.
+ */
+export const INSECURE_TLS_NOTICE =
+  "NODE_TLS_REJECT_UNAUTHORIZED=0 is set, which turns off certificate checks for every connection. Since 2.0.0 Bridge's certificate is verified properly, so remove it from the server's environment (if the certificate is then rejected, see the README's Troubleshooting section).";
 
 export interface MailSettings {
   smtp: MailEndpoint;
   imap: MailEndpoint;
-  /** PROTONMAIL_HOST was unset, so SMTP uses the Bridge default (changed in 1.1.0). */
+  /** PROTONMAIL_HOST was unset, so SMTP uses the Bridge default (changed in 2.0.0). */
   smtpHostDefaulted: boolean;
+  /** NODE_TLS_REJECT_UNAUTHORIZED=0 is set, turning off certificate checks process-wide. */
+  insecureTls: boolean;
   /** Where the password came from, for diagnostics. Never the password itself. */
   passwordSource: string | undefined;
 }
@@ -230,5 +240,6 @@ export function loadMailSettings(env: Env): MailSettings {
     },
     passwordSource: source,
     smtpHostDefaulted: !env.PROTONMAIL_HOST,
+    insecureTls: env.NODE_TLS_REJECT_UNAUTHORIZED === "0",
   };
 }

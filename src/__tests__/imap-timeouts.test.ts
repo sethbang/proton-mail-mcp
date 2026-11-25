@@ -13,11 +13,51 @@
  * a command (e.g. mid-sync) would hang a tool call for five minutes.
  */
 
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, afterAll } from "vitest";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as tls from "node:tls";
 import { ImapService } from "../imap-service.js";
 import type { ImapConfig } from "../imap-service.js";
 import { sanitizeErrorMessage } from "../validation.js";
+import { tlsOptionsFor } from "../config.js";
+
+// Servers that get as far as a login speak TLS: without SSL the client now
+// insists on STARTTLS before sending credentials, so a plaintext fake would
+// be refused before the behaviour under test.
+let certDir: string;
+let pair: { key: string; cert: string };
+beforeAll(() => {
+  certDir = fs.mkdtempSync(path.join(os.tmpdir(), "pmm-timeouts-"));
+  const key = path.join(certDir, "k.pem");
+  const cert = path.join(certDir, "c.pem");
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-keyout",
+      key,
+      "-out",
+      cert,
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+    ],
+    { stdio: "ignore" },
+  );
+  pair = { key: fs.readFileSync(key, "utf8"), cert: fs.readFileSync(cert, "utf8") };
+});
+afterAll(() => fs.rmSync(certDir, { recursive: true, force: true }));
 
 type Mode = "silent" | "stall-after-login" | "reject-login";
 
@@ -27,8 +67,11 @@ const GREETING = "* OK [CAPABILITY IMAP4rev1] Fake IMAP ready\r\n";
 const servers: net.Server[] = [];
 const sockets = new Set<net.Socket>();
 
-async function fakeImap(mode: Mode): Promise<number> {
-  const server = net.createServer((socket) => {
+/** What the fake server saw, for asserting a password never arrived. */
+const received: string[] = [];
+
+async function fakeImap(mode: Mode, overTls = false): Promise<number> {
+  const handler = (socket: net.Socket) => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => {});
@@ -41,6 +84,7 @@ async function fakeImap(mode: Mode): Promise<number> {
       while ((nl = buf.indexOf("\r\n")) !== -1) {
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 2);
+        received.push(line);
         const [tag, rawCmd] = line.split(" ");
         const cmd = (rawCmd ?? "").toUpperCase();
         if (cmd === "CAPABILITY") {
@@ -59,13 +103,15 @@ async function fakeImap(mode: Mode): Promise<number> {
         // stall-after-login: every other command is swallowed — no reply, ever.
       }
     });
-  });
+  };
+  const server = overTls ? tls.createServer({ key: pair.key, cert: pair.cert }, handler) : net.createServer(handler);
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return (server.address() as net.AddressInfo).port;
 }
 
 afterEach(async () => {
+  received.length = 0;
   for (const s of sockets) s.destroy();
   sockets.clear();
   await Promise.all(servers.splice(0).map((s) => new Promise((r) => s.close(r))));
@@ -82,6 +128,11 @@ function service(port: number, overrides: Partial<ImapConfig> = {}): ImapService
     socketTimeout: 500,
     ...overrides,
   });
+}
+
+/** Implicit TLS to the fake server, trusting its certificate. */
+function overTlsConfig(): Partial<ImapConfig> {
+  return { secure: true, tls: { ...tlsOptionsFor("127.0.0.1"), ca: [pair.cert] } };
 }
 
 /** Run `fn` and return the error it rejects with plus how long that took. */
@@ -108,21 +159,29 @@ describe("ImapService against a misbehaving server", () => {
   }, 10_000);
 
   it("fails fast when the server logs us in and then stops answering", async () => {
-    const port = await fakeImap("stall-after-login");
-    const { error, ms } = await settle(() => service(port).listFolders());
+    const port = await fakeImap("stall-after-login", true);
+    const { error, ms } = await settle(() => service(port, overTlsConfig()).listFolders());
     expect(ms).toBeLessThan(3_000);
     expect(sanitizeErrorMessage(error)).toMatch(/stopped responding|timed out/);
   }, 10_000);
 
   it("explains a rejected login in Bridge terms on loopback", async () => {
-    const port = await fakeImap("reject-login");
-    const { error } = await settle(() => service(port).listFolders());
+    const port = await fakeImap("reject-login", true);
+    const { error } = await settle(() => service(port, overTlsConfig()).listFolders());
     const msg = sanitizeErrorMessage(error);
     expect(msg).toContain("authentication failed");
     expect(msg).toContain(`IMAP 127.0.0.1:${port}`);
     expect(msg).toContain("Bridge password");
     // The credential itself must never leak into a client-visible message.
     expect(msg).not.toContain("wrong");
+  }, 10_000);
+
+  it("never sends the password to a server that doesn't offer STARTTLS", async () => {
+    // E.g. a local mail catcher squatting on Bridge's port.
+    const port = await fakeImap("reject-login");
+    const { error } = await settle(() => service(port).listFolders());
+    expect(received.some((l) => /LOGIN|AUTHENTICATE/i.test(l))).toBe(false);
+    expect(String((error as Error).message)).toMatch(/STARTTLS/);
   }, 10_000);
 
   it("names doctor when nothing is listening on a loopback port", async () => {

@@ -19,7 +19,7 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { loadMailSettings, ConfigError, SMTP_DEFAULT_NOTICE } from "./config.js";
+import { loadMailSettings, ConfigError, SMTP_DEFAULT_NOTICE, INSECURE_TLS_NOTICE } from "./config.js";
 import type { MailEndpoint, MailSettings } from "./config.js";
 import { isLoopbackHost, sanitizeErrorMessage } from "./validation.js";
 import { ImapService } from "./imap-service.js";
@@ -135,6 +135,8 @@ export interface EndpointReport {
 
 export interface DoctorReport {
   passwordSource: string | undefined;
+  /** Advice that doesn't make a check fail. */
+  warnings: string[];
   problems: string[];
   endpoints: EndpointReport[];
   ok: boolean;
@@ -262,6 +264,7 @@ export async function diagnose(settings: MailSettings, opts: DiagnoseOptions): P
   if (settings.smtpHostDefaulted) endpoints[1].lines.unshift(`info  ${SMTP_DEFAULT_NOTICE}`);
   return {
     passwordSource: settings.passwordSource,
+    warnings: settings.insecureTls ? [INSECURE_TLS_NOTICE] : [],
     problems,
     endpoints,
     ok: problems.length === 0 && endpoints.every((e) => e.ok),
@@ -271,6 +274,7 @@ export async function diagnose(settings: MailSettings, opts: DiagnoseOptions): P
 export function formatReport(report: DoctorReport): string {
   const out: string[] = [];
   out.push(`Password: ${report.passwordSource ? `from ${report.passwordSource}` : "not set"}`);
+  for (const w of report.warnings) out.push(`warn  ${w}`);
   for (const p of report.problems) out.push(`FAIL  ${p}`);
   for (const ep of report.endpoints) {
     const secureVar = VARS[ep.service].secure;

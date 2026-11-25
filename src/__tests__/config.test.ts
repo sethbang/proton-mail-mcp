@@ -96,14 +96,14 @@ describe("endpointTimeouts", () => {
 describe("loadMailSettings", () => {
   it("applies the documented defaults", () => {
     const s = loadMailSettings({ PROTONMAIL_USERNAME: "u@example.com", PROTONMAIL_PASSWORD: "p" });
-    // Both default to Proton Mail Bridge's out-of-the-box ports (SMTP changed in 1.1.0).
+    // Both default to Proton Mail Bridge's out-of-the-box ports (SMTP changed in 2.0.0).
     expect(s.smtp).toMatchObject({ host: "127.0.0.1", port: 1025, secure: false, user: "u@example.com" });
     expect(s.imap).toMatchObject({ host: "127.0.0.1", port: 1143, secure: false, user: "u@example.com", pass: "p" });
     expect(s.passwordSource).toBe("PROTONMAIL_PASSWORD");
     expect(s.smtpHostDefaulted).toBe(true);
   });
 
-  it("keeps an explicit SMTP host, including the pre-1.1.0 default", () => {
+  it("keeps an explicit SMTP host, including the pre-2.0.0 default", () => {
     const s = loadMailSettings({ PROTONMAIL_HOST: "smtp.protonmail.ch", PROTONMAIL_PORT: "587" });
     expect(s.smtp).toMatchObject({ host: "smtp.protonmail.ch", port: 587 });
     expect(s.smtpHostDefaulted).toBe(false);
