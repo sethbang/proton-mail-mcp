@@ -26,6 +26,7 @@ import {
   resolveAllowlistedPath,
   validateSubject,
   sanitizeEmailHtml,
+  sanitizeEmailHtmlWithReport,
   detectActiveHtml,
   snippetNote,
   SNIPPET_UNTRUSTED_NOTE,
@@ -1066,5 +1067,32 @@ describe("sanitizeEmailHtml: no empty image stubs (QA 2026-11-25)", () => {
     expect(out).not.toMatch(/<img(?![^>]*src)/);
     expect(out).toContain('src="cid:logo"');
     expect(out).not.toContain("tracker.example");
+  });
+});
+
+describe("sanitizeEmailHtmlWithReport (QA 2026-11-26 markdown losses)", () => {
+  it("keeps strike-through", () => {
+    expect(sanitizeEmailHtmlWithReport("<p><del>old</del> new</p>").html).toContain("<del>old</del>");
+  });
+
+  it("shows task checkboxes as ☐/☑ and says so", () => {
+    const { html, notes } = sanitizeEmailHtmlWithReport(
+      '<ul><li><input disabled="" type="checkbox"> todo</li><li><input checked="" disabled="" type="checkbox"> done</li></ul>',
+    );
+    expect(html).toContain("☐ todo");
+    expect(html).toContain("☑ done");
+    expect(notes.join(" ")).toMatch(/2 task checkboxes/);
+  });
+
+  it("replaces a remote image with its alt text, never its URL, and drops the empty paragraph", () => {
+    const { html, notes } = sanitizeEmailHtmlWithReport(
+      '<p>Hi</p><p><img src="https://tracker.example/p.gif" alt="Logo <b>"></p><p><img src="cid:inline"></p>',
+    );
+    expect(html).toContain("[Logo &lt;b&gt;]");
+    expect(html).not.toContain("tracker.example");
+    expect(html).toContain('src="cid:inline"');
+    expect(notes.join(" ")).toMatch(/1 remote image replaced by its alt text/);
+    const bare = sanitizeEmailHtmlWithReport('<p>Hi</p><p><img src="https://x.example/a.png"></p>').html;
+    expect(bare).not.toMatch(/<p>\s*<\/p>/);
   });
 });

@@ -37,7 +37,7 @@ import {
   sanitizeFilename,
   resolveAllowlistedPath,
   validateSubject,
-  sanitizeEmailHtml,
+  sanitizeEmailHtmlWithReport,
   detectActiveHtml,
   snippetNote,
   isValidBase64,
@@ -328,6 +328,13 @@ function originalNotes(
   return notes;
 }
 
+/** " HTML body was sanitized through the allowlist (…what changed)." or "". */
+function sanitizedText(resolved: { sanitized: boolean; sanitizeNotes: string[] }, what: string): string {
+  if (!resolved.sanitized) return "";
+  const changed = resolved.sanitizeNotes.length ? `: ${resolved.sanitizeNotes.join("; ")}` : "";
+  return ` ${what} was sanitized through the allowlist${changed}.`;
+}
+
 /** A note on its own paragraph, or nothing. */
 function noteLine(note: string | undefined): string {
   return note ? `\n\n${note}` : "";
@@ -603,6 +610,8 @@ function resolveBody(input: { body?: string; isHtml?: boolean; markdownBody?: st
   body: string;
   isHtml: boolean;
   sanitized: boolean;
+  /** What sanitizing changed, for the result. */
+  sanitizeNotes: string[];
 } {
   const hasMd = typeof input.markdownBody === "string" && input.markdownBody.length > 0;
   const hasBody = typeof input.body === "string" && input.body.length > 0;
@@ -634,11 +643,12 @@ function resolveBody(input: { body?: string; isHtml?: boolean; markdownBody?: st
     isHtml = Boolean(input.isHtml);
   }
   let sanitized = false;
+  let sanitizeNotes: string[] = [];
   if (input.sanitizeHtml && isHtml && body) {
-    body = sanitizeEmailHtml(body);
+    ({ html: body, notes: sanitizeNotes } = sanitizeEmailHtmlWithReport(body));
     sanitized = true;
   }
-  return { body, isHtml, sanitized };
+  return { body, isHtml, sanitized, sanitizeNotes };
 }
 
 /**
@@ -1153,7 +1163,7 @@ function registerTools(server: McpServer): void {
           let bccCount = 0;
           for (const addr of bccSet) if (!toSet.has(addr) && !ccSet.has(addr)) bccCount++;
           const bccInfo = bccCount > 0 ? ` and BCC to ${bccCount} recipient${bccCount === 1 ? "" : "s"}` : "";
-          const sanitizedInfo = resolved.sanitized ? " HTML body was sanitized through the allowlist." : "";
+          const sanitizedInfo = sanitizedText(resolved, "HTML body");
           const leadingVerb = sentVerified
             ? "Email sent successfully (Sent-copy verified)"
             : "Email send accepted by SMTP (Sent-copy unverified within the lookup window)";
@@ -1366,7 +1376,7 @@ function registerTools(server: McpServer): void {
           const info = await emailService.sendEmail(message);
 
           const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId: info.messageId });
-          const sanitizedInfo = resolved.sanitized ? " HTML body was sanitized through the allowlist." : "";
+          const sanitizedInfo = sanitizedText(resolved, "HTML body");
           const leadingVerb = sentVerified
             ? "Reply sent successfully (Sent-copy verified)"
             : "Reply send accepted by SMTP (Sent-copy unverified within the lookup window)";
@@ -1531,7 +1541,7 @@ function registerTools(server: McpServer): void {
           if (saveAsDraft) return await saveAsDraftResult(message, "Reply-all");
           const info = await emailService.sendEmail(message);
           const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId: info.messageId });
-          const sanitizedInfo = resolved.sanitized ? " HTML body was sanitized through the allowlist." : "";
+          const sanitizedInfo = sanitizedText(resolved, "HTML body");
           const leadingVerb = sentVerified
             ? "Reply-all sent successfully (Sent-copy verified)"
             : "Reply-all send accepted by SMTP (Sent-copy unverified within the lookup window)";
@@ -1799,7 +1809,7 @@ function registerTools(server: McpServer): void {
               ? ` with ${forwardAttachments.length} attachment${forwardAttachments.length === 1 ? "" : "s"}`
               : "";
           const { tokens, sentVerified, sentUidInfo } = await verifySentCopy({ messageId: info.messageId });
-          const sanitizedInfo = resolved.sanitized ? " Prepended HTML was sanitized through the allowlist." : "";
+          const sanitizedInfo = sanitizedText(resolved, "Prepended HTML");
           const leadingVerb = sentVerified
             ? "Message forwarded successfully (Sent-copy verified)"
             : "Message forward accepted by SMTP (Sent-copy unverified within the lookup window)";
@@ -2981,7 +2991,7 @@ function registerTools(server: McpServer): void {
             }
           }
 
-          const sanitizedInfo = resolved.sanitized ? " HTML body was sanitized through the allowlist." : "";
+          const sanitizedInfo = sanitizedText(resolved, "HTML body");
           const auditPrefix = fromNameAudit ? "[fromName:audit] " : "";
           return {
             content: [

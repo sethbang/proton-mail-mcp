@@ -453,6 +453,53 @@ import sanitizeHtmlLib from "sanitize-html";
  * validation.test.ts will exercise the new shape — they import this function
  * directly rather than re-declaring the config.
  */
+/**
+ * Sanitize HTML for sending and say what changed (QA 2026-11-26: strike
+ * -through, task checkboxes and remote images vanished with only
+ * "sanitized" to show for it).
+ *
+ * Before the allowlist runs: task-list checkboxes become "☐ " / "☑ ", and a
+ * remote image (a possible tracking beacon) becomes its alt text, never its
+ * URL. Paragraphs left empty are dropped afterwards. The pre-pass only
+ * rewrites tags into plain text, and its output still goes through the
+ * allowlist, so it can't let anything through that wasn't allowed.
+ */
+export function sanitizeEmailHtmlWithReport(html: string): { html: string; notes: string[] } {
+  let checkboxes = 0;
+  let remoteImages = 0;
+  const pre = html
+    .replace(/<input\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
+      if (!/\btype\s*=\s*["']?checkbox/i.test(tag)) return tag;
+      checkboxes++;
+      return /\bchecked\b/i.test(tag) ? "☑ " : "☐ ";
+    })
+    // Attribute values are skipped whole, so a ">" inside alt="…" doesn't end the tag.
+    .replace(/<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
+      const src = /\bsrc\s*=\s*["']?([^"'\s>]+)/i.exec(tag)?.[1] ?? "";
+      if (!/^(https?:)?\/\//i.test(src)) return tag;
+      remoteImages++;
+      const alt = /\balt\s*=\s*("([^"]*)"|'([^']*)')/i.exec(tag);
+      const text = (alt?.[2] ?? alt?.[3] ?? "").trim();
+      return text ? `[${escapeText(text)}]` : "";
+    });
+  const out = sanitizeEmailHtml(pre)
+    .replace(/<p>\s*<\/p>/g, "")
+    .replace(/([☐☑]) {2,}/g, "$1 ");
+  const notes: string[] = [];
+  if (remoteImages) {
+    notes.push(
+      `${remoteImages} remote image${remoteImages === 1 ? "" : "s"} replaced by ${remoteImages === 1 ? "its" : "their"} alt text (remote images can track opens)`,
+    );
+  }
+  if (checkboxes) notes.push(`${checkboxes} task checkbox${checkboxes === 1 ? "" : "es"} shown as ☐/☑`);
+  return { html: out, notes };
+}
+
+/** Escape text for inclusion in HTML. */
+function escapeText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
 export function sanitizeEmailHtml(html: string): string {
   return sanitizeHtmlLib(html, {
     allowedTags: [
@@ -464,6 +511,8 @@ export function sanitizeEmailHtml(html: string): string {
       "strong",
       "u",
       "s",
+      "del",
+      "strike",
       "code",
       "pre",
       "blockquote",
