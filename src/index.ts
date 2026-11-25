@@ -16,7 +16,7 @@ import { ImapService, ImapConfig } from "./imap-service.js";
 import { loadMailSettings, ConfigError, scrubUnexpandedPlaceholders, SMTP_DEFAULT_NOTICE } from "./config.js";
 import type { MailSettings } from "./config.js";
 import { diagnose, formatReport } from "./doctor.js";
-import type { SearchCriteria, ThreadOpResult } from "./imap-service.js";
+import type { MessageSummary, SearchCriteria, ThreadOpResult } from "./imap-service.js";
 import {
   isValidEmailAddress,
   validateImapFlag,
@@ -160,6 +160,62 @@ const searchCriteriaSchema = z
  */
 function sanitizeError(error: unknown): string {
   return sanitizeErrorMessage(error);
+}
+
+/** "1 message", "2 messages". */
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+/** The account's own address, for showing To instead of From on mail it sent. */
+function selfAddress(): string {
+  return (PROTONMAIL_USERNAME ?? "").toLowerCase();
+}
+
+/**
+ * One line per message for list_messages and search_messages.
+ *
+ * Mail the account sent itself (Sent, Drafts, self-sent copies) shows To:
+ * instead of a From: column that would always be the account. `\Recent` is
+ * hidden: every new IMAP session sees it on new mail, so it carries no
+ * information here.
+ */
+function formatMessageRows(messages: MessageSummary[]): string {
+  const self = selfAddress();
+  return messages
+    .map((m) => {
+      const flags = m.flags.filter((f) => f !== "\\Recent");
+      const flagText = flags.length > 0 ? ` [${flags.join(", ")}]` : "";
+      const fromSelf = self !== "" && m.from.toLowerCase().includes(self);
+      const party = fromSelf ? `To: ${m.to || "(no recipients)"}` : `From: ${m.from}`;
+      return `UID ${m.uid} | ${m.date} | ${party} | ${m.subject}${flagText}${m.snippet ? ` — ${m.snippet}` : ""}`;
+    })
+    .join("\n");
+}
+
+/** One attachment row: part number, name, type, approximate size, and "(inline)" for embedded parts. */
+function formatAttachmentRow(a: {
+  partNumber: string;
+  filename: string;
+  contentType: string;
+  size: number;
+  inline: boolean;
+}): string {
+  return `  [${a.partNumber}] ${a.filename} (${a.contentType}, ~${a.size} bytes)${a.inline ? " (inline)" : ""}`;
+}
+
+/** "2 attachments, 9 inline images", "1 attachment", "11 inline images". */
+function attachmentCountText(atts: { inline: boolean }[]): string {
+  const inline = atts.filter((a) => a.inline).length;
+  const attached = atts.length - inline;
+  return [attached || !inline ? plural(attached, "attachment") : "", inline ? `${plural(inline, "inline part")}` : ""]
+    .filter(Boolean)
+    .join(", ");
+}
+
+/** "Showing 20 of 128" when there are more pages, otherwise "128". */
+function pageCountText(shown: number, total: number, noun: string): string {
+  return shown < total ? `Showing ${shown} of ${plural(total, noun)}` : plural(total, noun);
 }
 
 // Create email service configuration
@@ -1313,10 +1369,13 @@ function registerTools(server: McpServer): void {
           // is deferred so a dry-run / blocked send doesn't fetch megabytes):
           //   includeAttachments=false             → forward bare
           //   attachmentParts=[...] (subset)       → only the listed parts
-          //   else                                 → all originals
+          //   else                                 → every attached file, but not
+          //                                          inline parts: the forwarded body
+          //                                          is text, so embedded logos and
+          //                                          banners would arrive as stray files
           let selectedAttachments: typeof original.attachments = [];
           if (includeAttachments && original.attachments.length > 0) {
-            selectedAttachments = original.attachments;
+            selectedAttachments = original.attachments.filter((a) => !a.inline);
             if (attachmentParts && attachmentParts.length > 0) {
               const wanted = new Set(attachmentParts);
               const available = new Set(original.attachments.map((a) => a.partNumber));
@@ -1493,7 +1552,7 @@ function registerTools(server: McpServer): void {
     {
       title: "List messages",
       description:
-        "List recent messages from an email folder, sorted by date (newest first). Returns subject, sender, date, and flags for each message. A non-selectable namespace container (e.g. `Folders`/`Labels`) is rejected with an actionable error rather than returning an empty list.\n\n**Pagination note:** the default date sort is paginated by a UID cursor (`beforeUid`). In folders where UID order disagrees with date order — `All Mail`, or any folder holding moved messages — page boundaries can skip or reorder messages relative to strict date order. For **exact, skip-free** paging set `sortByUid: true` (orders by UID = arrival order, newest first); for a precise date window use `search_messages` with `since`/`before`.",
+        "List messages in a folder, newest first by date. Returns subject, sender (recipient for mail the account sent), date and flags for each message, and the folder's total. A non-selectable namespace container (e.g. `Folders`/`Labels`) is rejected with an actionable error rather than returning an empty list.\n\n**Paging:** when there are more messages the result ends with a `cursor` value; pass it back unchanged to get the next page. Pages follow date order exactly, with nothing skipped or repeated. (UID order is not date order on Proton Bridge, which is why paging is not by UID.)",
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
       inputSchema: z.object({
         folder: z.string().optional().default("INBOX").describe("Folder path to list messages from (default: INBOX)"),
@@ -1505,13 +1564,18 @@ function registerTools(server: McpServer): void {
           .optional()
           .default(20)
           .describe("Maximum number of messages to return (default: 20, max: 100)"),
+        cursor: z
+          .string()
+          .max(100)
+          .optional()
+          .describe("Continue from a previous page: pass the `cursor` value that page ended with, unchanged."),
         beforeUid: z
           .number()
           .int()
           .min(1)
           .optional()
           .describe(
-            "Fetch messages with UIDs before this value (for pagination). Pass the smallest UID from the previous page.",
+            "Only messages with a UID below this value. With `sortByUid: true` this is how to page (the result names the next value); in date order use `cursor` instead.",
           ),
         includeSnippet: z
           .boolean()
@@ -1523,46 +1587,42 @@ function registerTools(server: McpServer): void {
           .optional()
           .default(false)
           .describe(
-            "Order by UID descending (arrival order, newest first) instead of by date. Makes `beforeUid` pagination exact — no skips or duplicates at page boundaries, even in All Mail or folders with moved messages. Default false (date sort).",
+            "Order by UID descending instead of by date, and page with `beforeUid`. UIDs reflect when a message was added to this folder, which on Proton Bridge is unrelated to its date, so this is rarely what you want. Default false (date order).",
           ),
       }),
     },
-    async ({ folder, limit, beforeUid, includeSnippet, sortByUid }) => {
+    async ({ folder, limit, cursor, beforeUid, includeSnippet, sortByUid }) => {
       debugLog(
         `[Tool] Executing tool: list_messages (folder=${folder}, limit=${limit}${beforeUid ? `, beforeUid=${beforeUid}` : ""}${sortByUid ? ", sortByUid" : ""})`,
       );
 
       try {
-        const messages = await imapService.listMessages(folder, limit, beforeUid, { includeSnippet, sortByUid });
+        const page = await imapService.listMessagePage(folder, limit, beforeUid, {
+          includeSnippet,
+          sortByUid,
+          cursor,
+        });
+        const { messages } = page;
         if (messages.length === 0) {
-          return { content: [{ type: "text" as const, text: `No messages in ${folder}.` }] };
+          const text =
+            cursor !== undefined || beforeUid !== undefined
+              ? `No more messages in ${folder} past this point.`
+              : `No messages in ${folder}.`;
+          return { content: [{ type: "text" as const, text }] };
         }
 
-        const formatted = messages
-          .map((m) => {
-            const flags = m.flags.length > 0 ? ` [${m.flags.join(", ")}]` : "";
-            return `UID ${m.uid} | ${m.date} | From: ${m.from} | ${m.subject}${flags}${m.snippet ? ` — ${m.snippet}` : ""}`;
-          })
-          .join("\n");
-
-        // Pagination hint: if we hit the limit, more messages likely exist. Point the caller
-        // at the next page by surfacing the smallest UID as the `beforeUid` for the next call.
-        // In date mode the cursor is approximate when UID order ≠ date order, so nudge toward
-        // sortByUid for exact paging; in sortByUid mode the cursor is already exact.
         let paginationHint = "";
-        if (messages.length === limit) {
-          const minUid = Math.min(...messages.map((m) => m.uid));
-          const exactnessNote = sortByUid
-            ? ""
-            : " (date-sorted pages can skip/reorder at boundaries when UID order ≠ date order — pass sortByUid=true for exact paging)";
-          paginationHint = `\n\nMore results likely available — pass beforeUid=${minUid} to list_messages for the next page.${exactnessNote}`;
+        if (page.nextCursor) {
+          paginationHint = `\n\nMore messages: pass cursor="${page.nextCursor}" to list_messages for the next page.`;
+        } else if (page.nextBeforeUid) {
+          paginationHint = `\n\nMore messages: pass beforeUid=${page.nextBeforeUid} with sortByUid=true for the next page.`;
         }
 
         return {
           content: [
             {
               type: "text" as const,
-              text: `${messages.length} messages in ${folder}:${snippetNote(includeSnippet, messages)}\n\n${formatted}${paginationHint}`,
+              text: `${pageCountText(messages.length, page.total, "message")} in ${folder}:${snippetNote(includeSnippet, messages)}\n\n${formatMessageRows(messages)}${paginationHint}`,
             },
           ],
         };
@@ -1642,9 +1702,9 @@ function registerTools(server: McpServer): void {
 
         if (msg.attachments.length > 0) {
           parts.push("");
-          parts.push(`--- Attachments (${msg.attachments.length}) ---`);
+          parts.push(`--- Attachments (${attachmentCountText(msg.attachments)}) ---`);
           for (const att of msg.attachments) {
-            parts.push(`  [${att.partNumber}] ${att.filename} (${att.contentType}, ~${att.size} bytes)`);
+            parts.push(formatAttachmentRow(att));
           }
         }
 
@@ -1710,12 +1770,12 @@ function registerTools(server: McpServer): void {
         if (atts.length === 0) {
           return { content: [{ type: "text" as const, text: `No attachments on UID ${uid} in ${folder}.` }] };
         }
-        const lines = atts.map((a) => `  [${a.partNumber}] ${a.filename} (${a.contentType}, ~${a.size} bytes)`);
+        const lines = atts.map(formatAttachmentRow);
         return {
           content: [
             {
               type: "text" as const,
-              text: `${atts.length} attachment(s) on UID ${uid} in ${folder}:\n${lines.join("\n")}`,
+              text: `${attachmentCountText(atts)} on UID ${uid} in ${folder} ("inline" parts are embedded in the message body, e.g. images):\n${lines.join("\n")}`,
             },
           ],
         };
@@ -1812,13 +1872,16 @@ function registerTools(server: McpServer): void {
     {
       title: "Search messages",
       description:
-        "Search for messages in a folder by various criteria (sender, subject, date, flags). Returns matching message summaries sorted by date (newest first). Note: recently sent or received messages may take a few seconds to become searchable by subject or body due to server-side indexing delays; searching by 'from' is typically immediate. A non-selectable namespace container (e.g. `Folders`/`Labels`) is rejected with an actionable error rather than returning no matches.",
+        "Search for messages in a folder by various criteria (sender, subject, date, flags, attachments). Returns matching message summaries newest first by date, with the total match count; page on with the `cursor` value the result ends with. Subject matching is done on the decoded subject, so emoji, accents and multi-word phrases work. Note: recently sent or received messages may take a few seconds to become searchable by subject or body due to server-side indexing delays; searching by 'from' is typically immediate. A non-selectable namespace container (e.g. `Folders`/`Labels`) is rejected with an actionable error rather than returning no matches.",
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
       inputSchema: z.object({
         folder: z.string().optional().default("INBOX").describe("Folder to search in (default: INBOX)"),
         from: z.string().optional().describe("Filter by sender email address or name"),
         to: z.string().optional().describe("Filter by recipient email address"),
-        subject: z.string().optional().describe("Filter by subject (substring match)"),
+        subject: z
+          .string()
+          .optional()
+          .describe("Filter by subject: case-insensitive substring of the decoded subject, emoji and accents included"),
         body: z.string().optional().describe("Filter by body content (substring match)"),
         since: dateString
           .optional()
@@ -1838,7 +1901,7 @@ function registerTools(server: McpServer): void {
           .boolean()
           .optional()
           .describe(
-            "Match messages that have attachments. Approximation: sets a 5 KB size floor and post-filters by body structure. Capped at 500 candidates.",
+            "true: messages with at least one attached file. false: messages without one. Images embedded in an HTML body (logos, banners) don't count; find those with attachmentName or attachmentType. Checks the newest 500 candidates by date.",
           ),
         attachmentName: z
           .string()
@@ -1846,7 +1909,7 @@ function registerTools(server: McpServer): void {
           .max(200)
           .optional()
           .describe(
-            'Case-insensitive substring filter on attachment filenames (e.g. "invoice", ".pdf"). Implies hasAttachment.',
+            'Case-insensitive substring of a file part\'s name (e.g. "invoice", ".pdf"), embedded images included. Checks the newest 500 candidates by date.',
           ),
         attachmentType: z
           .string()
@@ -1854,7 +1917,7 @@ function registerTools(server: McpServer): void {
           .max(200)
           .optional()
           .describe(
-            'Case-insensitive MIME-type prefix filter on attachments (e.g. "application/pdf", "image/"). Implies hasAttachment.',
+            'Case-insensitive MIME-type prefix of a file part (e.g. "application/pdf", "image/"), embedded images included. Checks the newest 500 candidates by date.',
           ),
         limit: z
           .number()
@@ -1864,6 +1927,11 @@ function registerTools(server: McpServer): void {
           .optional()
           .default(20)
           .describe("Maximum results to return (default: 20, max: 100)"),
+        cursor: z
+          .string()
+          .max(100)
+          .optional()
+          .describe("Continue from a previous page: pass the `cursor` value that page ended with, unchanged."),
         includeSnippet: z
           .boolean()
           .optional()
@@ -1872,6 +1940,7 @@ function registerTools(server: McpServer): void {
       }),
     },
     async ({
+      cursor,
       folder,
       from,
       to,
@@ -1897,7 +1966,7 @@ function registerTools(server: McpServer): void {
         if (smaller !== undefined) validateSizeBound(smaller);
         if (listId !== undefined) validateListId(listId);
 
-        const messages = await imapService.searchMessages(
+        const page = await imapService.searchMessagePage(
           folder,
           {
             from,
@@ -1916,9 +1985,9 @@ function registerTools(server: McpServer): void {
             attachmentType,
           },
           limit,
-          { includeSnippet },
+          { includeSnippet, cursor },
         );
-
+        const { messages } = page;
         // Staleness note: Proton Mail Bridge's IMAP SEARCH lags the live mailbox
         // for content-based predicates (subject/body) on messages indexed within
         // the last ~60 seconds. Surface it whenever subject/body is used — non-empty
@@ -1928,36 +1997,23 @@ function registerTools(server: McpServer): void {
           subject !== undefined || body !== undefined
             ? "\n\nNote: SEARCH on Proton Bridge can lag by 30–60s for subject/body queries on freshly indexed mail, so recently arrived matches may be missing. For a just-sent message, use list_messages or look it up by Message-ID."
             : "";
-
-        // Attachment-filter caveat: hasAttachment / attachmentName / attachmentType
-        // are approximated by a ~5 KB SIZE floor + bodyStructure post-filter, so
-        // messages carrying very small attachments (tiny .txt/.ics/.vcf, etc.) can
-        // be missed.
-        const attachmentNote =
-          hasAttachment !== undefined || attachmentName !== undefined || attachmentType !== undefined
-            ? "\n\nNote: attachment filters use a ~5 KB size floor (capped at 500 candidates), so messages with very small attachments may be missed."
-            : "";
-
-        const notes = `${stalenessNote}${attachmentNote}`;
-
+        const scanNote = page.scanLimited
+          ? "\n\nNote: attachment filters checked the newest 500 candidates by date; add since/before or another filter to reach older mail."
+          : "";
+        const notes = `${stalenessNote}${scanNote}`;
         if (messages.length === 0) {
-          return {
-            content: [{ type: "text" as const, text: `No messages found matching your criteria.${notes}` }],
-          };
+          const text =
+            cursor !== undefined ? "No more matching messages." : "No messages found matching your criteria.";
+          return { content: [{ type: "text" as const, text: `${text}${notes}` }] };
         }
-
-        const formatted = messages
-          .map((m) => {
-            const flags = m.flags.length > 0 ? ` [${m.flags.join(", ")}]` : "";
-            return `UID ${m.uid} | ${m.date} | From: ${m.from} | ${m.subject}${flags}${m.snippet ? ` — ${m.snippet}` : ""}`;
-          })
-          .join("\n");
-
+        const paginationHint = page.nextCursor
+          ? `\n\nMore matches: pass cursor="${page.nextCursor}" with the same criteria for the next page.`
+          : "";
         return {
           content: [
             {
               type: "text" as const,
-              text: `${messages.length} messages found:${snippetNote(includeSnippet, messages)}\n\n${formatted}${notes}`,
+              text: `${pageCountText(messages.length, page.total, "message")} found:${snippetNote(includeSnippet, messages)}\n\n${formatMessageRows(messages)}${paginationHint}${notes}`,
             },
           ],
         };

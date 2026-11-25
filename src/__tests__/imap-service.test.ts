@@ -87,6 +87,22 @@ function uidIterWithFlags(
   })();
 }
 
+/**
+ * Mock FETCH over a fixed set of messages, honouring the requested UID set the
+ * way a server does: only messages whose UID is in the comma-separated range
+ * are yielded, and every call gets a fresh stream. Use with
+ * `mockFetch.mockImplementation(fetchFrom(messages))` when a code path fetches
+ * more than once (e.g. MIME structures, then envelopes for the page).
+ */
+function fetchFrom<T extends { uid: number }>(messages: T[]) {
+  return (range: string) => {
+    const wanted = new Set(String(range).split(",").map(Number));
+    return (async function* () {
+      for (const m of messages) if (wanted.has(m.uid)) yield m;
+    })();
+  };
+}
+
 const debugConfig: ImapConfig = { ...baseConfig, debug: true };
 
 describe("ImapService", () => {
@@ -1288,6 +1304,7 @@ describe("ImapService", () => {
         contentType: "application/pdf",
         size: 12345,
         encodedSize: 12345,
+        inline: false,
       });
       expect(msg.body).toBe("See attached.");
     });
@@ -1352,6 +1369,7 @@ describe("ImapService", () => {
         contentType: "image/png",
         size: 5000,
         encodedSize: 5000,
+        inline: true,
       });
       // HTML-only message without preferHtml → stripped
       expect(msg.bodyFormat).toBe("html-stripped");
@@ -1509,7 +1527,7 @@ describe("ImapService", () => {
       expect(mockDownload).toHaveBeenCalledWith("70", "1.1", { uid: true });
       // Regression guard: the attachment still appears in attachments
       expect(msg.attachments).toEqual([
-        { partNumber: "2", filename: "hello.txt", contentType: "text/plain", size: 31, encodedSize: 31 },
+        { partNumber: "2", filename: "hello.txt", contentType: "text/plain", size: 31, encodedSize: 31, inline: false },
       ]);
     });
 
@@ -1629,8 +1647,22 @@ describe("ImapService", () => {
       const atts = await service.listAttachments("INBOX", 42);
 
       expect(atts).toEqual([
-        { partNumber: "2", filename: "report.pdf", contentType: "application/pdf", size: 12345, encodedSize: 12345 },
-        { partNumber: "3", filename: "chart.png", contentType: "image/png", size: 6789, encodedSize: 6789 },
+        {
+          partNumber: "2",
+          filename: "report.pdf",
+          contentType: "application/pdf",
+          size: 12345,
+          encodedSize: 12345,
+          inline: false,
+        },
+        {
+          partNumber: "3",
+          filename: "chart.png",
+          contentType: "image/png",
+          size: 6789,
+          encodedSize: 6789,
+          inline: false,
+        },
       ]);
       // Body must not be downloaded
       expect(mockDownload).not.toHaveBeenCalled();
@@ -1674,7 +1706,14 @@ describe("ImapService", () => {
       const service = new ImapService(baseConfig);
       const atts = await service.listAttachments("INBOX", 42);
       expect(atts).toEqual([
-        { partNumber: "2", filename: "README.md", contentType: "text/markdown", size: 42434, encodedSize: 58068 },
+        {
+          partNumber: "2",
+          filename: "README.md",
+          contentType: "text/markdown",
+          size: 42434,
+          encodedSize: 58068,
+          inline: false,
+        },
       ]);
     });
 
@@ -3676,11 +3715,11 @@ describe("ImapService", () => {
     it("hasAttachment=true post-filters via bodyStructure", async () => {
       mockSearch.mockResolvedValue([1, 2]);
       // Message 1 has an attachment, message 2 does not.
-      mockFetch.mockReturnValue(
-        (async function* () {
-          yield { uid: 1, envelope: {}, flags: [], bodyStructure: { disposition: "attachment", part: "2" } };
-          yield { uid: 2, envelope: {}, flags: [], bodyStructure: { type: "text/plain", part: "1" } };
-        })(),
+      mockFetch.mockImplementation(
+        fetchFrom([
+          { uid: 1, envelope: {}, flags: [], bodyStructure: { disposition: "attachment", part: "2" } },
+          { uid: 2, envelope: {}, flags: [], bodyStructure: { type: "text/plain", part: "1" } },
+        ]),
       );
 
       const service = makeService();
@@ -3688,44 +3727,92 @@ describe("ImapService", () => {
       expect(result.map((m) => m.uid)).toEqual([1]);
     });
 
-    it("hasAttachment=true excludes inline images from the match set", async () => {
-      // Newsletter with an inline banner image and a non-attachment text part.
-      // The old behavior would (mistakenly) report this as hasAttachment=true
-      // because extractAttachments lifted inline non-text parts into the list.
-      // Strict mode in searchMessages now demands disposition === "attachment".
+    it("hasAttachment=false selects messages without an attached file", async () => {
       mockSearch.mockResolvedValue([1, 2]);
-      mockFetch.mockReturnValue(
-        (async function* () {
-          // Inline banner — should NOT count as an attachment.
-          yield {
-            uid: 1,
-            envelope: {},
-            flags: [],
-            bodyStructure: { disposition: "inline", type: "image/png", part: "2" },
-          };
-          // Real PDF attachment — should count.
-          yield {
-            uid: 2,
-            envelope: {},
-            flags: [],
-            bodyStructure: { disposition: "attachment", type: "application/pdf", part: "2" },
-          };
-        })(),
+      mockFetch.mockImplementation(
+        fetchFrom([
+          { uid: 1, envelope: {}, flags: [], bodyStructure: { disposition: "attachment", part: "2" } },
+          { uid: 2, envelope: {}, flags: [], bodyStructure: { type: "text/plain", part: "1" } },
+        ]),
       );
 
+      const service = makeService();
+      const result = await service.searchMessages("INBOX", { hasAttachment: false }, 10);
+      expect(result.map((m) => m.uid)).toEqual([2]);
+    });
+
+    const newsletter = {
+      uid: 1,
+      envelope: {},
+      flags: [],
+      bodyStructure: {
+        type: "multipart/related",
+        childNodes: [
+          { type: "text/html", part: "1" },
+          {
+            type: "image/jpeg",
+            part: "2",
+            disposition: "inline",
+            dispositionParameters: { filename: "bf-2026-unlimited-50.jpg" },
+          },
+        ],
+      },
+    };
+    const pdf = {
+      uid: 2,
+      envelope: {},
+      flags: [],
+      bodyStructure: { disposition: "attachment", type: "application/pdf", part: "2" },
+    };
+
+    it("hasAttachment=true doesn't count images embedded in the body", async () => {
+      mockSearch.mockResolvedValue([1, 2]);
+      mockFetch.mockImplementation(fetchFrom([newsletter, pdf]));
       const service = makeService();
       const result = await service.searchMessages("INBOX", { hasAttachment: true }, 10);
       expect(result.map((m) => m.uid)).toEqual([2]);
     });
 
-    it("hasAttachment=true sets a default 5_000 byte floor on larger if not already set", async () => {
+    it("attachmentName and attachmentType find embedded images that read_message lists", async () => {
+      mockSearch.mockResolvedValue([1, 2]);
+      mockFetch.mockImplementation(fetchFrom([newsletter, pdf]));
+      const service = makeService();
+      expect((await service.searchMessages("INBOX", { attachmentName: "bf-2026" }, 10)).map((m) => m.uid)).toEqual([1]);
+      expect((await service.searchMessages("INBOX", { attachmentType: "image/" }, 10)).map((m) => m.uid)).toEqual([1]);
+    });
+
+    it("counts a file part that has only a Content-Type name", async () => {
+      mockSearch.mockResolvedValue([1]);
+      mockFetch.mockImplementation(
+        fetchFrom([
+          {
+            uid: 1,
+            envelope: {},
+            flags: [],
+            bodyStructure: {
+              type: "multipart/mixed",
+              childNodes: [
+                { type: "text/plain", part: "1" },
+                { type: "text/csv", part: "2", parameters: { name: "data.csv" } },
+              ],
+            },
+          },
+        ]),
+      );
+      const service = makeService();
+      const result = await service.searchMessages("INBOX", { attachmentName: "data.csv", hasAttachment: true }, 10);
+      expect(result.map((m) => m.uid)).toEqual([1]);
+    });
+
+    it("applies no size floor, so small messages with small attachments are checked", async () => {
       mockSearch.mockResolvedValue([]);
       const service = makeService();
       await service.searchMessages("INBOX", { hasAttachment: true }, 10);
-      expect(mockSearch).toHaveBeenCalledWith(expect.objectContaining({ larger: 5_000 }), { uid: true });
+      await service.searchMessages("INBOX", { attachmentName: "probe" }, 10);
+      for (const [query] of mockSearch.mock.calls) expect(query).not.toHaveProperty("larger");
     });
 
-    it("hasAttachment=true respects an explicit larger override", async () => {
+    it("keeps an explicit larger filter alongside attachment filters", async () => {
       mockSearch.mockResolvedValue([]);
       const service = makeService();
       await service.searchMessages("INBOX", { hasAttachment: true, larger: 100_000 }, 10);
@@ -3734,10 +3821,9 @@ describe("ImapService", () => {
 
     it("attachmentName filters by filename substring (case-insensitive) via bodyStructure", async () => {
       mockSearch.mockResolvedValue([1, 2]);
-      // Message 1 has Invoice.pdf, Message 2 has photo.jpg.
-      mockFetch.mockReturnValue(
-        (async function* () {
-          yield {
+      mockFetch.mockImplementation(
+        fetchFrom([
+          {
             uid: 1,
             envelope: {},
             flags: [],
@@ -3748,8 +3834,8 @@ describe("ImapService", () => {
               type: "application/pdf",
               size: 30_000,
             },
-          };
-          yield {
+          },
+          {
             uid: 2,
             envelope: {},
             flags: [],
@@ -3760,8 +3846,8 @@ describe("ImapService", () => {
               type: "image/jpeg",
               size: 60_000,
             },
-          };
-        })(),
+          },
+        ]),
       );
 
       const service = makeService();
@@ -3771,9 +3857,9 @@ describe("ImapService", () => {
 
     it("attachmentType filters by MIME prefix via bodyStructure", async () => {
       mockSearch.mockResolvedValue([1, 2]);
-      mockFetch.mockReturnValue(
-        (async function* () {
-          yield {
+      mockFetch.mockImplementation(
+        fetchFrom([
+          {
             uid: 1,
             envelope: {},
             flags: [],
@@ -3784,8 +3870,8 @@ describe("ImapService", () => {
               type: "application/pdf",
               size: 30_000,
             },
-          };
-          yield {
+          },
+          {
             uid: 2,
             envelope: {},
             flags: [],
@@ -3796,20 +3882,13 @@ describe("ImapService", () => {
               type: "image/png",
               size: 30_000,
             },
-          };
-        })(),
+          },
+        ]),
       );
 
       const service = makeService();
       const result = await service.searchMessages("INBOX", { attachmentType: "application/pdf" }, 10);
       expect(result.map((m) => m.uid)).toEqual([1]);
-    });
-
-    it("attachment filters apply the 5 KB SIZE floor like hasAttachment", async () => {
-      mockSearch.mockResolvedValue([]);
-      const service = makeService();
-      await service.searchMessages("INBOX", { attachmentName: "invoice" }, 10);
-      expect(mockSearch).toHaveBeenCalledWith(expect.objectContaining({ larger: 5_000 }), { uid: true });
     });
   });
 
@@ -3850,7 +3929,9 @@ describe("ImapService", () => {
     it("returns totals + scanned aggregations + truncation indicator", async () => {
       mockStatus.mockResolvedValue({ messages: 12000, unseen: 350 });
       mockSearch.mockResolvedValue(Array.from({ length: 12000 }, (_, i) => i + 1));
-      mockFetch.mockReturnValue(
+      // A fresh stream per fetch: the first (UID + INTERNALDATE) picks the newest
+      // messages by date, the second reads their envelopes.
+      mockFetch.mockImplementation(() =>
         (async function* () {
           yield { uid: 12000, envelope: { date: new Date("2026-05-20") }, size: 5000, flags: [] };
           yield { uid: 11999, envelope: { date: new Date("2026-05-19") }, size: 2000, flags: [] };
@@ -4342,5 +4423,137 @@ describe("ImapService", () => {
       // UID rewritten to Archive's UID (42), not the All Mail UID (120).
       expect(result[0].uid).toBe(42);
     });
+  });
+});
+
+/**
+ * QA 2026-11-25, B1: on Proton Bridge UID order is unrelated to date order
+ * (live INBOX: UID 1 = Nov 23, UIDs 7–19 = May, UID 3 = Sep, 21–30 = Nov 25).
+ * Paging by "smallest UID on the page" lost every older message with a
+ * higher UID. These folders scramble UIDs against dates and walk every page.
+ */
+describe("ImapService date-order paging", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** Messages whose dates are a fixed permutation of their UIDs. */
+  function scrambled(count: number) {
+    return Array.from({ length: count }, (_, i) => {
+      const uid = i + 1;
+      // Multiplying by a number coprime to `count` permutes 0..count-1.
+      const age = (uid * 7919) % count;
+      const date = new Date(Date.UTC(2026, 0, 1) + age * 3_600_000);
+      return { uid, internalDate: date, envelope: { subject: `m${uid}`, date }, flags: new Set<string>() };
+    });
+  }
+
+  async function walk(service: ImapService, limit: number) {
+    const seen: number[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const page = await service.listMessagePage("INBOX", limit, undefined, { cursor });
+      seen.push(...page.messages.map((m) => m.uid));
+      cursor = page.nextCursor;
+      pages++;
+    } while (cursor && pages < 1_000);
+    return seen;
+  }
+
+  for (const count of [7, 650]) {
+    it(`reaches every message exactly once, newest first (${count} messages)`, async () => {
+      const messages = scrambled(count);
+      mockSearch.mockResolvedValue(messages.map((m) => m.uid));
+      mockFetch.mockImplementation(fetchFrom(messages));
+
+      const seen = await walk(makeService(), count > 100 ? 100 : 2);
+
+      const expected = [...messages]
+        .sort((a, b) => b.internalDate.getTime() - a.internalDate.getTime() || b.uid - a.uid)
+        .map((m) => m.uid);
+      expect(seen).toEqual(expected);
+    });
+  }
+
+  it("reports the folder total and omits the cursor on the last page", async () => {
+    const messages = scrambled(3);
+    mockSearch.mockResolvedValue(messages.map((m) => m.uid));
+    mockFetch.mockImplementation(fetchFrom(messages));
+    const page = await makeService().listMessagePage("INBOX", 5);
+    expect(page.total).toBe(3);
+    expect(page.nextCursor).toBeUndefined();
+  });
+
+  it("rejects a malformed cursor instead of guessing", async () => {
+    await expect(makeService().listMessagePage("INBOX", 5, undefined, { cursor: "next please" })).rejects.toThrow(
+      /Invalid cursor/,
+    );
+  });
+
+  it("treats beforeUid=1 as an empty range rather than searching 1:0", async () => {
+    const page = await makeService().listMessagePage("INBOX", 5, 1);
+    expect(page.messages).toEqual([]);
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * QA 2026-11-25, B3: Bridge matches SEARCH SUBJECT against the raw RFC 2047
+ * header, so "retail comeback" never matched "☕ The retail comeback…". The
+ * decoded subject is now checked on the client, on every criteria path,
+ * including the bulk resolvers, which must never match more than asked.
+ */
+describe("ImapService subject matching", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const inbox = [
+    { uid: 1, envelope: { subject: "☕ The retail comeback nobody predicted" }, flags: new Set<string>() },
+    { uid: 2, envelope: { subject: "QA-1125 plain ✅ émoji subject test" }, flags: new Set<string>() },
+    { uid: 3, envelope: { subject: "Retail news: no comeback yet" }, flags: new Set<string>() },
+  ];
+
+  it("matches multi-word, emoji and accented subjects on the decoded text", async () => {
+    mockSearch.mockResolvedValue([1, 2, 3]);
+    mockFetch.mockImplementation(fetchFrom(inbox));
+    const service = makeService();
+    const uids = async (subject: string) =>
+      (await service.searchMessages("INBOX", { subject }, 10)).map((m) => m.uid).sort();
+    expect(await uids("retail comeback")).toEqual([1]);
+    expect(await uids("RETAIL   Comeback")).toEqual([1]);
+    expect(await uids("☕")).toEqual([1]);
+    expect(await uids("émoji subject test")).toEqual([2]);
+  });
+
+  it("does not send the subject to the server, which would match the encoded header", async () => {
+    mockSearch.mockResolvedValue([1, 2, 3]);
+    mockFetch.mockImplementation(fetchFrom(inbox));
+    await makeService().searchMessages("INBOX", { subject: "retail comeback", from: "news" }, 10);
+    for (const [query] of mockSearch.mock.calls) expect(query).not.toHaveProperty("subject");
+    expect(mockSearch).toHaveBeenCalledWith({ from: "news" }, { uid: true });
+  });
+
+  it("bulk match resolves exactly the decoded-subject matches", async () => {
+    mockSearch.mockResolvedValue([1, 2, 3]);
+    mockFetch.mockImplementation(fetchFrom(inbox));
+    expect(await makeService().resolveUidsFromCriteria("INBOX", { subject: "retail comeback" })).toEqual([1]);
+  });
+
+  it("narrows very large folders by one ASCII word, then still checks the decoded subject", async () => {
+    const many = Array.from({ length: 5_001 }, (_, i) => i + 1);
+    mockSearch.mockResolvedValueOnce(many).mockResolvedValueOnce([1, 3]);
+    mockFetch.mockImplementation(fetchFrom(inbox));
+    const uids = await makeService().resolveUidsFromCriteria("INBOX", { subject: "☕ The retail comeback" });
+    expect(mockSearch).toHaveBeenLastCalledWith({ subject: "comeback" }, { uid: true });
+    expect(uids).toEqual([1]);
+  });
+
+  it("refuses a non-ASCII-only subject in a very large folder instead of scanning it all", async () => {
+    mockSearch.mockResolvedValueOnce(Array.from({ length: 5_001 }, (_, i) => i + 1));
+    await expect(makeService().resolveUidsFromCriteria("INBOX", { subject: "☕" })).rejects.toThrow(
+      /no plain-ASCII word/,
+    );
   });
 });

@@ -47,6 +47,33 @@ export interface MessageSummary {
   messageId?: string;
 }
 
+/** One page of a message listing. */
+export interface MessagePage {
+  messages: MessageSummary[];
+  /** Messages matching the listing or search in total, across all pages. */
+  total: number;
+  /** Date mode: pass as `cursor` to get the next page. Absent on the last page. */
+  nextCursor?: string;
+  /** sortByUid mode: pass as `beforeUid` to get the next page. Absent on the last page. */
+  nextBeforeUid?: number;
+}
+
+interface PageCursor {
+  key: number;
+  uid: number;
+}
+
+/** Opaque to callers: "<date key ms>-<uid>" of the last row on the previous page. */
+function encodeCursor(row: { key: number; uid: number }): string {
+  return `${row.key}-${row.uid}`;
+}
+
+function decodeCursor(cursor: string): PageCursor {
+  const m = /^(-?\d+)-(\d+)$/.exec(cursor.trim());
+  if (!m) throw new Error(`Invalid cursor "${cursor}". Pass the nextCursor value from the previous page unchanged.`);
+  return { key: Number(m[1]), uid: Number(m[2]) };
+}
+
 export interface AttachmentMeta {
   partNumber: string;
   filename: string;
@@ -68,6 +95,12 @@ export interface AttachmentMeta {
    * base64 response actually costs, so the inline-size cap compares against it.
    */
   encodedSize: number;
+  /**
+   * True for parts not marked `Content-Disposition: attachment` — typically
+   * images embedded in an HTML body (logos, banners, tracking pixels). They
+   * can still be downloaded, but don't count for `hasAttachment`.
+   */
+  inline: boolean;
 }
 
 export interface MessageDetail {
@@ -514,39 +547,105 @@ export class ImapService {
   }
 
   /**
-   * Fetch envelopes for a set of UIDs, sort by date descending, and return
-   * the top `limit` messages. When the candidate set exceeds MAX_ENVELOPE_FETCH
-   * we fall back to taking the highest UIDs as a heuristic.
+   * Sort key for "newest first": the server's INTERNALDATE (when the message
+   * arrived in the mailbox), falling back to the Date header. On Proton
+   * Bridge, UID order says nothing about age — a synced mailbox can hold
+   * May mail at UIDs 7–19 and November mail at UIDs 1 and 21–30 — so every
+   * "newest" decision goes through this key, never through UID order.
    */
-  private async fetchSortAndLimit(client: ImapFlow, uids: number[], limit: number): Promise<MessageSummary[]> {
-    if (uids.length === 0) return [];
+  private static dateKey(msg: { internalDate?: Date | string; envelope?: { date?: Date } }): number {
+    const internal = msg.internalDate ? new Date(msg.internalDate).getTime() : NaN;
+    if (!Number.isNaN(internal)) return internal;
+    return msg.envelope?.date?.getTime?.() ?? 0;
+  }
 
-    // For up to 500 UIDs, fetch all envelopes so date sort is exact.
-    // Beyond that, take the highest UIDs as an approximation.
-    const MAX_ENVELOPE_FETCH = 500;
-    const selectedUids = uids.length <= MAX_ENVELOPE_FETCH ? uids : uids.slice(-MAX_ENVELOPE_FETCH);
-    const fetchRange = selectedUids.join(",");
-
-    const messages: MessageSummary[] = [];
-    for await (const msg of client.fetch(fetchRange, { uid: true, envelope: true, flags: true }, { uid: true })) {
-      messages.push(this.toSummary(msg));
-    }
-
-    // Sort newest first by date, falling back to UID descending
-    messages.sort((a, b) => {
-      const da = a.date ? new Date(a.date).getTime() : 0;
-      const db = b.date ? new Date(b.date).getTime() : 0;
-      return da !== db ? db - da : b.uid - a.uid;
-    });
-    return messages.slice(0, limit);
+  /** Newest first by date key, ties broken by higher UID first. */
+  private static byDateDesc(a: { key: number; uid: number }, b: { key: number; uid: number }): number {
+    return a.key !== b.key ? b.key - a.key : b.uid - a.uid;
   }
 
   /**
-   * Fetch envelopes for the highest `limit` UIDs in `uids` and return them
-   * sorted by UID descending (arrival order, newest first).
+   * Return `uids` ordered newest first by date. Fetches only UID and
+   * INTERNALDATE, so it stays cheap on large folders (All Mail).
+   */
+  async uidsNewestFirst(client: ImapFlow, uids: number[]): Promise<Array<{ uid: number; key: number }>> {
+    if (uids.length === 0) return [];
+    const rows: Array<{ uid: number; key: number }> = [];
+    for await (const msg of client.fetch(uids.join(","), { uid: true, internalDate: true }, { uid: true })) {
+      rows.push({ uid: msg.uid, key: ImapService.dateKey(msg) });
+    }
+    return rows.sort(ImapService.byDateDesc);
+  }
+
+  /**
+   * One page of `uids`, newest first by date, starting after `cursor`.
    *
-   * Unlike `fetchSortAndLimit` (date-sorted, with a 500-UID candidate cap),
-   * this selects the top `limit` UIDs *before* fetching, so it touches at most
+   * The cursor is the (date key, UID) of the last row of the previous page,
+   * so pages are contiguous in date order and nothing is skipped or repeated
+   * however UIDs relate to dates. (A UID-only cursor — "beforeUid = smallest
+   * UID on the page" — silently lost every older message with a higher UID.)
+   *
+   * Up to INLINE_ENVELOPE_LIMIT candidates are fetched with their envelopes
+   * in one round trip; above that, dates are fetched first and envelopes only
+   * for the page.
+   */
+  private async fetchDatePage(
+    client: ImapFlow,
+    uids: number[],
+    limit: number,
+    cursor?: PageCursor,
+  ): Promise<MessagePage> {
+    const total = uids.length;
+    if (total === 0) return { messages: [], total };
+    const after = (r: { key: number; uid: number }) =>
+      !cursor || r.key < cursor.key || (r.key === cursor.key && r.uid < cursor.uid);
+
+    if (total <= ImapService.INLINE_ENVELOPE_LIMIT) {
+      const rows: Array<{ key: number; uid: number; summary: MessageSummary }> = [];
+      for await (const msg of client.fetch(
+        uids.join(","),
+        { uid: true, envelope: true, flags: true, internalDate: true },
+        { uid: true },
+      )) {
+        rows.push({ key: ImapService.dateKey(msg), uid: msg.uid, summary: this.toSummary(msg) });
+      }
+      const remaining = rows.sort(ImapService.byDateDesc).filter(after);
+      const page = remaining.slice(0, limit);
+      return {
+        messages: page.map((r) => r.summary),
+        total,
+        nextCursor: remaining.length > limit ? encodeCursor(page[page.length - 1]) : undefined,
+      };
+    }
+
+    const remaining = (await this.uidsNewestFirst(client, uids)).filter(after);
+    const page = remaining.slice(0, limit);
+    const byUid = new Map<number, MessageSummary>();
+    if (page.length) {
+      for await (const msg of client.fetch(
+        page.map((r) => r.uid).join(","),
+        { uid: true, envelope: true, flags: true },
+        { uid: true },
+      )) {
+        byUid.set(msg.uid, this.toSummary(msg));
+      }
+    }
+    return {
+      messages: page.map((r) => byUid.get(r.uid)).filter((m): m is MessageSummary => !!m),
+      total,
+      nextCursor: remaining.length > limit ? encodeCursor(page[page.length - 1]) : undefined,
+    };
+  }
+
+  private static readonly INLINE_ENVELOPE_LIMIT = 500;
+
+  /**
+   * Fetch envelopes for the highest `limit` UIDs in `uids` and return them
+   * sorted by UID descending.
+   *
+   * UID order is the order messages were added to this mailbox, which on
+   * Bridge is unrelated to their dates (a sync can add old mail last). This
+   * selects the top `limit` UIDs *before* fetching, so it touches at most
    * `limit` envelopes and the result is a contiguous UID window. That makes
    * `beforeUid` pagination exact — each page is a clean UID range with no
    * skips or duplicates, even in folders where UID order disagrees with date
@@ -572,15 +671,35 @@ export class ImapService {
     folder: string,
     limit: number,
     beforeUid?: number,
-    options?: { includeSnippet?: boolean; sortByUid?: boolean },
+    options?: { includeSnippet?: boolean; sortByUid?: boolean; cursor?: string },
   ): Promise<MessageSummary[]> {
+    return (await this.listMessagePage(folder, limit, beforeUid, options)).messages;
+  }
+
+  /**
+   * List one page of a folder.
+   *
+   * Default: newest first by date, paged with an opaque `cursor` taken from
+   * the previous page's `nextCursor`. `sortByUid`: highest UID first, paged
+   * with `beforeUid` (exact, but UID order is not date order on Bridge).
+   * `beforeUid` also works as a plain "UID < N" filter in date mode.
+   */
+  async listMessagePage(
+    folder: string,
+    limit: number,
+    beforeUid?: number,
+    options?: { includeSnippet?: boolean; sortByUid?: boolean; cursor?: string },
+  ): Promise<MessagePage> {
     validateFolderPath(folder);
+    const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor) : undefined;
     this.log(`[IMAP] Listing messages from ${folder}, limit ${limit}${beforeUid ? `, beforeUid ${beforeUid}` : ""}`);
     const client = this.createClient();
     try {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
+        // No UID is below 1, so there is nothing before it (and "1:0" is not a valid range).
+        if (beforeUid !== undefined && beforeUid <= 1) return { messages: [], total: 0 };
         let result: number[] | false;
         if (beforeUid) {
           result = await client.search({ uid: `1:${beforeUid - 1}` }, { uid: true });
@@ -589,19 +708,21 @@ export class ImapService {
         }
         if (!result || result.length === 0) {
           await this.assertSelectableFolder(folder);
-          return [];
+          return { messages: [], total: 0 };
         }
 
-        // sortByUid: exact, skip-free pagination in UID (arrival) order.
-        // Default: date-sorted "newest first" — convenient, but its beforeUid
-        // pagination is approximate when UID order ≠ date order (see helper docs).
-        const messages = options?.sortByUid
-          ? await this.fetchUidsDescending(client, result, limit)
-          : await this.fetchSortAndLimit(client, result, limit);
-        if (options?.includeSnippet) {
-          await this.attachSnippets(client, messages);
+        let page: MessagePage;
+        if (options?.sortByUid) {
+          const messages = await this.fetchUidsDescending(client, result, limit);
+          const lowest = messages.length ? messages[messages.length - 1].uid : undefined;
+          page = { messages, total: result.length, nextBeforeUid: result.length > limit ? lowest : undefined };
+        } else {
+          page = await this.fetchDatePage(client, result, limit, cursor);
         }
-        return messages;
+        if (options?.includeSnippet) {
+          await this.attachSnippets(client, page.messages);
+        }
+        return page;
       } finally {
         lock.release();
       }
@@ -762,6 +883,66 @@ export class ImapService {
     return q;
   }
 
+  /** Case- and Unicode-normalized text with runs of whitespace collapsed, for subject matching. */
+  private static normalizeForMatch(text: string): string {
+    return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+
+  /**
+   * Above this many candidates, a subject search first narrows server-side by
+   * one ASCII word instead of checking every subject on the client.
+   */
+  private static readonly SUBJECT_CLIENT_FILTER_LIMIT = 5_000;
+
+  /**
+   * Run SearchCriteria as an IMAP SEARCH and return matching UIDs (ascending).
+   *
+   * Every criteria-based path goes through here — search_messages,
+   * count_messages, top_senders and the bulk `match` resolvers — so they all
+   * agree on what matches. That matters most for the bulk paths: a search
+   * that matched *more* than the caller asked for would delete or move it.
+   *
+   * Subjects are matched here, not by the server. Proton Mail Bridge compares
+   * SEARCH SUBJECT against the raw RFC 2047-encoded header, where spaces are
+   * underscores and non-ASCII text is encoded: "retail comeback" never matches
+   * "☕ The retail comeback…" (but "retail_comeback" does), and "☕" or "émoji"
+   * never match at all. So candidates come from the other criteria and are
+   * kept only if their decoded subject contains the query. In very large
+   * candidate sets one plain-ASCII word of the query narrows the set
+   * server-side first; the decoded-subject check still decides.
+   */
+  private async searchByCriteria(client: ImapFlow, criteria: SearchCriteria): Promise<number[]> {
+    const subject = criteria.subject?.trim();
+    const base = this.buildSearchQuery({ ...criteria, subject: undefined });
+    const query: SearchObject = Object.keys(base).length ? base : { all: true };
+    if (!subject) return (await client.search(query, { uid: true })) || [];
+
+    let candidates = (await client.search(query, { uid: true })) || [];
+    if (candidates.length > ImapService.SUBJECT_CLIENT_FILTER_LIMIT) {
+      const token = subject
+        .split(/\s+/)
+        .filter((w) => /^[\x21-\x7e]+$/.test(w))
+        .sort((a, b) => b.length - a.length)[0];
+      if (!token) {
+        throw new Error(
+          `This folder has more than ${ImapService.SUBJECT_CLIENT_FILTER_LIMIT} messages to check, and the subject "${subject}" has no plain-ASCII word to narrow them down on the server. Add another filter (from, since, before) or include an ASCII word from the subject.`,
+        );
+      }
+      candidates = (await client.search({ ...base, subject: token }, { uid: true })) || [];
+    }
+    if (candidates.length === 0) return [];
+
+    const needle = ImapService.normalizeForMatch(subject);
+    const matched: number[] = [];
+    for await (const msg of client.fetch(candidates.join(","), { uid: true, envelope: true }, { uid: true })) {
+      if (ImapService.normalizeForMatch(msg.envelope?.subject ?? "").includes(needle)) matched.push(msg.uid);
+    }
+    return matched.sort((a, b) => a - b);
+  }
+
+  /** Attachment filters are applied to at most this many candidates, newest first by date. */
+  private static readonly ATTACHMENT_SCAN_LIMIT = 500;
+
   /**
    * Search messages in a folder by criteria.
    */
@@ -769,95 +950,111 @@ export class ImapService {
     folder: string,
     criteria: SearchCriteria,
     limit: number,
-    options?: { includeSnippet?: boolean },
+    options?: { includeSnippet?: boolean; cursor?: string },
   ): Promise<MessageSummary[]> {
+    return (await this.searchMessagePage(folder, criteria, limit, options)).messages;
+  }
+
+  /**
+   * One page of search results, newest first by date; page on with
+   * `nextCursor`, as for listMessagePage.
+   *
+   * Attachment filters need each candidate's MIME structure, so they are
+   * checked on the newest ATTACHMENT_SCAN_LIMIT candidates by date and the
+   * page reports `scanLimited` when older candidates went unchecked.
+   */
+  async searchMessagePage(
+    folder: string,
+    criteria: SearchCriteria,
+    limit: number,
+    options?: { includeSnippet?: boolean; cursor?: string },
+  ): Promise<MessagePage & { scanLimited?: boolean }> {
     validateFolderPath(folder);
+    const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor) : undefined;
     this.log(`[IMAP] Searching in ${folder}`);
     const client = this.createClient();
     try {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
-        // hasAttachment, attachmentName, and attachmentType all require a
-        // bodyStructure post-filter. Coalesce them into one predicate so the
-        // SEARCH+FETCH+filter pipeline runs once.
-        const needsAttachmentScan = Boolean(
-          criteria.hasAttachment || criteria.attachmentName || criteria.attachmentType,
-        );
-        const query: SearchObject = this.buildSearchQuery({
+        const attachmentFilter =
+          criteria.hasAttachment !== undefined || criteria.attachmentName || criteria.attachmentType;
+        const result = await this.searchByCriteria(client, {
           ...criteria,
-          // None of the attachment predicates are native IMAP — drop them from the SEARCH.
+          // Not native IMAP; applied below from each message's MIME structure.
           hasAttachment: undefined,
           attachmentName: undefined,
           attachmentType: undefined,
-          // Apply a 5 KB size floor when filtering by attachment; it's a heuristic
-          // that drops messages too small to plausibly carry one. Previously
-          // 25 KB, which filtered out legitimate small attachments (text/JSON/
-          // tiny images) — particularly in Sent, where Proton stores
-          // compact copies that fit under the earlier threshold. The 500-
-          // candidate cap downstream still bounds worst-case bodyStructure fetch.
-          larger: needsAttachmentScan && criteria.larger === undefined ? 5_000 : criteria.larger,
         });
-
-        const result = await client.search(query, { uid: true });
-        if (!result || result.length === 0) {
+        if (result.length === 0) {
           await this.assertSelectableFolder(folder);
-          return [];
+          return { messages: [], total: 0 };
         }
 
-        if (needsAttachmentScan) {
+        let uids = result;
+        let scanLimited = false;
+        if (attachmentFilter) {
+          let candidates = result;
+          if (result.length > ImapService.ATTACHMENT_SCAN_LIMIT) {
+            candidates = (await this.uidsNewestFirst(client, result))
+              .slice(0, ImapService.ATTACHMENT_SCAN_LIMIT)
+              .map((r) => r.uid);
+            scanLimited = true;
+          }
           const nameNeedle = criteria.attachmentName?.toLowerCase();
           const typeNeedle = criteria.attachmentType?.toLowerCase();
-          // For attachment filters, do a single combined fetch (envelope + flags + bodyStructure)
-          // so we can post-filter without a second round trip. Cap candidates at 500.
-          const candidates = result.length <= 500 ? result : result.slice(-500);
-          const summaries: MessageSummary[] = [];
-          const matched = new Set<number>();
+          const matched: number[] = [];
           for await (const msg of client.fetch(
             candidates.join(","),
-            { uid: true, envelope: true, flags: true, bodyStructure: true },
+            { uid: true, bodyStructure: true },
             { uid: true },
           )) {
-            summaries.push(this.toSummary(msg));
-            if (!msg.bodyStructure) continue;
-            // strict: true → only Content-Disposition: attachment parts count,
-            // not inline-rendered images. Newsletters with banner images would
-            // otherwise be reported as "has attachments" in the user-intuitive
-            // sense.
-            const attachments = ImapService.extractAttachments(msg.bodyStructure as MessageStructureObject, {
-              strict: true,
-            });
-            if (attachments.length === 0) continue;
-            const passes = attachments.some(
-              (a) =>
-                (!nameNeedle || a.filename.toLowerCase().includes(nameNeedle)) &&
-                (!typeNeedle || a.contentType.toLowerCase().startsWith(typeNeedle)),
-            );
-            if (passes) matched.add(msg.uid);
+            const parts = msg.bodyStructure
+              ? ImapService.extractAttachments(msg.bodyStructure as MessageStructureObject)
+              : [];
+            if (ImapService.matchesAttachmentFilter(parts, criteria.hasAttachment, nameNeedle, typeNeedle)) {
+              matched.push(msg.uid);
+            }
           }
-          summaries.sort((a, b) => {
-            const da = a.date ? new Date(a.date).getTime() : 0;
-            const db = b.date ? new Date(b.date).getTime() : 0;
-            return da !== db ? db - da : b.uid - a.uid;
-          });
-          const filtered = summaries.filter((m) => matched.has(m.uid)).slice(0, limit);
-          if (options?.includeSnippet) {
-            await this.attachSnippets(client, filtered);
-          }
-          return filtered;
+          uids = matched.sort((a, b) => a - b);
+          if (uids.length === 0) return { messages: [], total: 0, scanLimited };
         }
 
-        const messages = await this.fetchSortAndLimit(client, result, limit);
+        const page = await this.fetchDatePage(client, uids, limit, cursor);
         if (options?.includeSnippet) {
-          await this.attachSnippets(client, messages);
+          await this.attachSnippets(client, page.messages);
         }
-        return messages;
+        return { ...page, scanLimited };
       } finally {
         lock.release();
       }
     } finally {
       await client.logout().catch(() => {});
     }
+  }
+
+  /**
+   * The attachment filters, over the same parts read_message and
+   * list_attachments show:
+   *  - hasAttachment counts real attachments only, not inline parts (a
+   *    newsletter's logo and banner images don't make it "have attachments");
+   *    `false` selects messages without one.
+   *  - attachmentName / attachmentType match any part, inline included, so a
+   *    file shown in read_message can always be found by its name or type.
+   */
+  private static matchesAttachmentFilter(
+    parts: AttachmentMeta[],
+    hasAttachment: boolean | undefined,
+    nameNeedle: string | undefined,
+    typeNeedle: string | undefined,
+  ): boolean {
+    if (hasAttachment !== undefined && parts.some((p) => !p.inline) !== hasAttachment) return false;
+    if (!nameNeedle && !typeNeedle) return true;
+    return parts.some(
+      (p) =>
+        (!nameNeedle || p.filename.toLowerCase().includes(nameNeedle)) &&
+        (!typeNeedle || p.contentType.toLowerCase().startsWith(typeNeedle)),
+    );
   }
 
   /**
@@ -878,9 +1075,7 @@ export class ImapService {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
-        const query = this.buildSearchQuery(criteria);
-        const result = await client.search(query, { uid: true });
-        return result || [];
+        return await this.searchByCriteria(client, criteria);
       } finally {
         lock.release();
       }
@@ -911,20 +1106,6 @@ export class ImapService {
   }
 
   /**
-   * Walk a message body structure and collect attachment-like parts.
-   *
-   * Two modes:
-   *  - `strict: false` (default) — treats both `Content-Disposition: attachment`
-   *    and non-text `inline` parts (typically inline images) as attachments.
-   *    Used by `list_attachments` / `download_attachment` / `read_message`
-   *    so callers can still extract inline images embedded in HTML newsletters.
-   *  - `strict: true` — only emits parts with `Content-Disposition: attachment`.
-   *    Used by `searchMessages`'s `hasAttachment` post-filter so newsletters
-   *    with inline banners aren't reported as carrying "attachments" in the
-   *    user-intuitive sense (without it, inbox newsletters with banner images
-   *    are falsely flagged as attachment-bearing).
-   */
-  /**
    * Estimate the decoded (real file) size from the IMAP-reported encoded octet
    * count. IMAP reports the size of the part *as encoded*. For base64 that's
    * inflated: standard MIME wraps base64 at 76 chars + CRLF (78 chars/line) and
@@ -949,31 +1130,45 @@ export class ImapService {
     return encodedSize;
   }
 
-  private static extractAttachments(
-    structure: MessageStructureObject,
-    options: { strict?: boolean } = {},
-  ): AttachmentMeta[] {
+  /**
+   * Collect a message's file parts: everything read_message and
+   * list_attachments show, and what the search filters match against.
+   *
+   * A leaf part counts when it is marked `attachment`, or carries a filename
+   * (Content-Disposition filename or Content-Type name) and isn't the text
+   * body, or is a non-text `inline` part such as an embedded image. Embedded
+   * parts are flagged `inline` so callers can tell a logo in the body from a
+   * file someone attached.
+   */
+  private static extractAttachments(structure: MessageStructureObject): AttachmentMeta[] {
     const attachments: AttachmentMeta[] = [];
-    const strict = options.strict ?? false;
+    const type = (structure.type || "").toLowerCase();
+    const filename = structure.dispositionParameters?.filename || structure.parameters?.name;
+    const isLeaf = !structure.childNodes?.length && !type.startsWith("multipart/");
+    const isBodyText = (type === "text/plain" || type === "text/html") && !filename;
+    const counts =
+      isLeaf &&
+      (structure.disposition === "attachment" ||
+        (!!filename && !isBodyText) ||
+        (structure.disposition === "inline" && !!type && !type.startsWith("text/")));
 
-    const isAttached =
-      structure.disposition === "attachment" ||
-      (!strict && structure.disposition === "inline" && structure.type && !structure.type.startsWith("text/"));
-
-    if (isAttached) {
+    if (counts) {
       const encodedSize = structure.size || 0;
       attachments.push({
         partNumber: structure.part || "",
-        filename: structure.dispositionParameters?.filename || structure.parameters?.name || "unnamed",
+        filename: filename || "unnamed",
         contentType: structure.type || "application/octet-stream",
         size: ImapService.decodedSizeEstimate(encodedSize, structure.encoding),
         encodedSize,
+        // Embedded in the body: marked inline, or unmarked and nameless. An
+        // unmarked part with a filename is a file someone attached.
+        inline: structure.disposition === "inline" || (!structure.disposition && !filename),
       });
     }
 
     if (structure.childNodes) {
       for (const child of structure.childNodes) {
-        attachments.push(...ImapService.extractAttachments(child, options));
+        attachments.push(...ImapService.extractAttachments(child));
       }
     }
 
@@ -2332,9 +2527,8 @@ export class ImapService {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
-        const query = this.buildSearchQuery({ ...criteria, hasAttachment: undefined });
-        const result = await client.search(query, { uid: true });
-        const count = result ? result.length : 0;
+        const result = await this.searchByCriteria(client, { ...criteria, hasAttachment: undefined });
+        const count = result.length;
         if (count === 0) await this.assertSelectableFolder(folder);
         return count;
       } finally {
@@ -2369,7 +2563,10 @@ export class ImapService {
         const allUids = (await client.search({ all: true }, { uid: true })) || [];
         if (allUids.length === 0) await this.assertSelectableFolder(folder);
         const truncated = allUids.length > scanLimit;
-        const scanUids = allUids.slice(-scanLimit); // highest UIDs (most recent)
+        // Newest by date, not highest UID: on Bridge the two are unrelated.
+        const scanUids = truncated
+          ? (await this.uidsNewestFirst(client, allUids)).slice(0, scanLimit).map((r) => r.uid)
+          : allUids;
 
         let oldest: Date | undefined;
         let newest: Date | undefined;
@@ -2457,10 +2654,12 @@ export class ImapService {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
-        const query = this.buildSearchQuery({ ...criteria, hasAttachment: undefined });
-        const allUids = (await client.search(query, { uid: true })) || [];
+        const allUids = await this.searchByCriteria(client, { ...criteria, hasAttachment: undefined });
         const truncated = allUids.length > scanLimit;
-        const scanUids = allUids.slice(-scanLimit);
+        // Newest by date, not highest UID: on Bridge the two are unrelated.
+        const scanUids = truncated
+          ? (await this.uidsNewestFirst(client, allUids)).slice(0, scanLimit).map((r) => r.uid)
+          : allUids;
 
         // Track display-name frequency per address; the label uses the most
         // frequent name (pickDominantName) so a single spoofed `From` name can't
