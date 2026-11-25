@@ -5,26 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - planned as 1.1.0
+## [2.0.0] - Unreleased
+
+A major release: sending moves to Proton Mail Bridge by default, and a hands-on QA audit (2026-11-25) drove fixes across paging, search, threads, folders, labels and drafts. **Upgrading: see [MIGRATION.md](MIGRATION.md), or run `npx -y proton-mail-mcp@2 migrate`.**
 
 ### Breaking changes
 
-- **The SMTP default is now Proton Mail Bridge, `127.0.0.1:1025` with STARTTLS**, matching IMAP, which already defaulted to Bridge. Previously SMTP defaulted to `smtp.protonmail.ch:587`, Proton's SMTP submission service, which needs an SMTP token rather than the Bridge password; anyone running Bridge (required for every read tool) had to override it. Configs that set `PROTONMAIL_HOST` are unaffected. To keep using the submission service, set `PROTONMAIL_HOST=smtp.protonmail.ch` and `PROTONMAIL_PORT=587`. While `PROTONMAIL_HOST` is unset, the server says so at startup and in `check_connection`.
+- **SMTP defaults to Proton Mail Bridge, `127.0.0.1:1025` with STARTTLS**, matching IMAP. 1.x defaulted to `smtp.protonmail.ch:587` (Proton's SMTP submission service, which takes an SMTP token, not the Bridge password). Configs that set `PROTONMAIL_HOST` are unaffected; `migrate --write` pins the old default for those that didn't. While `PROTONMAIL_HOST` is unset, the server says so at startup and in `check_connection`.
+- **Credentials go only over TLS.** On a non-SSL port the server requires STARTTLS before logging in, so a program squatting on Bridge's port (Mailpit and MailHog default to 1025) is refused instead of receiving the password.
+- **Permanent deletes need `confirm: true`** in `delete_message` and `delete_thread`, as `bulk_delete` already did.
+- **`list_messages` pages with `cursor`** in date order. Bridge's UIDs aren't in date order, so the 1.x "smallest UID on the page" cursor skipped messages. `beforeUid` is now a UID filter, and the paging key only with `sortByUid`.
+- **Moves into `Labels/…` or into the message's own folder are refused** (Bridge only added the label, or gave the message a new UID, while the tool reported a move).
+- **`\Recent` and `\Deleted` are refused as flags**; near misses (`Seen`, `\seen`) get "Did you mean `\Seen`?".
+- **`hasAttachment` counts attached files, not images embedded in the body**, and no longer skips messages under 5 KB; `attachmentName` / `attachmentType` match embedded images too. `forward_email` leaves embedded images out unless listed in `attachmentParts`.
+- **`create_folder("Receipts")` creates `Folders/Receipts`**; label tools accept `Work` as well as `Labels/Work`.
+- **`save_draft` refuses to replace an unrelated draft** unless `replaceUnrelated: true`.
+- **Output formats**: IMAP refusals carry the server's reason instead of "Command failed"; bulk dry runs list one message per line; list headers read "Showing N of M messages"; mail the account sent shows `To:`; `\Recent` is hidden.
 
 ### Added
 
-- **MCP Bundle (`.mcpb`)** for one-click install in Claude Desktop, with a settings form for the address, Bridge password or password command, ports and safety switches. Build it with `npm run mcpb:pack`.
-- **`check_connection` tool and `proton-mail-mcp doctor` CLI.** Both check each port, protocol, TLS mode and login, scan Bridge's usual ports when one fails, and print the setting to change. `doctor --print-config` prints a paste-ready client config with the password redacted.
-- **`PROTONMAIL_PASSWORD_FILE` and `PROTONMAIL_PASSWORD_COMMAND`**, alternatives to `PROTONMAIL_PASSWORD` that keep the secret out of client configs (e.g. a macOS Keychain lookup). Exactly one of the three may be set.
+- **`send_draft`** sends a saved draft (Bcc stripped from the headers, fresh Message-ID) and removes it from Drafts; **`saveAsDraft`** on `reply_email`, `reply_all_email` and `forward_email` saves for review instead of sending. Drafts now keep their Bcc.
+- **Attachments by path** from a folder the user allows with `ALLOW_FILE_ATTACH_DIR`; `save_draft` takes attachments.
+- **`read_message` `showLabels`**; unread messages say how to mark them read.
+- **`delete_folder` `dryRun` and `moveContentsTo`**; counts include nested folders.
+- **Forgiving names**: folders resolve `sent`, `spam`, other case and `Work` → `Folders/Work`, with "did you mean" suggestions.
+- **Recipient lists** accept `Name <addr>`, `"Doe, Jane" <addr>` and `;` separators, and errors name the bad entry. The account's plus-addresses count as the account.
+- **`proton-mail-mcp migrate`** reports what 2.0 changes in each MCP client config; `--write` pins the 1.x SMTP default.
+- **MCP Bundle (`.mcpb`)** for one-click install in Claude Desktop, with a settings form. Build it with `npm run mcpb:pack`.
+- **`check_connection` tool and `proton-mail-mcp doctor` CLI**: check each port, protocol, TLS mode and login, scan Bridge's usual ports, and print the setting to change; `doctor --print-config` prints a paste-ready config.
+- **`PROTONMAIL_PASSWORD_FILE` and `PROTONMAIL_PASSWORD_COMMAND`**, to keep the password out of client configs.
 - **Serves the 2026-07-28 MCP protocol revision** alongside the 2025 revisions.
-- Server instructions sent at initialization, tool titles, and an explicit `openWorldHint` on every tool.
+- Server instructions sent at initialization (Proton's message model, labels vs folders, Bridge's propagation delay), tool titles, and `openWorldHint` on every tool.
 
 ### Fixed
 
-- **IMAP over STARTTLS rejected Bridge's certificate** ("Host: localhost. is not cert's CN: 127.0.0.1"). The certificate is now verified against the configured IP, and for loopback hosts against the system certificate store, where Bridge installs it on macOS. `NODE_TLS_REJECT_UNAUTHORIZED=0` is no longer needed; remove it.
-- A mail server that accepted the login and then stopped responding could hold a tool call for 5 minutes and then crash the server. Connect and greeting now time out after 10 s on loopback (30 s remote), an idle IMAP connection after 120 s, and late connection errors are logged instead of crashing.
-- Connection errors now name the service, host and port and say what to change; a rejected Bridge login says so instead of "Command failed".
-- The server opens its MCP channel before verifying SMTP, so a slow mail server no longer delays the handshake.
+- **IMAP over STARTTLS rejected Bridge's certificate** ("Host: localhost. is not cert's CN: 127.0.0.1"). It is now verified against the configured IP and, on loopback, the system certificate store. `NODE_TLS_REJECT_UNAUTHORIZED=0` is no longer needed, and the server warns while it is set.
+- **Subject search** matches the decoded subject: Bridge compares against the encoded header, so multi-word, emoji and accented subjects never matched. The same check guards the bulk `match` paths.
+- **Threads** keep every mailbox copy of each message with its UID, prefer the real folder over Starred, and say which other copies (e.g. a self-sent message's Sent copy) an action also affects. `move_message` and `delete_message` say so too.
+- `create_label` reports an existing label's real spelling; a nested label rename is refused before Bridge leaves a stray parent; `mark_all_read` and a lingering namespace container report "namespace container"; renaming onto a taken name names it.
+- Sent-copy verification reads the newest Sent messages when Bridge's search index lags.
+- A server that logged in and then stopped answering could hold a tool call for 5 minutes and then crash the server. Connect and greeting now time out after 10 s on loopback (30 s remote), an idle IMAP connection after 120 s, and late errors are logged.
+- Connection errors name the service, host and port and say what to change.
+- The server opens its MCP channel before verifying SMTP.
+- Dry runs list Bcc addresses consistently, say SMTP wasn't checked, and report validation errors as "Dry run stopped"; an empty bulk `match` gets its own error.
+- Quote and forward headers use mail-style dates; one separator on HTML forwards; no blank lines from newsletter layouts; no empty `<img />` after sanitizing; `addr <addr>` printed once.
 - `delete_folder` is annotated `destructiveHint: true`.
 
 ### Changed

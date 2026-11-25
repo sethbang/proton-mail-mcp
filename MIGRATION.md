@@ -1,0 +1,105 @@
+# Migrating from 1.x to 2.0
+
+2.0 changes some defaults and tool behaviour. Most setups need one setting checked, or nothing. This guide is in two parts:
+
+- [For people running the server](#for-people-running-the-server): your client config.
+- [For agents and prompt authors](#for-agents-and-prompt-authors): tool calls that now behave differently.
+
+## For people running the server
+
+### The 30-second check
+
+Run this. It reads your MCP client configs (Claude Desktop, Claude Code, Cursor, Windsurf, VS Code project files), finds the proton-mail-mcp entries, and says what 2.0 changes for each. It prints setting names only, never passwords, and changes nothing:
+
+```sh
+npx -y proton-mail-mcp@2 migrate
+```
+
+From a source checkout: `node build/index.js migrate`. For a config file somewhere else: `migrate --config /path/to/config.json`.
+
+Then answer the questions below.
+
+### 1. Did you set `PROTONMAIL_HOST`?
+
+| Your config | What happens in 2.0 | What to do |
+|---|---|---|
+| `PROTONMAIL_HOST` is set (e.g. `127.0.0.1` for Bridge) | Nothing changes. | Nothing. |
+| `PROTONMAIL_HOST` is **not** set | 1.x sent mail through `smtp.protonmail.ch:587` with an SMTP token. 2.0 sends through Proton Mail Bridge at `127.0.0.1:1025`, using the Bridge password. | Keep the 1.x behaviour: run `migrate --write`, which adds `PROTONMAIL_HOST=smtp.protonmail.ch` and `PROTONMAIL_PORT=587`. Or switch to Bridge: set `PROTONMAIL_HOST=127.0.0.1` and the SMTP port and password shown in Bridge. |
+
+`migrate --write` backs each file up first, to `<file>.pre-2.0.0-backup`. Close the client before running it, and restart it afterwards.
+
+While `PROTONMAIL_HOST` is unset, the server says so at startup and in `check_connection`.
+
+### 2. Do you have `NODE_TLS_REJECT_UNAUTHORIZED=0`?
+
+1.x needed it for IMAP: Bridge's certificate was checked against the wrong name and always rejected. 2.0 checks it properly, and it trusts the system certificate store for Bridge on `127.0.0.1`, where Bridge installs its certificate on macOS. The variable turns off certificate checks for every connection the server makes, so remove it:
+
+1. Delete `NODE_TLS_REJECT_UNAUTHORIZED` from the server's `env`.
+2. Restart the client and run `check_connection`. Expect `login accepted` for IMAP and SMTP.
+3. If the certificate is rejected (common on Linux), export it from Bridge (Settings → Advanced → Export TLS certificates) and set `NODE_EXTRA_CA_CERTS` to the exported certificate file in the server's `env`. Use `127.0.0.1` as the host, not `localhost`.
+
+`migrate` points out this variable but doesn't remove it, because whether you can remove it depends on step 3.
+
+### 3. Is anything else listening on Bridge's ports?
+
+Without SSL, 2.0 sends credentials only after upgrading the connection with STARTTLS. A program that doesn't offer STARTTLS on that port, such as a local mail catcher (Mailpit and MailHog both default to 1025), now gets refused instead of receiving your password. If `check_connection` reports something other than Bridge on a port, it suggests the port Bridge is actually on.
+
+### 4. Not ready to move?
+
+Pin 1.x in the client config: replace `"proton-mail-mcp"` with `"proton-mail-mcp@1"` in `args`. `npx -y proton-mail-mcp` with no version moves to 2.0 on its own.
+
+### New in 2.0 that you might want
+
+- **One-click install**: an MCP Bundle (`.mcpb`) for Claude Desktop, with a settings form. See the README.
+- **`check_connection`** and **`proton-mail-mcp doctor`**: say which port, TLS setting or password is wrong.
+- **`PROTONMAIL_PASSWORD_COMMAND` / `PROTONMAIL_PASSWORD_FILE`**: keep the Bridge password in the Keychain or a file instead of every client config.
+- **`ALLOW_FILE_ATTACH_DIR`**: let send_email and save_draft attach files from a folder you choose.
+
+## For agents and prompt authors
+
+Every tool still exists under the same name, and existing arguments keep their names. What changed is behaviour: some calls are now refused with an error that says what to do instead, some results are worded differently, and there are new arguments.
+
+### Calls that now fail, or do something different
+
+| 1.x call | 2.0 behaviour | Do this instead |
+|---|---|---|
+| `delete_message` / `delete_thread` with `permanent: true` | Refused without confirmation. | Add `confirm: true` (after checking with the user). `bulk_delete` already required it. |
+| `list_messages` paging with `beforeUid` = smallest UID on the page | That skipped messages: Bridge's UID order isn't date order. `beforeUid` is now only a "UID below N" filter, or the paging key with `sortByUid: true`. | Pass the `cursor` value the previous page ended with. `search_messages` pages the same way. |
+| `move_message` / `bulk_move` / `move_thread` into `Labels/…` | Refused (Bridge only added the label, and the tool reported a move). | `update_message_labels` / `bulk_update_labels`. |
+| `move_message` / `bulk_move` into the folder the message is already in | Refused (Bridge gave it a new UID). | Nothing to do. |
+| Flags `\Recent` or `\Deleted` | Refused. `\Recent` is server-managed; `\Deleted` doesn't delete on Proton. | `\Seen` for read state; `delete_message` to delete. |
+| A flag without its backslash (`Seen`) or in another case (`\seen`) | Refused with "Did you mean `\Seen`?" (it was stored as a keyword Bridge drops). | Use the exact system flag. |
+| `create_folder("Receipts")` | Creates `Folders/Receipts` (it used to fail). | Nothing, or pass the full path. |
+| `save_draft` with `replaceDraftUid` of an unrelated draft | Refused when the subject differs and no recipient is shared. | Check the UID, or add `replaceUnrelated: true`. |
+| `search_messages` with `hasAttachment: true` | Counts attached files only; images embedded in the body no longer count. No longer skips messages under 5 KB. `hasAttachment: false` now works. | Use `attachmentName` / `attachmentType` to find embedded images; they match those too. |
+| `forward_email` with attachments | Forwards attached files but not images embedded in the original body. | List them with `attachmentParts` to include them. |
+| `search_messages` with `subject` | Matches the decoded subject, so emoji, accents and multi-word phrases now match. | Nothing to do. |
+| A bulk tool with `match: {}` | Refused: an empty match selects the whole folder. | Give at least one criterion. |
+| `send_email` etc. with `Name <addr>`, `"Doe, Jane" <addr>` or `;`-separated lists | Accepted (it used to be refused). | Nothing to do. |
+| Anything that matched the text `Command failed` | IMAP refusals now carry the server's reason ("the mail server refused the request: …"). | Match on the reason, or on `isError`. |
+| Anything that parsed `[Dry-run]` bulk output for `UIDs (up to 50):` | Bulk dry runs list one message per line: `UID n \| date \| From/To \| subject`. | Parse the rows. |
+| Anything that parsed `N messages in FOLDER:` or `N messages found:` | Now `Showing N of M messages in FOLDER:` when there are more pages, and `1 message` in the singular. Mail sent by the account shows `To:` instead of `From:`. `\Recent` isn't listed. | Parse the rows, not the header line. |
+
+### Names are more forgiving
+
+Folder arguments resolve `sent`, `spam`, `archive`, `all mail`, other case (`folders/work`) and bare names (`Work` → `Folders/Work`). A miss suggests the closest names. Label arguments take `Work` or `Labels/Work` in any case. Exact names work as before and cost nothing extra.
+
+### New arguments and tools
+
+| Tool | New | What it does |
+|---|---|---|
+| `check_connection` | new tool | Diagnose the IMAP/SMTP connection and say which setting to change. |
+| `send_draft` | new tool | Send a draft from Drafts to its To/Cc/Bcc, then remove it. |
+| `reply_email`, `reply_all_email`, `forward_email` | `saveAsDraft` | Save to Drafts for review instead of sending. |
+| `send_email`, `save_draft` | attachment `path` | Attach a file from `ALLOW_FILE_ATTACH_DIR` instead of passing base64. `save_draft` takes attachments now. |
+| `list_messages`, `search_messages` | `cursor` | Page in date order. Results also report the total. |
+| `read_message` | `showLabels` | List the labels the message carries. Unread mail says how to mark it read. |
+| `delete_folder` | `dryRun`, `moveContentsTo` | Preview the nested folders and counts; move the mail elsewhere before deleting. |
+| `delete_message`, `delete_thread` | `confirm` | Required with `permanent: true`. |
+| `save_draft` | `replaceUnrelated` | Replace a draft that looks unrelated. |
+
+### Results now say more
+
+- Moving or deleting one copy of a message you sent yourself (it's in both INBOX and Sent) says the other copy changed too. Thread results list every affected copy.
+- Thread previews list each message's folder, UID, date and subject. Dry runs of send tools list Bcc addresses and say SMTP wasn't checked.
+- The server sends instructions when it connects. They cover per-folder UIDs, labels vs folders, Bridge's up-to-a-minute propagation delay, dry runs and drafts.

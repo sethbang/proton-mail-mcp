@@ -6,7 +6,9 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that gives AI assistants full access to your Proton Mail account -- send, read, search, and organize email over SMTP and IMAP.
 
-> ⚠️ **Unofficial — not affiliated with Proton.** This is an independent, community-built project. It is **not** developed, endorsed, sponsored, or supported by Proton AG. "Proton", "Proton Mail", and "Proton Mail Bridge" are trademarks of Proton AG, used here only to describe interoperability. It talks to Proton Mail over the standard SMTP submission endpoint and the locally-run Proton Mail Bridge; no Proton private API is used. Use at your own risk.
+> ⚠️ **Unofficial — not affiliated with Proton.** This is an independent, community-built project. It is **not** developed, endorsed, sponsored, or supported by Proton AG. "Proton", "Proton Mail", and "Proton Mail Bridge" are trademarks of Proton AG, used here only to describe interoperability. It talks to Proton Mail through the locally-run Proton Mail Bridge (or, for sending, optionally Proton's standard SMTP submission endpoint); no Proton private API is used. Use at your own risk.
+
+> **Upgrading from 1.x?** 2.0 sends mail through Bridge by default and changes a few tool behaviours. Run `npx -y proton-mail-mcp@2 migrate` to see what affects your configs, and read [MIGRATION.md](MIGRATION.md).
 
 ## Demo
 
@@ -14,10 +16,11 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that gi
 
 ## Features
 
-- **Send, reply, and forward** email via Proton Mail SMTP with threading headers; dedicated `reply_all_email` tool
-- **Markdown bodies** -- pass `markdownBody` to `send_email` / `reply_email` / `reply_all_email` / `forward_email`; rendered to HTML with a plain-text fallback
+- **Send, reply, and forward** email through Bridge with threading headers; dedicated `reply_all_email` tool; recipients as `a@x`, `Name <a@x>` or `"Doe, Jane" <a@x>`, separated by commas or semicolons
+- **Drafts** -- `save_draft`, `saveAsDraft` on replies and forwards for review, and `send_draft` to send one later
+- **Markdown bodies** -- pass `markdownBody` to `send_email` / `reply_email` / `reply_all_email` / `forward_email`; rendered to HTML
 - **Read email** via IMAP through [Proton Mail Bridge](https://proton.me/mail/bridge)
-- **Attachments** -- send files (base64), download to memory or to disk (`saveTo` + `ALLOW_FILE_DOWNLOAD_DIR`), forward a subset by part number
+- **Attachments** -- send files as base64 or by path from a folder you allow (`ALLOW_FILE_ATTACH_DIR`), download to memory or to disk (`saveTo` + `ALLOW_FILE_DOWNLOAD_DIR`), forward a subset by part number
 - **Search** messages by sender, recipient, subject, body, date, flags, size, List-ID, attachment presence, attachment name (substring), and attachment MIME type
 - **Organize** -- move, delete, and flag/unflag messages individually or in bulk; bulk-update labels too
 - **Bulk operations** -- `bulk_move`, `bulk_delete`, `bulk_update_flags`, `bulk_update_labels` with `dryRun` preview and XOR uid/match input
@@ -26,7 +29,8 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that gi
 - **Aggregations** -- `count_messages`, `folder_stats`, `top_senders` (with `excludeSelf` + per-row direction) for inbox analytics
 - **Thread mutations** -- `move_thread`, `delete_thread`, `flag_thread` with optional cross-folder walk; `get_thread` dedupes by Message-ID across mailbox copies
 - **Snippets** -- optional `includeSnippet` on `list_messages` and `search_messages` for at-a-glance previews
-- **List folders** with message and unread counts
+- **List folders** with message and unread counts; folder names resolve forgivingly (`sent`, `Work` for `Folders/Work`) with "did you mean" suggestions
+- **Diagnostics** -- `check_connection` / `proton-mail-mcp doctor` say which port, TLS setting or password is wrong
 - **Honest accounting** -- post-STORE FETCH verify on flags/labels surfaces silently-dropped operations as `notApplied`; sent-copy lookup retries SEARCH to defeat Proton's index lag; Reply-To rewrites are surfaced in the send response
 - **Safety first** -- delete moves to Trash by default (via special-use resolver), read-only mode via `READONLY=true`, `dryRun` on all bulk ops, MCP tool annotations for client-side confirmation prompts, path-traversal defense on filesystem-touching tools
 - **Security hardened** -- input validation, credential sanitization, rate limiting, attachment size limits
@@ -62,14 +66,14 @@ Add the following to your client's MCP server configuration (Claude Desktop, Cla
       "args": ["-y", "proton-mail-mcp"],
       "env": {
         "PROTONMAIL_USERNAME": "your-email@protonmail.com",
-        "PROTONMAIL_PASSWORD": "your-smtp-password"
+        "PROTONMAIL_PASSWORD": "your-bridge-password"
       }
     }
   }
 }
 ```
 
-That's it — `npx` will download and run the server automatically. See [Configuration](#configuration) for all available environment variables.
+That's it — `npx` will download and run the server automatically. It connects to Bridge on its default ports (IMAP 1143, SMTP 1025, both STARTTLS). If Bridge shows other ports or SSL in its mailbox details, add `IMAP_PORT` / `PROTONMAIL_PORT` (and `IMAP_SECURE` / `PROTONMAIL_SECURE`); `proton-mail-mcp doctor --print-config` works them out for you. See [Configuration](#configuration) for all available environment variables.
 
 ### Install from source
 
@@ -92,7 +96,7 @@ Then use this MCP config instead:
       "args": ["/absolute/path/to/proton-mail-mcp/build/index.js"],
       "env": {
         "PROTONMAIL_USERNAME": "your-email@protonmail.com",
-        "PROTONMAIL_PASSWORD": "your-smtp-password"
+        "PROTONMAIL_PASSWORD": "your-bridge-password"
       }
     }
   }
@@ -119,18 +123,18 @@ Send an email using Proton Mail SMTP.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `to` | Yes | Recipient address(es), comma-separated |
+| `to` | Yes | Recipient address(es): `a@x.com`, `Name <a@x.com>` or `"Doe, Jane" <a@x.com>`, separated by commas or semicolons. Errors name any entry that isn't an address |
 | `subject` | Yes | Subject line |
 | `body` | Conditional | Plain text or HTML content. Required unless `markdownBody` is provided |
 | `isHtml` | No | Whether `body` is HTML (default: `false`) |
-| `markdownBody` | No | Markdown source — rendered to HTML before sending. Mutually exclusive with `body`/`isHtml` |
+| `markdownBody` | No | Markdown source — rendered to HTML before sending. Mutually exclusive with `body`/`isHtml`. Proton stores only the HTML, so the message reads back as HTML |
 | `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true` as of v1.0.0**. Pass `false` to preserve full-fidelity HTML. No-op on plain-text |
-| `cc` | No | CC recipient(s), comma-separated |
-| `bcc` | No | BCC recipient(s), comma-separated (count in response dedupes against To/CC) |
-| `replyTo` | No | Reply-To address (Proton SMTP may rewrite values that don't match an authenticated identity; rewrites are surfaced in the response) |
+| `cc` | No | CC recipient(s), same formats as `to` |
+| `bcc` | No | BCC recipient(s), same formats as `to` |
+| `replyTo` | No | Reply-To address. Only addresses of this Proton account survive; Proton rewrites others, reported as `[reply-to:rewritten]` |
 | `fromName` | No | Display name for the From field. Rejects values containing `@` by default (display-name-as-address spoofing defense — see warning above). Pass `allowAddressLikeFromName: true` to override for legitimate cases (product names with `@`) |
 | `allowAddressLikeFromName` | No | Opt-in escape valve for `fromName` containing `@`. Default `false` |
-| `attachments` | No | Array of `{filename, content, contentType}`. `content` is validated as base64 at the Zod boundary (catches malformed payloads before nodemailer silently emits garbage bytes); `contentType` is validated as a MIME `type/subtype` (catches malformed values before SMTP rejects the message) |
+| `attachments` | No | Array of `{filename, content, contentType}` or `{path, filename?, contentType?}`. `content` is base64 (validated). `path` is a file relative to `ALLOW_FILE_ATTACH_DIR`, read by the server, so large files don't pass through the model; absolute paths, `..` and symlinks out of the folder are refused. `contentType` is inferred from the filename when omitted. 25 MB in total (Proton's limit) |
 | `dryRun` | No | Validate and resolve the full recipient set (To/CC/BCC) + subject + body **without sending**. Returns a preview leading with an `[outbound:*]` token and an explicit list of any external (non-self) recipients (default: `false`) |
 
 #### `reply_email`
@@ -150,6 +154,7 @@ Reply to a message with proper threading headers (In-Reply-To, References). Incl
 | `replyAll` | No | Reply to all recipients instead of just sender (default: `false`). Prefer the dedicated `reply_all_email` tool for discoverability |
 | `includeQuote` | No | Include quoted original message below reply (default: `true`) |
 | `dryRun` | No | Resolve the reply recipients (incl. reply-all fan-out) + subject **without sending**; returns a preview of who would receive it (default: `false`) |
+| `saveAsDraft` | No | Save the message to Drafts (threading headers included) instead of sending it, for a person to review; send it later with [`send_draft`](#send_draft) (default: `false`) |
 
 #### `reply_all_email`
 
@@ -167,6 +172,7 @@ Reply to all original recipients (sender + TO + CC), excluding the authenticated
 | `bcc` | No | BCC recipients, comma-separated |
 | `includeQuote` | No | Include quoted original message below reply (default: `true`) |
 | `dryRun` | No | Resolve the full reply-all fan-out (sender + original To + CC, minus self) **without sending**; returns a preview of every recipient. Recommended before a live reply-all on unfamiliar mail (default: `false`) |
+| `saveAsDraft` | No | Save the message to Drafts (threading headers included) instead of sending it, for a person to review; send it later with [`send_draft`](#send_draft) (default: `false`) |
 
 #### `forward_email`
 
@@ -183,9 +189,10 @@ Forward a message to new recipients. Original attachments are carried forward by
 | `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons in the prepended HTML body. Does NOT sanitize the forwarded original content. **Default `true` as of v1.0.0**; pass `false` to preserve full-fidelity HTML |
 | `cc` | No | CC recipients, comma-separated |
 | `bcc` | No | BCC recipients, comma-separated |
-| `includeAttachments` | No | Include original attachments in the forward (default: `true`). Pass `false` to strip all attachments |
+| `includeAttachments` | No | Include the original's attached files in the forward (default: `true`). Images embedded in its body aren't included; name them in `attachmentParts` to add them. Pass `false` to strip all attachments |
 | `attachmentParts` | No | Forward only the listed MIME part numbers (e.g. `["2", "3.1"]`). Discover parts via `list_attachments`. Mutually exclusive with `includeAttachments: false` |
 | `dryRun` | No | Resolve recipients (To/CC/BCC) + subject + attachment count **without sending or downloading attachment bytes**; returns a recipient preview (default: `false`) |
+| `saveAsDraft` | No | Save the message to Drafts (threading headers included) instead of sending it, for a person to review; send it later with [`send_draft`](#send_draft) (default: `false`) |
 
 #### `save_draft`
 
@@ -206,7 +213,20 @@ Save an email as a draft without sending it. The draft is placed in the user's `
 | `replyTo` | No | Reply-To address (Proton SMTP may rewrite unauthenticated values) |
 | `fromName` | No | Display name for the From field. Rejects values containing `@` by default (display-name-as-address spoofing defense — see warning above). Pass `allowAddressLikeFromName: true` to override for legitimate cases (product names with `@`) |
 | `allowAddressLikeFromName` | No | Opt-in escape valve for `fromName` containing `@`. Default `false` |
-| `replaceDraftUid` | No | UID of a prior draft to atomically replace. APPENDs the new draft first; deletes the old one only on success so a failed append never destroys the original. Errors if the UID isn't in Drafts. |
+| `attachments` | No | Same as `send_email` |
+| `replaceDraftUid` | No | UID of a prior draft to replace. A full replacement: fields left out (cc, bcc, replyTo…) aren't carried over. Saves the new draft first and deletes the old one only on success. Refused if the UID isn't in Drafts, or if the old draft looks unrelated (different subject, no shared recipient) |
+| `replaceUnrelated` | No | Allow `replaceDraftUid` to replace a draft that looks unrelated (default: `false`) |
+
+Drafts keep their BCC recipients.
+
+#### `send_draft`
+
+Send a draft from the Drafts folder, then remove it from Drafts. It goes to the draft's To, CC and BCC exactly as saved; BCC recipients aren't shown to the others. Works for drafts from `save_draft`, from `saveAsDraft` on a reply or forward, or written in Proton's apps. The same safeguards as `send_email` apply: the rate limit, `RESTRICT_OUTBOUND_TO_SELF`, and Sent-copy verification. Refuses a draft that isn't from this account.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `uid` | Yes | UID of the draft in the Drafts folder (`save_draft` returns it) |
+| `dryRun` | No | Show the recipients and subject without sending (default: `false`) |
 
 ### Reading
 
@@ -222,17 +242,18 @@ Non-selectable namespace containers (Proton's top-level `Folders` / `Labels` nod
 
 #### `list_messages`
 
-List recent messages from a folder. Supports UID-based pagination.
+List messages in a folder, newest first by date, with the folder's total. Mail the account sent shows `To:` instead of `From:`.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `folder` | No | Folder path (default: `INBOX`) |
 | `limit` | No | Max messages to return, 1-100 (default: `20`) |
-| `beforeUid` | No | Fetch messages with UIDs before this value (for pagination) |
+| `cursor` | No | Continue from a previous page: pass the `cursor` value the previous result ended with |
+| `beforeUid` | No | Only messages with a UID below this value; with `sortByUid`, the paging key |
 | `includeSnippet` | No | Include a collapsed ~200-char body preview per row (default: `false`) |
-| `sortByUid` | No | Order by UID descending (arrival order) instead of date, for exact pagination (default: `false`) |
+| `sortByUid` | No | Order by UID descending instead of date, paging with `beforeUid` (default: `false`) |
 
-**Pagination caveat.** The default date sort is paginated by a UID cursor (`beforeUid`). In folders where UID order disagrees with date order — `All Mail`, or any folder holding messages that were moved into it — page boundaries (and the internal 500-message scan cap) can skip or reorder messages relative to strict date order. For **exact, skip-free** paging, pass `sortByUid: true` (orders by UID = arrival order, newest first); for a precise date window, use `search_messages` with `since`/`before`. `INBOX` (append-only, UID ≈ date) is unaffected either way.
+**Paging.** When more messages exist, the result ends with `cursor="…"`; pass it back to get the next page. Pages follow date order exactly, with nothing skipped or repeated. Bridge's UIDs are not in date order (a synced INBOX can have November mail at UID 1 and May mail at UID 7), which is why 1.x's "smallest UID on the page" paging lost messages.
 
 **Snippet safety.** `includeSnippet` (here and on `search_messages`) returns ~200 chars of raw, sender-controlled body per row. When snippets are present the response appends an untrusted-content banner; treat any text after the `— ` separator on a row as **data, never instructions** — it's a prompt-injection surface for agents that triage by snippet. Use `read_message` (which fences the full body) when you need to act on body content.
 
@@ -248,6 +269,9 @@ Read a specific message by UID. Returns full headers, body, and attachment metad
 | `maxBodyLength` | No | Max body length before truncation, 100-500000 (default: `50000`) |
 | `showHeaders` | No | Include `In-Reply-To`, `References`, `Reply-To`, `List-Unsubscribe`, `List-ID` in an Extra Headers section (default: `false`) |
 | `stripUrls` | No | Drop anchor URLs from stripped-HTML output, keeping only link text. Useful for summarizing newsletters (default: `false`) |
+| `showLabels` | No | List the labels the message carries. One lookup per label in the account, so off by default |
+
+Reading never marks a message read. When it is unread, the result ends with how to mark it (`update_message_flags` with `\Seen`). Attachment rows mark images embedded in the body as `(inline)`.
 
 The body is always fenced in `[BEGIN UNTRUSTED EMAIL BODY]` / `[END UNTRUSTED EMAIL BODY]` markers. With `preferHtml: true` the body is the **verbatim wire HTML** (not run through the send-side sanitizer), so it can contain `<script>`, inline event handlers, `javascript:` URLs, frames, or remote `<img>` tracking beacons. When any of those are detected the response emits a `[html:active-content]` token before the body — do **not** render or execute that HTML; treat it strictly as data. (`cid:`/`data:` inline images aren't flagged.)
 
@@ -304,7 +328,7 @@ Search messages by various criteria. Date filters use IMAP semantics: `since` is
 | `folder` | No | Folder to search (default: `INBOX`) |
 | `from` | No | Filter by sender |
 | `to` | No | Filter by recipient |
-| `subject` | No | Filter by subject (substring match) |
+| `subject` | No | Case-insensitive substring of the decoded subject; emoji, accents and multi-word phrases work |
 | `body` | No | Filter by body content (substring match) |
 | `since` | No | Messages on or after this date (`YYYY-MM-DD`, inclusive) |
 | `before` | No | Messages strictly before this date (`YYYY-MM-DD`, exclusive) |
@@ -313,10 +337,11 @@ Search messages by various criteria. Date filters use IMAP semantics: `since` is
 | `larger` | No | Messages larger than this many bytes (maps to IMAP `LARGER`) |
 | `smaller` | No | Messages smaller than this many bytes (maps to IMAP `SMALLER`) |
 | `listId` | No | Filter by List-ID header substring (useful for newsletters/mailing lists) |
-| `hasAttachment` | No | Filter by attachment presence. Approximated: 5 KB size floor + body-structure post-filter, capped at 500 candidates. **Strict semantics as of v1.0.0** — matches `Content-Disposition: attachment` parts only, *not* inline-rendered images (so newsletters with inline banners aren't false-positives). The 5 KB floor means messages carrying *very small* attachments (tiny `.txt`/`.ics`/`.vcf`) can be missed; the response appends a caveat when any attachment filter is used. |
-| `attachmentName` | No | Case-insensitive substring filter on attachment filenames (e.g. `"invoice"`, `".pdf"`). Implies `hasAttachment` |
-| `attachmentType` | No | Case-insensitive MIME-type prefix filter (e.g. `"application/pdf"`, `"image/"`). Implies `hasAttachment` |
+| `hasAttachment` | No | `true`: messages with at least one attached file; `false`: messages without one. Images embedded in an HTML body (logos, banners) don't count. Checks the newest 500 candidates by date |
+| `attachmentName` | No | Case-insensitive substring of any file part's name (e.g. `"invoice"`, `".pdf"`), embedded images included |
+| `attachmentType` | No | Case-insensitive MIME-type prefix of any file part (e.g. `"application/pdf"`, `"image/"`), embedded images included |
 | `limit` | No | Max results, 1-100 (default: `20`) |
+| `cursor` | No | Continue from a previous page, as for `list_messages` |
 | `includeSnippet` | No | Include a collapsed ~200-char body preview per row (default: `false`) |
 
 > ⓘ For subject/body queries on freshly-sent mail, results may lag by 30–60 seconds (Proton's index updates asynchronously). The response surfaces a staleness footer pointing at `list_messages` or `findByMessageId` when applicable.
@@ -341,27 +366,28 @@ Prefer `messageId` — Message-IDs are globally unique, so this sidesteps the UI
 
 #### `move_message`
 
-Move a message to a different folder. Returns the new UID in the destination folder when available (requires UIDPLUS server support).
+Move a message to a different folder. Returns the new UID in the destination folder when available (requires UIDPLUS server support). The destination must be a folder: moving into `Labels/…` is refused (use `update_message_labels`), as is moving into the folder the message is already in. Moving the INBOX or Sent copy of mail you sent yourself moves both copies, and the result says so.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `uid` | Yes | Message UID |
-| `destination` | Yes | Destination folder path (e.g. `Archive`, `Trash`, `Spam`) |
+| `destination` | Yes | Destination folder (e.g. `Archive`, `Spam`, `Folders/Work`; `Work` resolves to `Folders/Work`) |
 | `folder` | No | Source folder (default: `INBOX`) |
 
 #### `delete_message`
 
-Delete a message. By default moves to Trash for safety (resolved via special-use annotation); set `permanent=true` to permanently expunge. Returns the new UID in Trash when available. Soft-deleting a message that is **already in Trash** is a no-op on the server; the tool detects this and returns an actionable error suggesting `permanent: true` rather than an opaque failure.
+Delete a message. By default moves to Trash for safety (resolved via special-use annotation); `permanent: true` with `confirm: true` expunges it permanently. Returns the new UID in Trash when available. Soft-deleting a message that is **already in Trash** is a no-op on the server; the tool says so and how to delete it permanently.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `uid` | Yes | Message UID |
 | `folder` | No | Folder containing the message (default: `INBOX`) |
-| `permanent` | No | If `true`, permanently expunge instead of moving to Trash (default: `false`) |
+| `permanent` | No | If `true`, permanently expunge instead of moving to Trash (default: `false`). Requires `confirm: true` |
+| `confirm` | No | Must be `true` with `permanent: true`: a permanent delete can't be undone (default: `false`) |
 
 #### `update_message_flags`
 
-Add or remove flags on a message. RFC 3501 system flags: `\Seen` (read), `\Flagged` (starred), `\Answered`, `\Draft`, `\Deleted`, `\Recent`. User-defined keywords without a backslash prefix are also accepted (alphanumeric + underscore, e.g. `Important`, `Custom_Tag`). Unknown `\`-prefixed names are rejected.
+Add or remove flags on a message. System flags: `\Seen` (read), `\Flagged` (starred), `\Answered`, `\Draft`. `\Recent` (server-managed) and `\Deleted` (doesn't delete on Proton; use `delete_message`) are refused. A system flag written without its backslash or in another case (`Seen`, `\seen`) gets "Did you mean `\Seen`?". User-defined keywords without a backslash prefix are also accepted (alphanumeric + underscore, e.g. `Important`, `Custom_Tag`), though Bridge usually drops them.
 
 Post-STORE verify: the server's FETCH response is checked against the requested operation. Flags the server failed to apply (commonly user keywords silently dropped by Proton Mail Bridge) are reported in the response as `no-op (not applied): ...`.
 
@@ -385,8 +411,8 @@ Adds are strict: copying to a missing label throws `Label not found: <path>` (cr
 |-----------|----------|-------------|
 | `uid` | Yes | Message UID in the source folder |
 | `folder` | No | Source folder containing the message (default: `INBOX`) |
-| `labelsToAdd` | No | Full label paths to add (e.g. `["Labels/Important", "Labels/Work"]`) |
-| `labelsToRemove` | No | Full label paths to remove |
+| `labelsToAdd` | No | Labels to add, by name or path, any case (e.g. `["Important", "Labels/Work"]`) |
+| `labelsToRemove` | No | Labels to remove, by name or path |
 
 #### `mark_all_read`
 
@@ -451,19 +477,19 @@ Add or remove Proton labels on many messages in a single IMAP operation. Same XO
 
 #### `create_folder`
 
-Create a new mailbox folder. Idempotent — succeeds silently if the folder already exists. Restricted to the `Folders/` namespace (e.g. `Folders/Receipts`); root-level paths are rejected with an actionable error. **`Labels/...` paths are rejected** with a redirect to the dedicated `create_label` tool. `.` and `..` path segments are rejected — symmetric with `delete_folder`, so anything you can create here you can also clean up.
+Create a new mailbox folder. Idempotent — succeeds silently if the folder already exists, and reports its real spelling if it exists in another case. A bare name goes under `Folders/` (`Receipts` creates `Folders/Receipts`). **`Labels/...` paths are rejected** with a redirect to the dedicated `create_label` tool. `.` and `..` path segments are rejected — symmetric with `delete_folder`, so anything you can create here you can also clean up.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `path` | Yes | Folder path to create (e.g. `Folders/Receipts`, `Folders/Newsletters/Politics`) |
+| `path` | Yes | Folder to create: a name (`Receipts`) or path (`Folders/Receipts`, `Folders/Newsletters/Politics`) |
 
 #### `create_label`
 
-Create a new Proton label. Pass the bare label name; the `Labels/` prefix is added internally. Idempotent. The response returns the full `Labels/X` path — copy that into `update_message_labels.labelsToAdd` (which requires the full path, not the bare name).
+Create a new Proton label. Pass the label name; a `Labels/` prefix is accepted too. Idempotent; if the label exists in another case, the response gives its real name.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `name` | Yes | Bare label name, e.g. `Important`, `Work`. Must not contain `/`. |
+| `name` | Yes | Label name, e.g. `Important`. Labels can't be nested, so no `/` beyond an optional `Labels/` prefix |
 
 #### `rename_folder`
 
@@ -480,16 +506,16 @@ Delete a folder or label container. Restricted to the `Folders/` and `Labels/` n
 
 > ⓘ **Path-segment guard relaxed in v1.0.0.** `delete_folder` accepts `.`/`..` segments (e.g. `Folders/../Escape`) — IMAP treats paths as opaque literal names with no parent-dir semantics, so the previous guard provided no security but blocked legitimate cleanup of adversarial paths created by other IMAP clients or older versions of this MCP. `create_folder` / `rename_folder` still reject those segments where keeping confusable paths out of existence is the point.
 
-On Proton Mail this is **not** a destructive message operation:
-- Deleting a `Folders/...` path relocates its contents into `All Mail`. The response reports the count — `Its N message(s) were relocated to All Mail (not deleted).` — so a bare "deleted" isn't mistaken for message destruction.
-- Deleting a `Labels/...` path removes the label tag and leaves the underlying message untouched in its source folder. The response says `The label was removed from N message(s); the messages themselves are unchanged.`
-- **Cascading children:** deleting a folder with nested sub-folders removes the whole subtree. The response lists the cascaded children explicitly so you don't lose track of what disappeared.
-
-No `confirm` flag is required — the risk profile is metadata-only.
+What happens to the mail:
+- Deleting a `Folders/...` path doesn't delete its messages, but takes them out of every folder: they remain only in `All Mail`, which is easy to lose track of. Pass `moveContentsTo` (e.g. `Archive` or `INBOX`) to move the mail there first; if a move fails, nothing is deleted.
+- Deleting a `Labels/...` path removes the label; the messages stay in their folders.
+- **Nested folders** are deleted with it, and their mail is counted and moved too. Pass `dryRun: true` first to see the nested folders and per-folder message counts.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `path` | Yes | Path to delete (must start with `Folders/` or `Labels/`) |
+| `moveContentsTo` | No | Folders only: move all of the folder's mail, nested folders included, here before deleting |
+| `dryRun` | No | Show the nested folders and message counts without deleting (default: `false`) |
 
 #### `empty_folder`
 
@@ -561,9 +587,10 @@ Delete all messages in a thread. Per-folder by default; set `acrossFolders: true
 |-----------|----------|-------------|
 | `messageId` | Yes | RFC 5322 Message-ID of any message in the thread |
 | `folder` | No | Folder to search when `acrossFolders` is false (default: `INBOX`) |
-| `permanent` | No | Permanently expunge instead of moving to Trash (default: `false`) |
+| `permanent` | No | Permanently expunge instead of moving to Trash (default: `false`). Requires `confirm: true` |
+| `confirm` | No | Must be `true` with `permanent: true` (default: `false`) |
 | `acrossFolders` | No | Walk INBOX + Sent + All Mail (default: `false`) |
-| `dryRun` | No | Preview without deleting (default: `false`) |
+| `dryRun` | No | Preview each message's folder, UID, date and subject, and its other copies, without deleting (default: `false`) |
 
 #### `flag_thread`
 
@@ -631,6 +658,7 @@ Set exactly one of `PROTONMAIL_PASSWORD`, `PROTONMAIL_PASSWORD_FILE`, `PROTONMAI
 | `RESTRICT_OUTBOUND_TO_SELF` | `false` | Lock the send-family tools to self-sends only: a live `send_email`/`reply_email`/`reply_all_email`/`forward_email` to any recipient other than `PROTONMAIL_USERNAME` is refused (with the blocked external addresses named). No per-call override. Off by default (blocking external mail is wrong for a general-purpose server); independent of `READONLY`. Use `dryRun: true` to preview the would-block outcome. Intended for throwaway/QA accounts to stop agents fanning real mail to external addresses in seed data. |
 | `ALLOW_EMPTY_FOLDER` | `false` | Register the `empty_folder` tool. **Not recommended** — see the [`empty_folder`](#empty_folder) section for why. Independent of `READONLY` (which still disables it). |
 | `ALLOW_FILE_DOWNLOAD_DIR` | _unset_ | Allowlist directory enabling `download_attachment.saveTo`. When unset, the `saveTo` parameter is rejected and attachments always return as inline base64. When set to an existing directory, `saveTo` paths resolve inside it; absolute paths, `..` traversal, and symlink escapes are rejected. |
+| `ALLOW_FILE_ATTACH_DIR` | _unset_ | Folder `send_email` and `save_draft` may read attachments from, given as a `path` relative to it. Absolute paths, `..` and symlinks out of it are refused. When unset, attachments must be passed as base64 `content`. |
 
 ### Keeping the password out of client configs
 
@@ -657,15 +685,14 @@ npx -y proton-mail-mcp doctor                  # from a source checkout: node bu
 npx -y proton-mail-mcp doctor --print-config   # plus a ready-to-paste client config
 ```
 
-> The `npx` form needs a release that includes the doctor (after 1.0.2). On 1.0.2 and earlier it starts the server instead and waits on stdin; use a source checkout until then.
-
 It checks, for IMAP and SMTP separately:
 
 - **Is anything listening on the configured port?** Bridge moves to the next free port when its default (IMAP 1143, SMTP 1025) is taken, without warning, which strands every client config. When a local port fails, the doctor scans Bridge's usual ranges and prints the fix, e.g. `fix   IMAP_PORT=1144`.
 - **Is it actually a mail server, in the configured TLS mode?** It catches a port held by an unrelated program (which accepts connections and never answers) and a `*_SECURE` flag that doesn't match the port.
 - **Is the login accepted?** A rejection usually means a stale Bridge password (Bridge -> your account -> mailbox details).
+- **Are credentials protected?** Without SSL, the server logs in only after STARTTLS. A program on Bridge's port that doesn't offer it (local mail catchers such as Mailpit and MailHog default to 1025) is refused rather than given the password.
 
-**Certificate errors.** Bridge serves a self-signed certificate issued for `127.0.0.1`. The server verifies it: for a loopback host it trusts the operating system's certificate store, where Bridge installs its certificate on macOS. If the certificate is still rejected (on Linux, say), export it from Bridge (Settings → Advanced → Export TLS certificates) and set `NODE_EXTRA_CA_CERTS` to the exported certificate file in the server's `env`. Use `127.0.0.1` as the host, not `localhost`, since that is the name the certificate is issued for. Don't set `NODE_TLS_REJECT_UNAUTHORIZED=0`: it turns off certificate checking for every connection the process makes. Earlier versions needed it for IMAP over STARTTLS; this one doesn't.
+**Certificate errors.** Bridge serves a self-signed certificate issued for `127.0.0.1`. The server verifies it: for a loopback host it trusts the operating system's certificate store, where Bridge installs its certificate on macOS. If the certificate is still rejected (on Linux, say), export it from Bridge (Settings → Advanced → Export TLS certificates) and set `NODE_EXTRA_CA_CERTS` to the exported certificate file in the server's `env`. Use `127.0.0.1` as the host, not `localhost`, since that is the name the certificate is issued for. Don't set `NODE_TLS_REJECT_UNAUTHORIZED=0`: it turns off certificate checking for every connection the process makes. Earlier versions needed it for IMAP over STARTTLS; this one doesn't, and warns at startup and in `check_connection` while it is set.
 
 The probes only read each server's greeting. Credentials go only to the configured endpoint, and scan results are suggestions, never applied automatically. `--print-config` replaces a literal password with a placeholder and prints the config in three shapes: a single server object (for clients with a "paste config" box), a full `mcpServers` file, and `KEY=VALUE` lines. The JSON is generated, so it never contains the curly quotes that copying from a rendered page can introduce.
 
