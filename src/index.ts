@@ -237,8 +237,10 @@ function attachmentCountText(atts: { inline: boolean }[]): string {
 }
 
 /**
- * Note for an action on one copy of a self-sent message: Proton stores it
- * once, so its INBOX and Sent copies move or go together.
+ * Note for an action on a message also shown in INBOX or Sent: the same
+ * Proton message (same X-Pm-Internal-Id) in two mailboxes moves or goes
+ * together. A self-sent message's received and Sent copies are two
+ * messages, so they don't produce this note.
  */
 function counterpartNote(copy: MailboxCopy | undefined): string | undefined {
   if (!copy) return undefined;
@@ -939,7 +941,7 @@ function formatThreadPreview(members: ThreadMember[], headline: string, acrossFo
   }
   if (members.length > shown.length) lines.push(`  …and ${members.length - shown.length} more`);
   if (members.some((m) => (m.copies ?? []).some((c) => !/^all mail$/i.test(c.folder)))) {
-    lines.push('Copies listed as "also in" change too: Proton stores each message once.');
+    lines.push('Copies listed as "also in" are the same message shown in another mailbox, so they change too.');
   }
   return lines.join("\n") + acrossFoldersDryRunHint(acrossFolders, [...new Set(members.map((m) => m.folder))]);
 }
@@ -4251,7 +4253,7 @@ const SERVER_INSTRUCTIONS = [
   "IMAP UIDs are per-folder: always pass a UID together with the folder it came from. Moving a message gives it a new UID in the destination folder.",
   'Folder names resolve forgivingly: "sent", "Work" (for Folders/Work) and other cases work, and a miss suggests the closest names. Labels are named "Work" or "Labels/Work".',
   "Labels are tags, not folders: add or remove them with update_message_labels; moving into Labels/… is refused. Deleting a folder leaves its mail only in All Mail unless delete_folder gets moveContentsTo.",
-  "Proton stores each message once and shows it in every folder and label it carries, so mail you sent yourself appears in both INBOX and Sent, and moving or deleting either copy affects both. Results name the other copies affected.",
+  "Proton shows one message in every folder and label it carries (identified by Bridge's X-Pm-Internal-Id), so acting on it in one mailbox changes it in the others; results name those copies. Messages that merely share a Message-ID are separate: alias deliveries, and the Sent and received copies of mail you sent yourself. All Mail and Starred UIDs are resolved to the message's real folder before a move or delete. Permanent deletes go through Trash.",
   "Bridge takes up to about a minute to reflect changes everywhere: right after a move or delete, a listing can still show the old copy, and a fresh message may not be searchable yet.",
   "If a tool fails with a connection, timeout or authentication error, call check_connection. It reports which port or setting is wrong.",
   "The send, bulk, thread and delete_folder tools accept dryRun: true, which reports what the call would do without doing it. reply_email, reply_all_email and forward_email take saveAsDraft: true to leave the message in Drafts for review; send_draft sends it.",

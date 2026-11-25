@@ -65,7 +65,11 @@ Every tool still exists under the same name, and existing arguments keep their n
 
 | 1.x call | 2.0 behaviour | Do this instead |
 |---|---|---|
-| `delete_message` / `delete_thread` with `permanent: true` | Refused without confirmation. | Add `confirm: true` (after checking with the user). `bulk_delete` already required it. |
+| `delete_message` / `delete_thread` with `permanent: true` | Refused without confirmation. With it, the message is moved to Trash and removed there, which is the only way Proton deletes for good (1.x only removed the folder's label and left the message in All Mail). | Add `confirm: true` (after checking with the user). `bulk_delete` already required it. |
+| A move or delete given an All Mail or Starred UID | Acted on the same message in its real folder (and says so), or refused with a reason. Bridge refuses moves out of those views. | Nothing to do. |
+| `list_messages` / `search_messages` with a cursor from another folder or search | Refused. | Use the cursor with the listing it came from. |
+| `since` later than `before` | Refused ("swap them"). | Swap them. |
+| The same flag in `flagsToAdd` and `flagsToRemove` | Refused. | Put it in one list. |
 | `list_messages` paging with `beforeUid` = smallest UID on the page | That skipped messages: Bridge's UID order isn't date order. `beforeUid` is now only a "UID below N" filter, or the paging key with `sortByUid: true`. | Pass the `cursor` value the previous page ended with. `search_messages` pages the same way. |
 | `move_message` / `bulk_move` / `move_thread` into `Labels/…` | Refused (Bridge only added the label, and the tool reported a move). | `update_message_labels` / `bulk_update_labels`. |
 | `move_message` / `bulk_move` into the folder the message is already in | Refused (Bridge gave it a new UID). | Nothing to do. |
@@ -97,11 +101,12 @@ Folder arguments resolve `sent`, `spam`, `archive`, `all mail`, other case (`fol
 | `list_messages`, `search_messages` | `cursor` | Page in date order. Results also report the total. |
 | `read_message` | `showLabels` | List the labels the message carries. Unread mail says how to mark it read. |
 | `delete_folder` | `dryRun`, `moveContentsTo` | Preview the nested folders and counts; move the mail elsewhere before deleting. |
+| `download_attachment` | `asText` | Return a text, JSON, XML or CSV attachment as text instead of base64. |
 | `delete_message`, `delete_thread` | `confirm` | Required with `permanent: true`. |
 | `save_draft` | `replaceUnrelated` | Replace a draft that looks unrelated. |
 
 ### Results now say more
 
-- Moving or deleting one copy of a message you sent yourself (it's in both INBOX and Sent) says the other copy changed too. Thread results list every affected copy.
+- When a message is shown in more than one mailbox (same Bridge internal ID), moving or deleting it says where else it changes. Thread results list every affected copy and flag partial failures with `[partial]`.
 - Thread previews list each message's folder, UID, date and subject. Dry runs of send tools list Bcc addresses and say SMTP wasn't checked.
 - The server sends instructions when it connects. They cover per-folder UIDs, labels vs folders, Bridge's up-to-a-minute propagation delay, dry runs and drafts.

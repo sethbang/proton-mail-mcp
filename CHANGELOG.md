@@ -29,6 +29,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **`read_message` `showLabels`**; unread messages say how to mark them read.
 - **`delete_folder` `dryRun` and `moveContentsTo`**; counts include nested folders.
 - **Forgiving names**: folders resolve `sent`, `spam`, other case and `Work` → `Folders/Work`, with "did you mean" suggestions.
+- **`download_attachment` `asText`** returns text attachments as text; send results report how long the Sent-copy check took.
 - **Recipient lists** accept `Name <addr>`, `"Doe, Jane" <addr>` and `;` separators, and errors name the bad entry. The account's plus-addresses count as the account.
 - **`proton-mail-mcp migrate`** reports what 2.0 changes in each MCP client config; `--write` pins the 1.x SMTP default.
 - **MCP Bundle (`.mcpb`)** for one-click install in Claude Desktop, with a settings form. Build it with `npm run mcpb:pack`.
@@ -41,13 +42,20 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 - **IMAP over STARTTLS rejected Bridge's certificate** ("Host: localhost. is not cert's CN: 127.0.0.1"). It is now verified against the configured IP and, on loopback, the system certificate store. `NODE_TLS_REJECT_UNAUTHORIZED=0` is no longer needed, and the server warns while it is set.
 - **Subject search** matches the decoded subject: Bridge compares against the encoded header, so multi-word, emoji and accented subjects never matched. The same check guards the bulk `match` paths.
-- **Threads** keep every mailbox copy of each message with its UID, prefer the real folder over Starred, and say which other copies (e.g. a self-sent message's Sent copy) an action also affects. `move_message` and `delete_message` say so too.
+- **Permanent delete really deletes**: messages are moved to Trash and removed there, the only way Proton deletes for good; 1.x expunged in place, which only removed the folder's label and left the message alive in All Mail and its labels. Failures are reported, not counted as deleted.
+- **Message identity**: Bridge's `X-Pm-Internal-Id`, not the Message-ID, decides what is "the same message". Alias deliveries and a self-sent message's Sent and received copies are separate messages; threads count and act on them separately, and copies only reachable through All Mail are rerouted to their real folder. Partial thread results are flagged `[partial]`.
+- **All Mail and Starred UIDs** passed to a move or delete are resolved to the real folder (Bridge refuses moves out of those views). `\Deleted` can be removed, to clear flags left by such refused deletes.
+- **`send_draft`** strips Bridge's internal `X-Pm-*` headers before sending (they reached recipients) and no longer warns that a draft is still in Drafts when it isn't.
+- **Threads** keep every mailbox copy of each message with its UID and prefer the real folder over Starred.
 - `create_label` reports an existing label's real spelling; a nested label rename is refused before Bridge leaves a stray parent; `mark_all_read` and a lingering namespace container report "namespace container"; renaming onto a taken name names it.
 - Sent-copy verification reads the newest Sent messages when Bridge's search index lags.
 - A server that logged in and then stopped answering could hold a tool call for 5 minutes and then crash the server. Connect and greeting now time out after 10 s on loopback (30 s remote), an idle IMAP connection after 120 s, and late errors are logged.
 - Connection errors name the service, host and port and say what to change.
 - The server opens its MCP channel before verifying SMTP.
 - Dry runs list Bcc addresses consistently, say SMTP wasn't checked, and report validation errors as "Dry run stopped"; an empty bulk `match` gets its own error.
+- Replies and forwards read up to 500,000 characters of the original and say when they cut it or left embedded images out.
+- Markdown keeps strike-through and task checkboxes; a remote image becomes its alt text; send results say what sanitizing changed.
+- `rename_folder` and `delete_folder` accept bare names; `read_message` shows Bcc on drafts; bulk results list the UIDs they changed; cursors are tied to their folder and search; `since` after `before` and overlapping flag lists are refused; `fromName` rejects control characters; `save_draft` accepts a draft without a body.
 - Quote and forward headers use mail-style dates; one separator on HTML forwards; no blank lines from newsletter layouts; no empty `<img />` after sanitizing; `addr <addr>` printed once.
 - `delete_folder` is annotated `destructiveHint: true`.
 

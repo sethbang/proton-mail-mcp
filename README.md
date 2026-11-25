@@ -316,6 +316,7 @@ When the `ALLOW_FILE_DOWNLOAD_DIR` env var is set, the optional `saveTo` paramet
 | `partNumber` | Yes | MIME part number (from `read_message` / `list_attachments`) |
 | `folder` | No | Folder containing the message (default: `INBOX`) |
 | `saveTo` | No | Relative path inside `ALLOW_FILE_DOWNLOAD_DIR` to write the decoded attachment to. Requires the env var to be set |
+| `asText` | No | Return a text, JSON, XML or CSV attachment as text (fenced as untrusted) instead of base64 (default: `false`) |
 
 #### `search_messages`
 
@@ -366,7 +367,7 @@ Prefer `messageId` — Message-IDs are globally unique, so this sidesteps the UI
 
 #### `move_message`
 
-Move a message to a different folder. Returns the new UID in the destination folder when available (requires UIDPLUS server support). The destination must be a folder: moving into `Labels/…` is refused (use `update_message_labels`), as is moving into the folder the message is already in. Moving the INBOX or Sent copy of mail you sent yourself moves both copies, and the result says so.
+Move a message to a different folder. Returns the new UID in the destination folder when available (requires UIDPLUS server support). The destination must be a folder: moving into `Labels/…` is refused (use `update_message_labels`), as is moving into the folder the message is already in. Moving the A UID from All Mail or Starred is resolved to the message's real folder first (Bridge refuses moves out of those views). If the same message is also shown in INBOX or Sent, the result says it leaves there too; the Sent copy of mail you sent yourself is a separate message and stays.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -376,7 +377,7 @@ Move a message to a different folder. Returns the new UID in the destination fol
 
 #### `delete_message`
 
-Delete a message. By default moves to Trash for safety (resolved via special-use annotation); `permanent: true` with `confirm: true` expunges it permanently. Returns the new UID in Trash when available. Soft-deleting a message that is **already in Trash** is a no-op on the server; the tool says so and how to delete it permanently.
+Delete a message. By default moves to Trash for safety (resolved via special-use annotation); `permanent: true` with `confirm: true` deletes it for good, the way Proton does: it is moved to Trash and removed there, then checked to be gone (removing it in place would only take it out of that folder). Returns the new UID in Trash when available. Soft-deleting a message that is **already in Trash** is a no-op on the server; the tool says so and how to delete it permanently.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -387,7 +388,7 @@ Delete a message. By default moves to Trash for safety (resolved via special-use
 
 #### `update_message_flags`
 
-Add or remove flags on a message. System flags: `\Seen` (read), `\Flagged` (starred), `\Answered`, `\Draft`. `\Recent` (server-managed) and `\Deleted` (doesn't delete on Proton; use `delete_message`) are refused. A system flag written without its backslash or in another case (`Seen`, `\seen`) gets "Did you mean `\Seen`?". User-defined keywords without a backslash prefix are also accepted (alphanumeric + underscore, e.g. `Important`, `Custom_Tag`), though Bridge usually drops them.
+Add or remove flags on a message. System flags: `\Seen` (read), `\Flagged` (starred), `\Answered`, `\Draft`. `\Recent` (server-managed) and `\Deleted` (doesn't delete on Proton; use `delete_message`) are refused as flags to add; `\Deleted` can be removed, to clear one left by an earlier failed delete. The same flag can't be in both lists. A system flag written without its backslash or in another case (`Seen`, `\seen`) gets "Did you mean `\Seen`?". User-defined keywords without a backslash prefix are also accepted (alphanumeric + underscore, e.g. `Important`, `Custom_Tag`), though Bridge usually drops them.
 
 Post-STORE verify: the server's FETCH response is checked against the requested operation. Flags the server failed to apply (commonly user keywords silently dropped by Proton Mail Bridge) are reported in the response as `no-op (not applied): ...`.
 
