@@ -301,6 +301,33 @@ function mailDate(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toUTCString().replace("GMT", "+0000");
 }
 
+/** How much of an original message a reply or forward reads. */
+const ORIGINAL_BODY_LIMIT = 500_000;
+
+/**
+ * What a reply's quote or a forward leaves out of the original. Replies
+ * and forwards used to cut long originals at 50,000 characters without a
+ * word, and forwards drop embedded images on purpose (QA 2026-11-26).
+ */
+function originalNotes(
+  original: { truncated?: boolean; originalLength?: number; attachments: { inline: boolean }[] },
+  options: { forward?: boolean; inlineIncluded?: boolean } = {},
+): string[] {
+  const notes: string[] = [];
+  if (original.truncated) {
+    notes.push(
+      `the original is ${original.originalLength ?? "over " + ORIGINAL_BODY_LIMIT} characters long; only the first ${ORIGINAL_BODY_LIMIT.toLocaleString("en-US")} are included.`,
+    );
+  }
+  const inline = original.attachments.filter((a) => a.inline).length;
+  if (options.forward && inline > 0 && !options.inlineIncluded) {
+    notes.push(
+      `${plural(inline, "image")} embedded in the original (e.g. logos) ${inline === 1 ? "isn't" : "aren't"} included: forwards are text. Name them in attachmentParts to attach them.`,
+    );
+  }
+  return notes;
+}
+
 /** A note on its own paragraph, or nothing. */
 function noteLine(note: string | undefined): string {
   return note ? `\n\n${note}` : "";
@@ -787,6 +814,8 @@ function buildSendDryRun(opts: {
   attachmentCount?: number;
   sanitized?: boolean;
   outbound: { external: string[]; blocked: boolean };
+  /** Things the message leaves out or shortens, said up front. */
+  notes?: string[];
 }): { content: { type: "text"; text: string }[]; isError?: boolean } {
   const { external, blocked } = opts.outbound;
   const bccSet = parseAddrSet(opts.bcc);
@@ -820,6 +849,7 @@ function buildSendDryRun(opts: {
   } else {
     lines.push(`  All recipients are the authenticated account itself — a live send loops back to you.`);
   }
+  for (const note of opts.notes ?? []) lines.push(`  Note: ${note}`);
   lines.push(
     "  Not checked: whether the SMTP server is reachable and accepts the login. Run check_connection for that.",
   );
@@ -1255,7 +1285,7 @@ function registerTools(server: McpServer): void {
         }
 
         try {
-          const original = await imapService.readMessage(folder, uid);
+          const original = await imapService.readMessage(folder, uid, { maxBodyLength: ORIGINAL_BODY_LIMIT });
           const resolved = resolveBody({ body, isHtml, markdownBody, sanitizeHtml });
           if (!resolved.body) {
             throw new Error("Provide either `body` or `markdownBody`.");
@@ -1316,6 +1346,7 @@ function registerTools(server: McpServer): void {
               isHtml: resolved.isHtml,
               sanitized: resolved.sanitized,
               outbound,
+              notes: originalNotes(original),
             });
           }
           // A draft isn't sent; the outbound guard applies when it is (send_draft).
@@ -1345,7 +1376,11 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${tokenPrefix}${leadingVerb} to ${to}${replyCC ? ` with CC to ${replyCC}` : ""}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}`,
+                text: `${tokenPrefix}${leadingVerb} to ${to}${replyCC ? ` with CC to ${replyCC}` : ""}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}${originalNotes(
+                  original,
+                )
+                  .map((n) => ` Note: ${n}`)
+                  .join("")}`,
               },
             ],
           };
@@ -1435,7 +1470,7 @@ function registerTools(server: McpServer): void {
           };
         }
         try {
-          const original = await imapService.readMessage(folder, uid);
+          const original = await imapService.readMessage(folder, uid, { maxBodyLength: ORIGINAL_BODY_LIMIT });
           const resolved = resolveBody({ body, isHtml, markdownBody, sanitizeHtml });
           if (!resolved.body) {
             throw new Error("Provide either `body` or `markdownBody`.");
@@ -1477,6 +1512,7 @@ function registerTools(server: McpServer): void {
               isHtml: resolved.isHtml,
               sanitized: resolved.sanitized,
               outbound,
+              notes: originalNotes(original),
             });
           }
           // A draft isn't sent; the outbound guard applies when it is (send_draft).
@@ -1505,7 +1541,11 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${tokenPrefix}${leadingVerb} to ${to}${replyCC ? ` with CC to ${replyCC}` : ""}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}`,
+                text: `${tokenPrefix}${leadingVerb} to ${to}${replyCC ? ` with CC to ${replyCC}` : ""}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}${originalNotes(
+                  original,
+                )
+                  .map((n) => ` Note: ${n}`)
+                  .join("")}`,
               },
             ],
           };
@@ -1645,7 +1685,7 @@ function registerTools(server: McpServer): void {
         }
 
         try {
-          const original = await imapService.readMessage(folder, uid);
+          const original = await imapService.readMessage(folder, uid, { maxBodyLength: ORIGINAL_BODY_LIMIT });
           const resolved = resolveBody({ body, isHtml, markdownBody, sanitizeHtml });
 
           const subject = /^fwd:/i.test(original.subject) ? original.subject : `Fwd: ${original.subject}`;
@@ -1716,6 +1756,7 @@ function registerTools(server: McpServer): void {
               attachmentCount: selectedAttachments.length,
               sanitized: resolved.sanitized,
               outbound,
+              notes: originalNotes(original, { forward: true, inlineIncluded: !!attachmentParts?.length }),
             });
           }
           // A draft isn't sent; the outbound guard applies when it is (send_draft).
@@ -1768,7 +1809,12 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${tokenPrefix}${leadingVerb} to ${dedupedTo}${dedupedCc ? ` with CC to ${dedupedCc}` : ""}${attachmentSuffix}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}`,
+                text: `${tokenPrefix}${leadingVerb} to ${dedupedTo}${dedupedCc ? ` with CC to ${dedupedCc}` : ""}${attachmentSuffix}. (Message-ID: ${info.messageId})${sentUidInfo}${sanitizedInfo}${originalNotes(
+                  original,
+                  { forward: true, inlineIncluded: !!attachmentParts?.length },
+                )
+                  .map((n) => ` Note: ${n}`)
+                  .join("")}`,
               },
             ],
           };
