@@ -2,7 +2,14 @@ import { ImapFlow } from "imapflow";
 import type { ConnectionOptions } from "node:tls";
 import type { FetchMessageObject, MessageAddressObject, MessageStructureObject, SearchObject } from "imapflow";
 import { convert } from "html-to-text";
-import { validateFolderPath, validatePartNumber, assertSinceBeforeNotIdentical, tagMailError } from "./validation.js";
+import {
+  validateFolderPath,
+  validatePartNumber,
+  assertSinceBeforeNotIdentical,
+  tagMailError,
+  assertMoveDestination,
+  assertFolderDestination,
+} from "./validation.js";
 import { SpecialFolderResolver, type SpecialFolders } from "./special-folders.js";
 
 export type { SpecialFolders } from "./special-folders.js";
@@ -1321,6 +1328,7 @@ export class ImapService {
   async moveMessage(folder: string, uid: number, destination: string): Promise<MoveResult> {
     validateFolderPath(folder);
     validateFolderPath(destination);
+    assertMoveDestination(folder, destination);
     this.log(`[IMAP] Moving UID ${uid} from ${folder} to ${destination}`);
     const client = this.createClient();
     try {
@@ -1941,6 +1949,7 @@ export class ImapService {
   async bulkMove(folder: string, uids: number[], destination: string): Promise<BulkMoveResult> {
     validateFolderPath(folder);
     validateFolderPath(destination);
+    assertMoveDestination(folder, destination);
     this.log(`[IMAP] Bulk-moving ${uids.length} UIDs from ${folder} to ${destination}`);
     const client = this.createClient();
     try {
@@ -2887,6 +2896,7 @@ export class ImapService {
   }
 
   async moveThread(messageId: string, destination: string, acrossFolders: boolean): Promise<ThreadOpResult> {
+    assertFolderDestination(destination);
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       if (folder === destination) {
         // Skip self-move to avoid IMAP errors when one of the walked folders == destination.

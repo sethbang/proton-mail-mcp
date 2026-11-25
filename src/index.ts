@@ -38,6 +38,7 @@ import {
   extractEmailAddress,
   buildReplyAllRecipients,
   externalRecipientAddresses,
+  labelSourceMoveNote,
 } from "./validation.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
@@ -212,6 +213,33 @@ function attachmentCountText(atts: { inline: boolean }[]): string {
     .filter(Boolean)
     .join(", ");
 }
+
+/** A note on its own paragraph, or nothing. */
+function noteLine(note: string | undefined): string {
+  return note ? `\n\n${note}` : "";
+}
+
+/** The refusal every permanent-delete tool returns without `confirm: true`. */
+function permanentDeleteRefusal(tool: string) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: `Refusing to permanently expunge without confirmation. With \`permanent: true\`, ${tool} deletes with no Trash to recover from. Re-run with \`confirm: true\` to proceed, use \`dryRun: true\` first to preview, or drop \`permanent\` to move to Trash instead.`,
+      },
+    ],
+    isError: true,
+  };
+}
+
+/** Schema for the `confirm` flag that permanent deletes require. */
+const confirmPermanentSchema = z
+  .boolean()
+  .optional()
+  .default(false)
+  .describe(
+    "Required (true) together with `permanent: true`: a permanent delete can't be undone. Ignored for moves to Trash and dry runs.",
+  );
 
 /** "Showing 20 of 128" when there are more pages, otherwise "128". */
 function pageCountText(shown: number, total: number, noun: string): string {
@@ -2035,7 +2063,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Move message",
         description:
-          "Move an email message to a different folder. Note: the message gets a new UID in the destination folder — the original UID is no longer valid after the move.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder, so UID 42 in INBOX and UID 42 in Sent identify different messages. Always carry the folder a UID came from; never reuse a UID across folders. For thread-level operations on messages you only know by Message-ID, prefer `get_thread` / `move_thread` which sidestep this footgun.",
+          "Move an email message to a different folder. Note: the message gets a new UID in the destination folder — the original UID is no longer valid after the move. The destination must be a folder, not a `Labels/…` path (use update_message_labels to label a message), and not the folder the message is already in. Moving *from* a label view moves the message out of its real folder and removes the label.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder, so UID 42 in INBOX and UID 42 in Sent identify different messages. Always carry the folder a UID came from; never reuse a UID across folders. For thread-level operations on messages you only know by Message-ID, prefer `get_thread` / `move_thread` which sidestep this footgun.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("Message UID (use list_messages or search_messages to find UIDs)"),
@@ -2064,7 +2092,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Message UID ${uid} moved from ${folder} to ${destination}.${newUidInfo}`,
+                text: `Message UID ${uid} moved from ${folder} to ${destination}.${newUidInfo}${noteLine(labelSourceMoveNote(folder))}`,
               },
             ],
           };
@@ -2084,7 +2112,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Delete message",
         description:
-          "Delete an email message. By default moves to Trash for safety; set permanent=true to permanently expunge. Note: moving to Trash assigns a new UID in the Trash folder — the original UID is no longer valid.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. Always pair a UID with the folder it came from; the same integer can refer to different messages in INBOX, Sent, Trash, and All Mail.",
+          "Delete an email message. By default moves to Trash for safety; set permanent=true together with confirm=true to permanently expunge. Note: moving to Trash assigns a new UID in the Trash folder — the original UID is no longer valid.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. Always pair a UID with the folder it came from; the same integer can refer to different messages in INBOX, Sent, Trash, and All Mail.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("Message UID (use list_messages or search_messages to find UIDs)"),
@@ -2093,13 +2121,17 @@ function registerTools(server: McpServer): void {
             .boolean()
             .optional()
             .default(false)
-            .describe("If true, permanently expunge the message instead of moving to Trash"),
+            .describe("If true, permanently expunge the message instead of moving to Trash. Requires `confirm: true`."),
+          confirm: confirmPermanentSchema,
         }),
       },
-      async ({ uid, folder, permanent }) => {
+      async ({ uid, folder, permanent, confirm }) => {
         debugLog(`[Tool] Executing tool: delete_message (uid=${uid}, folder=${folder}, permanent=${permanent})`);
 
         try {
+          if (permanentDeleteNeedsConfirm({ permanent, confirm })) {
+            return permanentDeleteRefusal("delete_message");
+          }
           if (permanent) {
             const success = await imapService.deleteMessage(folder, uid);
             if (!success) {
@@ -2127,7 +2159,7 @@ function registerTools(server: McpServer): void {
                 content: [
                   {
                     type: "text" as const,
-                    text: `Message UID ${uid} is already in ${folder} — soft-delete (move to Trash) is a no-op here. To remove it permanently, call delete_message again with permanent: true.`,
+                    text: `Message UID ${uid} is already in ${folder} — soft-delete (move to Trash) is a no-op here. To remove it permanently, call delete_message again with permanent: true and confirm: true — that can't be undone, so check with the user first.`,
                   },
                 ],
                 isError: true,
@@ -2634,7 +2666,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Moved ${result.moved} message(s) from ${folder} to ${destination}.${notFoundInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                text: `Moved ${plural(result.moved, "message")} from ${folder} to ${destination}.${notFoundInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}${noteLine(labelSourceMoveNote(folder))}`,
               },
             ],
           };
@@ -2695,15 +2727,7 @@ function registerTools(server: McpServer): void {
           // Irreversible-expunge gate. dryRun previews without destroying, so it
           // bypasses the gate; a live permanent delete must carry confirm: true.
           if (permanentDeleteNeedsConfirm({ permanent, confirm, dryRun })) {
-            return {
-              content: [
-                {
-                  type: "text" as const,
-                  text: "Refusing to permanently expunge without confirmation. `permanent: true` deletes with no Trash to recover from. Re-run with `confirm: true` to proceed, or use `dryRun: true` first to preview the affected set, or drop `permanent` to soft-delete to Trash.",
-                },
-              ],
-              isError: true,
-            };
+            return permanentDeleteRefusal("bulk_delete");
           }
           if (dryRun) {
             const { existing, notFound } = uids
@@ -3522,7 +3546,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Delete thread",
         description:
-          "Delete every message in a thread. Default soft-deletes to Trash; permanent:true expunges. acrossFolders:false by default for safety. dryRun:true previews.",
+          "Delete every message in a thread. Default soft-deletes to Trash; permanent:true with confirm:true expunges. acrossFolders:false by default for safety. dryRun:true previews.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         inputSchema: z.object({
           messageId: z
@@ -3536,8 +3560,9 @@ function registerTools(server: McpServer): void {
             .optional()
             .default(false)
             .describe(
-              "When false (default), soft-delete the thread to Trash (recoverable). When true, permanently expunge every message — irreversible.",
+              "When false (default), soft-delete the thread to Trash (recoverable). When true, permanently expunge every message — irreversible, and requires `confirm: true`.",
             ),
+          confirm: confirmPermanentSchema,
           acrossFolders: z
             .boolean()
             .optional()
@@ -3554,7 +3579,10 @@ function registerTools(server: McpServer): void {
             ),
         }),
       },
-      async ({ messageId, permanent, acrossFolders, dryRun }) => {
+      async ({ messageId, permanent, confirm, acrossFolders, dryRun }) => {
+        if (permanentDeleteNeedsConfirm({ permanent, confirm, dryRun })) {
+          return permanentDeleteRefusal("delete_thread");
+        }
         debugLog(
           `[Tool] Executing tool: delete_thread (messageId=${messageId}, permanent=${permanent}, acrossFolders=${acrossFolders}, dryRun=${dryRun})`,
         );

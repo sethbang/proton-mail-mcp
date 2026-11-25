@@ -500,6 +500,7 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       name: string,
       env: Record<string, string>,
       clientOptions?: ClientOptions,
+      args: Record<string, unknown> = {},
     ): Promise<{ text: string; isError: boolean; ms: number }> {
       const transport = new StdioClientTransport({
         command: process.execPath,
@@ -520,7 +521,7 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       try {
         await client.connect(transport);
         const t0 = Date.now();
-        const result = await client.callTool({ name, arguments: {} }, undefined, { timeout: 60_000 });
+        const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 60_000 });
         const content = (result.content ?? []) as Array<{ type: string; text?: string }>;
         return {
           text: content.map((c) => c.text ?? "").join("\n"),
@@ -530,6 +531,26 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       } finally {
         await client.close();
       }
+    }
+
+    // QA 2026-11-25 #18: every permanent delete needs confirm, and the refusal
+    // comes before any mail-server contact (the IMAP port here is closed, so
+    // reaching it would read as a connection error instead).
+    for (const [tool, args] of [
+      ["delete_message", { uid: 1, permanent: true }],
+      ["delete_thread", { messageId: "<x@example.com>", permanent: true }],
+      ["bulk_delete", { uids: [1], permanent: true }],
+    ] as const) {
+      it(
+        `${tool} refuses a permanent delete without confirm`,
+        async () => {
+          const { text, isError } = await callTool(tool, {}, undefined, args);
+          expect(isError).toBe(true);
+          expect(text).toContain("Refusing to permanently expunge without confirmation");
+          expect(text).toContain("confirm: true");
+        },
+        SPAWN_TIMEOUT_MS,
+      );
     }
 
     for (const [era, options] of [

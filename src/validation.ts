@@ -741,3 +741,39 @@ export function sanitizeErrorMessage(error: unknown): string {
   const truncated = sanitized.length <= 500 ? sanitized : sanitized.slice(0, 500).replace(/\s\S*$/, "") + "…";
   return `${name}: ${truncated}`;
 }
+
+/**
+ * Refuse moves that can't do what they say (QA 2026-11-25 B6, B7).
+ *
+ * - Into `Labels/…`: Proton labels aren't folders. Bridge turns the MOVE into
+ *   "add label" and leaves the message where it was, while the MOVE response
+ *   still hands back a UID, so the tool used to report a move that never
+ *   happened.
+ * - Into the folder it's already in: Bridge re-adds the message under a new
+ *   UID, invalidating any UID the caller kept, and nothing moves.
+ */
+export function assertMoveDestination(source: string, destination: string): void {
+  assertFolderDestination(destination);
+  const same = source === destination || (source.toUpperCase() === "INBOX" && destination.toUpperCase() === "INBOX");
+  if (same) {
+    throw new Error(`The message is already in "${source}". Nothing was moved and its UID is unchanged.`);
+  }
+}
+
+/** The label half of assertMoveDestination, for moves without a single source (threads). */
+export function assertFolderDestination(destination: string): void {
+  if (/^labels\//i.test(destination)) {
+    throw new Error(
+      `"${destination}" is a label, not a folder: moving into a label only adds the label and leaves the message where it is. Use update_message_labels (or bulk_update_labels) to label messages.`,
+    );
+  }
+}
+
+/**
+ * Note for a move whose source is a label view (pain point 6): Proton moves
+ * the message itself out of its real folder and drops the label.
+ */
+export function labelSourceMoveNote(source: string): string | undefined {
+  if (!/^labels\//i.test(source)) return undefined;
+  return `Note: "${source}" is a label view. Moving from it moved the message itself out of its real folder and removed the label. To only remove the label, use update_message_labels.`;
+}

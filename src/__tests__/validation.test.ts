@@ -8,6 +8,8 @@ import {
   isValidEmailAddress,
   validateImapFlag,
   sanitizeErrorMessage,
+  assertMoveDestination,
+  labelSourceMoveNote,
   isValidDateString,
   validateBulkInput,
   permanentDeleteNeedsConfirm,
@@ -950,5 +952,28 @@ describe("sanitizeErrorMessage: IMAP refusals", () => {
       executedCommand: 'A1 LOGIN "x@y.z" "(* value hidden *)"',
     });
     expect(sanitizeErrorMessage(err)).not.toContain("unknown");
+  });
+});
+
+describe("move guards (QA 2026-11-25 B6, B7, pain 6)", () => {
+  it("refuses a label as a move destination", () => {
+    expect(() => assertMoveDestination("INBOX", "Labels/Work")).toThrow(/is a label, not a folder/);
+    expect(() => assertMoveDestination("INBOX", "labels/Work")).toThrow(/update_message_labels/);
+  });
+
+  it("refuses a move into the folder the message is already in", () => {
+    expect(() => assertMoveDestination("INBOX", "INBOX")).toThrow(/already in/);
+    expect(() => assertMoveDestination("inbox", "INBOX")).toThrow(/already in/);
+    expect(() => assertMoveDestination("Folders/A", "Folders/A")).toThrow(/UID is unchanged/);
+  });
+
+  it("allows an ordinary move", () => {
+    expect(() => assertMoveDestination("INBOX", "Archive")).not.toThrow();
+    expect(() => assertMoveDestination("Labels/Work", "Archive")).not.toThrow();
+  });
+
+  it("warns when moving out of a label view", () => {
+    expect(labelSourceMoveNote("Labels/Work")).toMatch(/removed the label/);
+    expect(labelSourceMoveNote("INBOX")).toBeUndefined();
   });
 });
