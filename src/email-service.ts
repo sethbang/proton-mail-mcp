@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import type { ConnectionOptions } from "node:tls";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import type SMTPTransport from "nodemailer/lib/smtp-transport/index.js";
 import { sanitizeFromName, sanitizeFilename, tagMailError } from "./validation.js";
@@ -19,6 +20,7 @@ export interface EmailConfig {
   connectionTimeout?: number;
   greetingTimeout?: number;
   socketTimeout?: number;
+  tls?: ConnectionOptions;
 }
 
 /**
@@ -94,6 +96,7 @@ export class EmailService {
       connectionTimeout: config.connectionTimeout ?? 30_000,
       greetingTimeout: config.greetingTimeout ?? 30_000,
       socketTimeout: config.socketTimeout ?? 60_000,
+      tls: config.tls,
     });
   }
 

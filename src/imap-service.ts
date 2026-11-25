@@ -1,4 +1,5 @@
 import { ImapFlow } from "imapflow";
+import type { ConnectionOptions } from "node:tls";
 import type { FetchMessageObject, MessageAddressObject, MessageStructureObject, SearchObject } from "imapflow";
 import { convert } from "html-to-text";
 import { validateFolderPath, validatePartNumber, assertSinceBeforeNotIdentical, tagMailError } from "./validation.js";
@@ -24,6 +25,8 @@ export interface ImapConfig {
    * tool call that appeared to hang forever. Set explicitly by index.ts.
    */
   socketTimeout?: number;
+  /** Passed to imapflow for both implicit TLS and the STARTTLS upgrade. */
+  tls?: ConnectionOptions;
   maxAttachmentSize?: number;
 }
 
@@ -325,6 +328,7 @@ export class ImapService {
       connectionTimeout: this.config.connectionTimeout ?? 30_000,
       greetingTimeout: this.config.greetingTimeout,
       socketTimeout: this.config.socketTimeout,
+      tls: this.config.tls,
     });
     // imapflow reports errors that arrive after connect() has already settled
     // (e.g. a socket timeout mid-way through its post-login session setup) as

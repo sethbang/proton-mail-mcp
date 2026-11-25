@@ -139,6 +139,35 @@ describe("diagnose", () => {
     expect(text).toContain("connection refused - nothing is listening");
   }, 15_000);
 
+  it("flags a remote host paired with one of Bridge's local ports", async () => {
+    const settings = loadMailSettings({
+      PROTONMAIL_USERNAME: "u",
+      PROTONMAIL_PASSWORD: "p",
+      // TEST-NET-1 (RFC 5737): never routable, so the probe fails without network access.
+      PROTONMAIL_HOST: "192.0.2.1",
+      PROTONMAIL_PORT: "1029",
+      IMAP_PORT: String(await closedPort()),
+    });
+    const report = await diagnose(settings, { verify: { IMAP: ok, SMTP: ok }, scan: false });
+    expect(formatReport(report)).toContain(
+      "1029 is one of Proton Mail Bridge's local ports, but 192.0.2.1 is not this machine - Bridge listens on 127.0.0.1",
+    );
+  }, 15_000);
+
+  it("labels a false *_SECURE as STARTTLS rather than 'no TLS'", async () => {
+    const settings = loadMailSettings({
+      PROTONMAIL_USERNAME: "u",
+      PROTONMAIL_PASSWORD: "p",
+      PROTONMAIL_HOST: "127.0.0.1",
+      PROTONMAIL_PORT: String(await closedPort()),
+      PROTONMAIL_SECURE: "true",
+      IMAP_PORT: String(await closedPort()),
+    });
+    const text = formatReport(await diagnose(settings, { verify: { IMAP: ok, SMTP: ok }, scan: false }));
+    expect(text).toMatch(/IMAP {2}127\.0\.0\.1:\d+ {2}\(IMAP_SECURE=false: STARTTLS if offered\)/);
+    expect(text).toMatch(/\(PROTONMAIL_SECURE=true: implicit TLS\)/);
+  });
+
   it("never calls verify (sends credentials) when the port doesn't greet", async () => {
     let verified = false;
     const verify = async () => {

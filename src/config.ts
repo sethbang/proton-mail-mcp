@@ -7,6 +7,8 @@
  */
 import { execSync } from "node:child_process";
 import * as fs from "node:fs";
+import { isIP } from "node:net";
+import * as tls from "node:tls";
 import { isLoopbackHost } from "./validation.js";
 
 type Env = Record<string, string | undefined>;
@@ -20,6 +22,8 @@ export interface MailEndpoint {
   connectionTimeout: number;
   greetingTimeout: number;
   socketTimeout: number;
+  /** Extra TLS options for this endpoint; see tlsOptionsFor. */
+  tls: tls.ConnectionOptions | undefined;
 }
 
 export interface MailSettings {
@@ -152,6 +156,37 @@ export function endpointTimeouts(
   };
 }
 
+let loopbackCa: string[] | undefined;
+
+/**
+ * TLS options for one endpoint, shared by IMAP and SMTP so they verify alike.
+ *
+ * Identity: when the host is an IP address, check the certificate against
+ * that address. imapflow's STARTTLS upgrade passes neither a host nor (for an
+ * IP) a servername to tls.connect, so Node falls back to checking the
+ * certificate against "localhost" — and Bridge's certificate is issued for
+ * IP 127.0.0.1 only. This keeps full verification; it only supplies the name
+ * Node should have used.
+ *
+ * Trust: Bridge's certificate is self-signed. Bridge adds it to the macOS
+ * keychain on install, and Electron hosts (Claude Desktop's built-in Node)
+ * trust the system store, but plain Node only trusts its bundled roots. For
+ * loopback hosts, also trust the system store. Elsewhere, set
+ * NODE_EXTRA_CA_CERTS to Bridge's exported certificate; it is included in
+ * Node's default CAs. Verification is never turned off.
+ */
+export function tlsOptionsFor(host: string): tls.ConnectionOptions | undefined {
+  const options: tls.ConnectionOptions = {};
+  if (isIP(host)) {
+    options.checkServerIdentity = (_servername, cert) => tls.checkServerIdentity(host, cert);
+  }
+  if (isLoopbackHost(host)) {
+    loopbackCa ??= [...new Set([...tls.getCACertificates("default"), ...tls.getCACertificates("system")])];
+    options.ca = loopbackCa;
+  }
+  return Object.keys(options).length ? options : undefined;
+}
+
 /** Read SMTP + IMAP settings from the environment. Throws ConfigError on a bad password source. */
 export function loadMailSettings(env: Env): MailSettings {
   const { password, source } = resolvePassword(env);
@@ -165,6 +200,7 @@ export function loadMailSettings(env: Env): MailSettings {
       user: env.PROTONMAIL_USERNAME,
       pass: password,
       ...endpointTimeouts(smtpHost, "SMTP"),
+      tls: tlsOptionsFor(smtpHost),
     },
     imap: {
       host: imapHost,
@@ -173,6 +209,7 @@ export function loadMailSettings(env: Env): MailSettings {
       user: env.IMAP_USERNAME || env.PROTONMAIL_USERNAME,
       pass: env.IMAP_PASSWORD || password,
       ...endpointTimeouts(imapHost, "IMAP"),
+      tls: tlsOptionsFor(imapHost),
     },
     passwordSource: source,
   };

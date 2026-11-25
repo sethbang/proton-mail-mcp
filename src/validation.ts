@@ -580,6 +580,15 @@ const DOCTOR_HINT =
  * Returns undefined when the error isn't one of these, so the caller falls
  * through to the generic categorization.
  */
+const CERT_ERROR_CODES = new Set([
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "CERT_HAS_EXPIRED",
+]);
+
 function describeMailError(error: Error, name: string): string | undefined {
   const e = error as Error & { code?: string; authenticationFailed?: boolean; address?: string; port?: number };
   const ctx = getMailErrorContext(error);
@@ -615,6 +624,25 @@ function describeMailError(error: Error, name: string): string | undefined {
     return local
       ? `${name}: connection refused${at} — Proton Mail Bridge is not listening there. Bridge moves to other ports when its defaults are taken, so compare with Bridge's settings. ${DOCTOR_HINT}`
       : `${name}: connection refused${at} — check the host and port.`;
+  }
+
+  // Certificate problems come before the TLS-mode check: flipping *_SECURE
+  // would be the wrong advice. nodemailer reports these as ESOCKET, so the
+  // message is matched as well as the code.
+  if (
+    ctx &&
+    (CERT_ERROR_CODES.has(e.code ?? "") ||
+      /self[- ]signed certificate|does not match certificate's altnames|unable to (get|verify) .*certificate/i.test(
+        error.message,
+      ))
+  ) {
+    if (!local) return `${name}: the server's TLS certificate was rejected${at} — check the host name.`;
+    const named = ctx.host !== "127.0.0.1" && !isIPv4(ctx.host);
+    return `${name}: Proton Mail Bridge's TLS certificate was rejected${at}. ${
+      named
+        ? `Bridge's certificate is issued for 127.0.0.1, so set the host to 127.0.0.1 instead of ${ctx.host}.`
+        : "Bridge's certificate is self-signed and this machine doesn't trust it. Bridge adds it to the system keychain on macOS; otherwise export it (Bridge → Settings → Advanced → Export TLS certificates) and point NODE_EXTRA_CA_CERTS at the exported certificate file in the server's environment."
+    }`;
   }
 
   if (ctx && local && /wrong version number|before secure tls connection|ssl routines/i.test(error.message)) {

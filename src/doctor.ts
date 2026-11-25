@@ -140,12 +140,16 @@ export interface DoctorReport {
   ok: boolean;
 }
 
-const VARS: Record<Service, { port: string; secure: string }> = {
-  IMAP: { port: "IMAP_PORT", secure: "IMAP_SECURE" },
-  SMTP: { port: "PROTONMAIL_PORT", secure: "PROTONMAIL_SECURE" },
+const VARS: Record<Service, { host: string; port: string; secure: string }> = {
+  IMAP: { host: "IMAP_HOST", port: "IMAP_PORT", secure: "IMAP_SECURE" },
+  SMTP: { host: "PROTONMAIL_HOST", port: "PROTONMAIL_PORT", secure: "PROTONMAIL_SECURE" },
 };
 
+const BRIDGE_HOST = "127.0.0.1";
+
 const modeName = (secure: boolean) => (secure ? "TLS" : "plain/STARTTLS");
+/** How a *_SECURE value reads in the report: false still means TLS, via STARTTLS. */
+const secureLabel = (secure: boolean) => (secure ? "implicit TLS" : "STARTTLS if offered");
 
 async function diagnoseEndpoint(
   service: Service,
@@ -211,11 +215,22 @@ async function diagnoseEndpoint(
     );
   }
 
-  if (local && scan) {
-    const [hit] = await scanForService(ep.host, service);
+  // A remote host on one of Bridge's local ports is almost always a Bridge
+  // port pasted next to the wrong host (e.g. smtp.protonmail.ch:1029).
+  const bridgePortOnRemote = !local && SCAN_RANGES[service].includes(ep.port);
+  if (bridgePortOnRemote) {
+    report.lines.push(
+      `info  ${ep.port} is one of Proton Mail Bridge's local ports, but ${ep.host} is not this machine - Bridge listens on ${BRIDGE_HOST}`,
+    );
+  }
+
+  if ((local || bridgePortOnRemote) && scan) {
+    const scanHost = local ? ep.host : BRIDGE_HOST;
+    const [hit] = await scanForService(scanHost, service);
     if (hit) {
       const what = hit.bridge ? `Proton Mail Bridge ${service}` : `an ${service} server`;
-      report.lines.push(`info  ${what} answers on ${ep.host}:${hit.port} (${modeName(hit.secure)})`);
+      report.lines.push(`info  ${what} answers on ${scanHost}:${hit.port} (${modeName(hit.secure)})`);
+      if (!local) report.suggest[vars.host] = scanHost;
       report.suggest[vars.port] = String(hit.port);
       if (hit.secure !== ep.secure) report.suggest[vars.secure] = String(hit.secure);
     } else {
@@ -258,7 +273,10 @@ export function formatReport(report: DoctorReport): string {
   for (const p of report.problems) out.push(`FAIL  ${p}`);
   for (const ep of report.endpoints) {
     const secureVar = VARS[ep.service].secure;
-    out.push("", `${ep.service}  ${ep.host}:${ep.port}  (${secureVar}=${String(ep.secure)})`);
+    out.push(
+      "",
+      `${ep.service}  ${ep.host}:${ep.port}  (${secureVar}=${String(ep.secure)}: ${secureLabel(ep.secure)})`,
+    );
     for (const line of ep.lines) out.push(`  ${line}`);
     for (const [k, v] of Object.entries(ep.suggest)) out.push(`  fix   ${k}=${v}`);
   }

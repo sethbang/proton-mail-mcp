@@ -175,6 +175,7 @@ const emailConfig: EmailConfig = {
   connectionTimeout: mailSettings.smtp.connectionTimeout,
   greetingTimeout: mailSettings.smtp.greetingTimeout,
   socketTimeout: mailSettings.smtp.socketTimeout,
+  tls: mailSettings.smtp.tls,
 };
 
 // Create IMAP service configuration
@@ -190,6 +191,7 @@ const imapConfig: ImapConfig = {
   connectionTimeout: mailSettings.imap.connectionTimeout,
   greetingTimeout: mailSettings.imap.greetingTimeout,
   socketTimeout: mailSettings.imap.socketTimeout,
+  tls: mailSettings.imap.tls,
 };
 
 // Initialize services
