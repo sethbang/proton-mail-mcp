@@ -61,3 +61,16 @@ describe("prepareDraftForSending with threadWith (QA 2026-11-27)", () => {
     expect(head).not.toContain("protonmail.internalid");
   });
 });
+
+describe("prepareDraftForSending strips Bridge's internal reference (QA 2026-11-27)", () => {
+  it("drops <id@protonmail.internalid> even without threadWith, keeping real references", () => {
+    const raw = Buffer.from(
+      "From: me@pm.me\r\nReferences: <own@protonmail.internalid> <real@x.y>\r\nSubject: s\r\n\r\nb\r\n",
+    );
+    const head = prepareDraftForSending(raw, "me@pm.me").source.toString().split("\r\n\r\n")[0];
+    expect(head).toContain("References: <real@x.y>");
+    expect(head).not.toContain("internalid");
+    const only = Buffer.from("From: me@pm.me\r\nReferences: <own@protonmail.internalid>\r\nSubject: s\r\n\r\nb\r\n");
+    expect(prepareDraftForSending(only, "me@pm.me").source.toString()).not.toMatch(/References:/);
+  });
+});

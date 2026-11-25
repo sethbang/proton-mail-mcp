@@ -562,6 +562,17 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       );
     }
 
+    it(
+      "bulk_move from All Mail is capped before touching the mail server",
+      async () => {
+        const uids = Array.from({ length: 101 }, (_, i) => i + 1);
+        const r = await callTool("bulk_move", {}, undefined, { folder: "All Mail", uids, destination: "Archive" });
+        expect(r.isError).toBe(true);
+        expect(r.text).toMatch(/at most 100 per call/);
+      },
+      SPAWN_TIMEOUT_MS,
+    );
+
     // QA 2026-11-27: the dry run skipped the attachment checks a live send runs.
     it(
       "send_email dryRun checks attachment paths like a live send",

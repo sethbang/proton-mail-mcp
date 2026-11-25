@@ -247,36 +247,36 @@ function counterpartNote(copy: MailboxCopy | undefined): string | undefined {
   return `Note: the same message is also shown in ${copy.folder} (UID ${copy.uid}), so it leaves there too. Bridge can take a minute or two to show that.`;
 }
 
-/**
- * The message to act on, for a move or delete into `destination`:
- *  - not a view: the given one;
- *  - an All Mail / Starred UID with a real folder: that copy (Bridge refuses
- *    moves and deletes out of the views);
- *  - an All Mail UID in no folder at all: filed straight into
- *    `destination` (COPY from All Mail, verified), so `filed` is set and the
- *    move is already done.
- */
-async function viewTarget(
+/** The result of acting on an All Mail / Starred UID through its real folder (or filing it). */
+function viewActionText(
   folder: string,
   uid: number,
+  r: { kind: "moved" | "already" | "filed" | "deleted"; copy: MailboxCopy },
   destination: string,
-): Promise<{ folder: string; uid: number; note?: string; filed?: MailboxCopy }> {
-  if (!isAggregateView(folder)) return { folder, uid };
-  const real = await imapService.resolveRealCopy(folder, uid);
-  if (real) {
-    return { ...real, note: `UID ${uid} in ${folder} is UID ${real.uid} in ${real.folder}; acted on it there.` };
+): string {
+  switch (r.kind) {
+    case "already":
+      return `UID ${uid} in ${folder} is already in ${destination} (UID ${r.copy.uid}); nothing was moved.`;
+    case "filed":
+      return `UID ${uid} in ${folder} was in no folder, so it was filed directly into ${destination} (now UID ${r.copy.uid}).`;
+    case "deleted":
+      return `UID ${uid} in ${folder} (${r.copy.folder} UID ${r.copy.uid}) permanently deleted, through ${destination}. Bridge can take a minute or two to stop showing it in All Mail.`;
+    default:
+      return `UID ${uid} in ${folder} moved to ${destination}${r.copy.uid ? ` (now UID ${r.copy.uid})` : ""}, from its real folder.`;
   }
-  const filed = await imapService.fileFromView(folder, uid, destination);
-  return {
-    folder,
-    uid,
-    filed,
-    note: `UID ${uid} in ${folder} was in no folder, so it was filed directly into ${filed.folder} (now UID ${filed.uid}).`,
-  };
 }
 
 /** Bulk moves and deletes out of All Mail / Starred resolve one message at a time, so they're capped. */
 const VIEW_BULK_LIMIT = 100;
+
+/** Refuse more messages than bulkFromView resolves per call, before any mail-server work. */
+function assertViewBulkLimit(folder: string, count: number): void {
+  if (count > VIEW_BULK_LIMIT) {
+    throw new Error(
+      `${plural(count, "message")} selected in ${folder}. Messages there are resolved one at a time to their real folders, so at most ${VIEW_BULK_LIMIT} per call; narrow the match (e.g. since/before) or run the same search in the real folders.`,
+    );
+  }
+}
 
 /**
  * bulk_move / bulk_delete whose source is All Mail or Starred. Bridge
@@ -293,20 +293,18 @@ async function bulkFromView(
   mode: "move" | "trash" | "permanent",
   dryRun: boolean,
 ) {
-  if (uids.length > VIEW_BULK_LIMIT) {
-    throw new Error(
-      `${plural(uids.length, "message")} selected in ${folder}. Messages there are resolved one at a time to their real folders, so at most ${VIEW_BULK_LIMIT} per call; narrow the match (e.g. since/before) or run the same search in the real folders.`,
-    );
-  }
+  assertViewBulkLimit(folder, uids.length);
   const verb = mode === "permanent" ? "permanently delete" : `move to ${destination}`;
   if (dryRun) {
     const lines: string[] = [];
     for (const uid of uids) {
-      const real = await imapService.resolveRealCopy(folder, uid);
+      const plan = await imapService.planFromView(folder, uid, destination);
       lines.push(
-        real
-          ? `  UID ${uid}: from ${real.folder} (UID ${real.uid})`
-          : `  UID ${uid}: in no folder; would be filed into ${destination}${mode === "permanent" ? " and removed there" : ""}`,
+        plan.kind === "already" && mode !== "permanent"
+          ? `  UID ${uid}: already in ${destination} (UID ${plan.copy!.uid}); nothing to do`
+          : plan.copy
+            ? `  UID ${uid}: from ${plan.copy.folder} (UID ${plan.copy.uid})`
+            : `  UID ${uid}: in no folder; would be filed into ${destination}${mode === "permanent" ? " and removed there" : ""}`,
       );
     }
     return {
@@ -319,29 +317,27 @@ async function bulkFromView(
     };
   }
   let done = 0;
+  let already = 0;
   const failed: string[] = [];
   for (const uid of uids) {
     try {
-      const target = await viewTarget(folder, uid, destination);
-      if (mode === "permanent") {
-        const from = target.filed ?? target;
-        const r = await imapService.permanentlyDelete(from.folder, [from.uid]);
-        if (r.failed.length || r.notFound.length) throw new Error("not confirmed");
-      } else if (!target.filed) {
-        const r = await imapService.moveMessage(target.folder, target.uid, destination);
-        if (!r.success) throw new Error("the server returned no confirmation");
-      }
-      done++;
+      const r =
+        mode === "move"
+          ? await imapService.moveFromView(folder, uid, destination)
+          : await imapService.deleteFromView(folder, uid, mode === "permanent");
+      if (r.kind === "already") already++;
+      else done++;
     } catch (e) {
       failed.push(`UID ${uid} (${e instanceof Error ? e.message : String(e)})`);
     }
   }
   const past = mode === "permanent" ? "permanently deleted" : `moved to ${destination}`;
+  const alreadyText = already ? ` ${plural(already, "message")} ${already === 1 ? "was" : "were"} already there.` : "";
   return {
     content: [
       {
         type: "text" as const,
-        text: `${plural(done, "message")} from ${folder} ${past}, each from its real folder (or filed directly if it was in none).${failed.length ? `\n[partial] Not done: ${failed.slice(0, 20).join("; ")}.` : ""}`,
+        text: `${plural(done, "message")} from ${folder} ${past}, each from its real folder (or filed directly if it was in none).${alreadyText}${failed.length ? `\n[partial] Not done: ${failed.slice(0, 20).join("; ")}.` : ""}`,
       },
     ],
     ...(failed.length ? { isError: true } : {}),
@@ -2672,13 +2668,13 @@ function registerTools(server: McpServer): void {
         debugLog(`[Tool] Executing tool: move_message (uid=${uid}, ${folder} → ${destination})`);
 
         try {
-          const target = await viewTarget(folder, uid, destination);
-          if (target.filed) {
-            return {
-              content: [{ type: "text" as const, text: `Message moved to ${target.filed.folder}. ${target.note}` }],
-            };
+          if (isAggregateView(folder)) {
+            // Bridge refuses moves out of All Mail / Starred: act on the real
+            // copy, or file a message that is in no folder (QA 2026-11-27).
+            const dest = await imapService.resolveDestination(destination);
+            const r = await imapService.moveFromView(folder, uid, dest);
+            return { content: [{ type: "text" as const, text: viewActionText(folder, uid, r, dest) }] };
           }
-          ({ folder, uid } = target);
           const counterpart = await imapService.findCounterpartCopy(folder, uid);
           const result = await imapService.moveMessage(folder, uid, destination);
           if (!result.success) {
@@ -2697,7 +2693,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Message UID ${uid} moved from ${folder} to ${result.destination}.${newUidInfo}${noteLine(labelSourceMoveNote(folder))}${noteLine(counterpartNote(counterpart))}${noteLine(target.note)}`,
+                text: `Message UID ${uid} moved from ${folder} to ${result.destination}.${newUidInfo}${noteLine(labelSourceMoveNote(folder))}${noteLine(counterpartNote(counterpart))}`,
               },
             ],
           };
@@ -2737,18 +2733,10 @@ function registerTools(server: McpServer): void {
           if (permanentDeleteNeedsConfirm({ permanent, confirm })) {
             return permanentDeleteRefusal("delete_message", false);
           }
-          const trash = (await imapService.getSpecialFolders()).trash ?? "Trash";
-          const target = await viewTarget(folder, uid, trash);
-          if (target.filed) {
-            if (!permanent) {
-              return {
-                content: [{ type: "text" as const, text: `Message moved to ${trash}. ${target.note}` }],
-              };
-            }
-            // Filed into Trash; now remove it there.
-            ({ folder, uid } = target.filed);
-          } else {
-            ({ folder, uid } = target);
+          if (isAggregateView(folder)) {
+            const r = await imapService.deleteFromView(folder, uid, permanent);
+            const trash = (await imapService.getSpecialFolders()).trash ?? "Trash";
+            return { content: [{ type: "text" as const, text: viewActionText(folder, uid, r, trash) }] };
           }
           if (permanent) {
             // Through Trash: an expunge anywhere else only removes that
@@ -2770,7 +2758,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `Message UID ${uid} permanently deleted (moved to ${result.trash} and removed from there). Bridge can take a minute or two to stop showing it in All Mail.${noteLine(target.note)}`,
+                  text: `Message UID ${uid} permanently deleted (moved to ${result.trash} and removed from there). Bridge can take a minute or two to stop showing it in All Mail.`,
                 },
               ],
             };
@@ -2809,7 +2797,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `Message UID ${uid} moved from ${folder} to ${trashFolder}.${newUidInfo}${noteLine(counterpartNote(counterpart))}${noteLine(target.note)}`,
+                  text: `Message UID ${uid} moved from ${folder} to ${trashFolder}.${newUidInfo}${noteLine(counterpartNote(counterpart))}`,
                 },
               ],
             };
@@ -3371,7 +3359,14 @@ function registerTools(server: McpServer): void {
               isHtml: false,
               messageBytes: draft.source.length,
               outbound,
-              notes: draft.subject.trim() ? [] : ["the draft has no subject."],
+              notes: [
+                ...(draft.subject.trim() ? [] : ["the draft has no subject."]),
+                ...(/^re:/i.test(draft.subject.trim()) && !threadWith
+                  ? [
+                      "this looks like a reply; pass threadWith (the original's folder and uid) to keep it in its thread.",
+                    ]
+                  : []),
+              ],
             });
           }
           enforceOutbound(outbound);
@@ -3469,7 +3464,9 @@ function registerTools(server: McpServer): void {
           try {
             validateBulkInput({ uids, match });
             const selected = uids ?? (await imapService.resolveUidsFromCriteria(folder, match as SearchCriteria));
-            return await bulkFromView(folder, selected, destination, "move", dryRun);
+            assertViewBulkLimit(folder, selected.length);
+            const resolved = await imapService.resolveDestination(destination);
+            return await bulkFromView(folder, selected, resolved, "move", dryRun);
           } catch (error) {
             return {
               content: [{ type: "text" as const, text: `Failed to bulk move: ${sanitizeError(error)}` }],

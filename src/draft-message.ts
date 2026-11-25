@@ -41,7 +41,19 @@ export function prepareDraftForSending(
   const { lines, body, eol } = splitHeaders(raw);
   const domain = fromAddress.split("@")[1] || "localhost";
   const messageId = `<${randomUUID()}@${domain}>`;
-  const kept = lines.filter((line) => {
+  // Bridge leaves a draft's own internal ID as a References entry
+  // ("<id@protonmail.internalid>"); it means nothing to recipients and is
+  // Bridge-internal, so it never goes out (QA 2026-11-27).
+  const cleaned = lines
+    .map((line) => {
+      if (!/^references:/i.test(line)) return line;
+      const refs = (line.slice(line.indexOf(":") + 1).match(/<[^>]+>/g) ?? []).filter(
+        (r) => !/@protonmail\.internalid>$/i.test(r),
+      );
+      return refs.length ? `References: ${refs.join(" ")}` : "";
+    })
+    .filter(Boolean);
+  const kept = cleaned.filter((line) => {
     const name = HEADER_NAME.exec(line)?.[1]?.toLowerCase() ?? "";
     // X-Pm-*: Bridge's internal headers (Internal-Id, Gluon-Id, ...), which
     // drafts carry (live probe, 2026-11-26) and recipients must not get.

@@ -1790,6 +1790,81 @@ export class ImapService {
   }
 
   /**
+   * A move/delete destination as the server spells it ("Work" ->
+   * Folders/Work, "archive" -> Archive), checked by the move guards. Used on
+   * the All Mail / Starred path, where the move itself can't resolve it.
+   */
+  async resolveDestination(destination: string): Promise<string> {
+    validateFolderPath(destination);
+    assertFolderDestination(destination);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const entries = await ImapService.listEntries(client);
+      if (entries.some((m) => m.path === destination)) return destination;
+      const resolved = await this.resolveOrThrow(client, destination, "folder", "Destination folder");
+      assertFolderDestination(resolved);
+      return resolved;
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * What a move or delete of an All Mail / Starred UID into `destination`
+   * will do, without doing it: act on its real copy, nothing (the real copy
+   * is already there), or file it (it's in no folder). Dry runs use this so
+   * they predict the live run.
+   */
+  async planFromView(
+    folder: string,
+    uid: number,
+    destination: string,
+  ): Promise<{ kind: "real" | "already" | "folderless"; copy?: MailboxCopy }> {
+    const real = await this.resolveRealCopy(folder, uid);
+    if (!real) return { kind: "folderless" };
+    return { kind: real.folder === destination ? "already" : "real", copy: real };
+  }
+
+  /**
+   * Carry out planFromView for a move into `destination` (already resolved):
+   * moves the real copy, reports one already there, or files a folderless
+   * message. Returns where the message is now.
+   */
+  async moveFromView(
+    folder: string,
+    uid: number,
+    destination: string,
+  ): Promise<{ kind: "moved" | "already" | "filed"; copy: MailboxCopy }> {
+    const plan = await this.planFromView(folder, uid, destination);
+    if (plan.kind === "already") return { kind: "already", copy: plan.copy! };
+    if (plan.kind === "folderless") return { kind: "filed", copy: await this.fileFromView(folder, uid, destination) };
+    const moved = await this.moveMessage(plan.copy!.folder, plan.copy!.uid, destination);
+    if (!moved.success) throw new Error(`the server didn't confirm moving it from ${plan.copy!.folder}`);
+    return { kind: "moved", copy: { folder: moved.destination, uid: moved.newUid ?? 0 } };
+  }
+
+  /**
+   * Delete an All Mail / Starred UID: to Trash, or for good (through Trash).
+   * Acts on the real copy, or files a folderless message into Trash first.
+   */
+  async deleteFromView(
+    folder: string,
+    uid: number,
+    permanent: boolean,
+  ): Promise<{ kind: "moved" | "already" | "filed" | "deleted"; copy: MailboxCopy }> {
+    const trash = (await this.getSpecialFolders()).trash ?? "Trash";
+    if (!permanent) return this.moveFromView(folder, uid, trash);
+    const plan = await this.planFromView(folder, uid, trash);
+    const from = plan.copy ?? (await this.fileFromView(folder, uid, trash));
+    const result = await this.permanentlyDelete(from.folder, [from.uid]);
+    if (result.failed.length || result.notFound.length) {
+      throw new Error(`the server didn't confirm it was deleted from ${result.trash}`);
+    }
+    return { kind: "deleted", copy: from };
+  }
+
+  /**
    * File a message that is in no folder: COPY it from the view into
    * `destination` and confirm, by X-Pm-Internal-Id, that the same message
    * arrived. A live probe (2026-11-27) showed Bridge accepts this COPY and

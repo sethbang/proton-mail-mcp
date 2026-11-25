@@ -5101,3 +5101,65 @@ describe("folder name edge cases (QA 2026-11-27)", () => {
     expect(mockMailboxCreate).not.toHaveBeenCalled();
   });
 });
+
+/** QA 2026-11-27: moving and deleting All Mail / Starred UIDs. */
+describe("ImapService acting on All Mail UIDs", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("resolves a bare destination name and refuses a label", async () => {
+    mockList.mockResolvedValue([{ path: "Folders/Work" }, { path: "Archive", specialUse: "\\Archive" }]);
+    expect(await makeService().resolveDestination("Work")).toBe("Folders/Work");
+    expect(await makeService().resolveDestination("archive")).toBe("Archive");
+    await expect(makeService().resolveDestination("Labels/X")).rejects.toThrow(/is a label/);
+  });
+
+  it("plans: real copy, already in the destination, or in no folder", async () => {
+    const service = makeService();
+    const resolve = vi.spyOn(service, "resolveRealCopy");
+    resolve.mockResolvedValueOnce({ folder: "INBOX", uid: 4 });
+    expect(await service.planFromView("All Mail", 1, "Archive")).toEqual({
+      kind: "real",
+      copy: { folder: "INBOX", uid: 4 },
+    });
+    resolve.mockResolvedValueOnce({ folder: "Archive", uid: 9 });
+    expect((await service.planFromView("All Mail", 2, "Archive")).kind).toBe("already");
+    resolve.mockResolvedValueOnce(undefined);
+    expect((await service.planFromView("All Mail", 3, "Archive")).kind).toBe("folderless");
+  });
+
+  it("moves report 'already there' instead of failing, and file folderless messages", async () => {
+    const service = makeService();
+    vi.spyOn(service, "resolveRealCopy")
+      .mockResolvedValueOnce({ folder: "Archive", uid: 9 })
+      .mockResolvedValueOnce(undefined);
+    const file = vi.spyOn(service, "fileFromView").mockResolvedValueOnce({ folder: "Archive", uid: 15 });
+    const move = vi.spyOn(service, "moveMessage");
+    expect(await service.moveFromView("All Mail", 2, "Archive")).toEqual({
+      kind: "already",
+      copy: { folder: "Archive", uid: 9 },
+    });
+    expect(await service.moveFromView("All Mail", 3, "Archive")).toEqual({
+      kind: "filed",
+      copy: { folder: "Archive", uid: 15 },
+    });
+    expect(file).toHaveBeenCalledWith("All Mail", 3, "Archive");
+    expect(move).not.toHaveBeenCalled();
+  });
+
+  it("permanently deletes a folderless message by filing it into Trash, then removing it there", async () => {
+    mockList.mockResolvedValue([{ path: "Trash", specialUse: "\\Trash" }]);
+    const service = makeService();
+    vi.spyOn(service, "resolveRealCopy").mockResolvedValueOnce(undefined);
+    vi.spyOn(service, "fileFromView").mockResolvedValueOnce({ folder: "Trash", uid: 30 });
+    const del = vi
+      .spyOn(service, "permanentlyDelete")
+      .mockResolvedValueOnce({ deleted: 1, notFound: [], failed: [], trash: "Trash" });
+    expect(await service.deleteFromView("All Mail", 3, true)).toEqual({
+      kind: "deleted",
+      copy: { folder: "Trash", uid: 30 },
+    });
+    expect(del).toHaveBeenCalledWith("Trash", [30]);
+  });
+});
