@@ -21,6 +21,7 @@ import { Client } from "@modelcontextprotocol/client";
 import type { Tool } from "@modelcontextprotocol/client";
 import * as fs from "node:fs";
 import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -592,6 +593,28 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       expect(text).toContain(`SMTP  127.0.0.1:${closedPort}`);
       expect(text).toContain("connection refused");
     }, 30_000);
+  });
+
+  describe("migrate CLI", () => {
+    it("runs as a subcommand without credentials, reading only the given file", () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmm-migrate-cli-"));
+      try {
+        const file = path.join(dir, "mcp.json");
+        fs.writeFileSync(
+          file,
+          JSON.stringify({ mcpServers: { pm: { command: "npx", args: ["-y", "proton-mail-mcp"], env: {} } } }),
+        );
+        const r = spawnSync(process.execPath, [SERVER_ENTRY, "migrate", "--config", file], {
+          env: { PATH: process.env.PATH ?? "" },
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(r.status).toBe(0);
+        expect(r.stdout).toContain("PROTONMAIL_HOST isn't set");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("doctor CLI", () => {

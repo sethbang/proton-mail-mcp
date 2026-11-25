@@ -65,6 +65,11 @@ if (process.argv[2] === "doctor") {
   const { runDoctorCli } = await import("./doctor.js");
   process.exit(await runDoctorCli(process.argv.slice(3), process.env));
 }
+// `proton-mail-mcp migrate` checks MCP client configs for what 2.0 changes.
+if (process.argv[2] === "migrate") {
+  const { runMigrateCli } = await import("./migrate.js");
+  process.exit(await runMigrateCli(process.argv.slice(3), process.env));
+}
 
 // Connection settings (SMTP + IMAP) are parsed in config.ts, shared with the
 // doctor so the two can never disagree about what the server will use.
