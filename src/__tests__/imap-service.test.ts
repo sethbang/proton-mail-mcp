@@ -3289,7 +3289,7 @@ describe("ImapService", () => {
       mockMailboxCreate.mockResolvedValue({ path: "Receipts", created: true });
       const service = makeService();
       const result = await service.createFolder("Receipts");
-      expect(result).toEqual({ created: true });
+      expect(result).toEqual({ created: true, path: "Receipts" });
       expect(mockMailboxCreate).toHaveBeenCalledWith("Receipts");
     });
 
@@ -3299,7 +3299,7 @@ describe("ImapService", () => {
       );
       const service = makeService();
       const result = await service.createFolder("Existing");
-      expect(result).toEqual({ created: false, alreadyExists: true });
+      expect(result).toEqual({ created: false, alreadyExists: true, path: "Existing" });
     });
 
     it("translates root-namespace failures into a Proton-specific hint", async () => {
@@ -3329,7 +3329,7 @@ describe("ImapService", () => {
       mockStatus.mockResolvedValue({ messages: 0 });
       const service = makeService();
       const result = await service.createFolder("Folders/MCP_Test");
-      expect(result).toEqual({ created: false, alreadyExists: true });
+      expect(result).toEqual({ created: false, alreadyExists: true, path: "Folders/MCP_Test" });
     });
 
     it("rejects path-traversal segments (symmetry with delete_folder)", async () => {
@@ -4555,5 +4555,58 @@ describe("ImapService subject matching", () => {
     await expect(makeService().resolveUidsFromCriteria("INBOX", { subject: "☕" })).rejects.toThrow(
       /no plain-ASCII word/,
     );
+  });
+});
+
+/** QA 2026-11-25: B4, B5, B8 and opaque "Command failed" errors. */
+describe("ImapService mailbox errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("B4: an existing label is reported with its real spelling", async () => {
+    mockMailboxCreate.mockRejectedValueOnce(
+      Object.assign(new Error("Command failed"), { serverResponseCode: "ALREADYEXISTS" }),
+    );
+    mockList.mockResolvedValueOnce([{ path: "Labels/QA1125Label", name: "QA1125Label" }]);
+    const result = await makeService().createLabel("qa1125label");
+    expect(result).toEqual({ created: false, alreadyExists: true, path: "Labels/QA1125Label" });
+  });
+
+  it("B5: refuses a nested label rename before Bridge can create a stray parent", async () => {
+    await expect(makeService().renameFolder("Labels/QA Renamed", "Labels/Nested/Label")).rejects.toThrow(
+      /can't be nested/,
+    );
+    expect(mockMailboxRename).not.toHaveBeenCalled();
+  });
+
+  it("explains a rename onto a name that's already taken", async () => {
+    mockMailboxRename.mockRejectedValueOnce(new Error("Command failed"));
+    mockStatus.mockResolvedValueOnce({ messages: 1 });
+    mockList.mockResolvedValueOnce([
+      { path: "Folders/A", name: "A" },
+      { path: "Labels/B", name: "B" },
+    ]);
+    await expect(makeService().renameFolder("Folders/A", "Folders/B")).rejects.toThrow(
+      /"Labels\/B" already uses that name/,
+    );
+  });
+
+  it("B8: mark_all_read on a namespace container says what it is", async () => {
+    mockSearch.mockResolvedValueOnce([]);
+    mockList.mockResolvedValueOnce([
+      { path: "Labels", name: "Labels", flags: new Set(["\\Noselect", "\\HasChildren"]), status: { messages: 0 } },
+    ]);
+    await expect(makeService().markAllRead("Labels")).rejects.toThrow(/namespace container/);
+  });
+
+  it("B8: a refused SELECT on a lingering container says what it is, not 'Command failed'", async () => {
+    mockGetMailboxLock.mockRejectedValueOnce(
+      Object.assign(new Error("Command failed"), { responseStatus: "NO", responseText: "no such mailbox" }),
+    );
+    mockList.mockResolvedValueOnce([
+      { path: "Folders/QA-1125", name: "QA-1125", flags: new Set(["\\Noselect"]), status: { messages: 0 } },
+    ]);
+    await expect(makeService().listMessages("Folders/QA-1125", 10)).rejects.toThrow(/namespace container/);
   });
 });

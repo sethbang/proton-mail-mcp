@@ -653,6 +653,32 @@ function describeMailError(error: Error, name: string): string | undefined {
   return undefined;
 }
 
+/** Strip credential-looking `key=value` pairs and mail URLs from text bound for a client. */
+function redactSecrets(text: string): string {
+  return text
+    .replace(/\b(?:user|pass|password|auth|credentials?)\s*[=:]\s*"?[^\s"]+/gi, "[REDACTED]")
+    .replace(/(?:smtp|imap):\/\/[^\s]+/gi, "[REDACTED_URL]");
+}
+
+/**
+ * The server's reason for refusing an IMAP command, when imapflow has one.
+ *
+ * imapflow reports every NO/BAD as the bare message "Command failed" and
+ * keeps the server's text in `responseText` (e.g. Bridge's "mailbox already
+ * exists"). Without it, rename/delete/select failures all read as "Command
+ * failed". Skipped for LOGIN/AUTHENTICATE, which have their own message and
+ * whose server text has no business reaching a client.
+ */
+function imapRefusalText(error: Error): string | undefined {
+  const e = error as Error & { responseText?: unknown; executedCommand?: unknown };
+  if (typeof e.responseText !== "string" || !e.responseText.trim()) return undefined;
+  if (typeof e.executedCommand === "string" && /\b(?:LOGIN|AUTHENTICATE)\b/i.test(e.executedCommand)) {
+    return undefined;
+  }
+  const text = redactSecrets(e.responseText.trim().replace(/\s+/g, " "));
+  return text.length <= 300 ? text : `${text.slice(0, 300)}…`;
+}
+
 /**
  * Produce a safe error message for MCP clients. Returns the error class name
  * and a generic category instead of the raw message, which may contain credentials.
@@ -667,6 +693,9 @@ export function sanitizeErrorMessage(error: unknown): string {
 
   const described = describeMailError(error, name);
   if (described) return described;
+
+  const refused = imapRefusalText(error);
+  if (refused) return `${name}: the mail server refused the request: ${refused}`;
 
   // Categorize by common error patterns
   const msg = error.message.toLowerCase();
@@ -708,9 +737,7 @@ export function sanitizeErrorMessage(error: unknown): string {
   // mid-word ("LLM-drive" instead of "LLM-driven mail."), which read as a
   // server bug rather than a deliberate truncation. Credential redaction has
   // already run, so longer strings are safe.
-  const sanitized = error.message
-    .replace(/\b(?:user|pass|password|auth|credentials?)\s*[=:]\s*"?[^\s"]+/gi, "[REDACTED]")
-    .replace(/(?:smtp|imap):\/\/[^\s]+/gi, "[REDACTED_URL]");
+  const sanitized = redactSecrets(error.message);
   const truncated = sanitized.length <= 500 ? sanitized : sanitized.slice(0, 500).replace(/\s\S*$/, "") + "…";
   return `${name}: ${truncated}`;
 }

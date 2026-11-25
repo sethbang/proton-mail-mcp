@@ -2875,7 +2875,9 @@ function registerTools(server: McpServer): void {
         debugLog(`[Tool] Executing tool: create_folder (path=${path})`);
         try {
           const result = await imapService.createFolder(path);
-          const msg = result.alreadyExists ? `Folder ${path} already exists.` : `Folder ${path} created.`;
+          const msg = result.alreadyExists
+            ? `Folder ${result.path} already exists${result.path !== path ? ` (spelled "${result.path}")` : ""}.`
+            : `Folder ${result.path} created.`;
           return { content: [{ type: "text" as const, text: msg }] };
         } catch (error) {
           console.error(`[Error] create_folder failed: ${error instanceof Error ? error.message : String(error)}`);

@@ -928,3 +928,27 @@ describe("sanitizeErrorMessage — tagged mail errors", () => {
     expect(sanitizeErrorMessage(err)).toBe("Error: authentication failed");
   });
 });
+
+describe("sanitizeErrorMessage: IMAP refusals", () => {
+  it("includes the server's reason instead of a bare 'Command failed'", () => {
+    const err = Object.assign(new Error("Command failed"), {
+      responseStatus: "NO",
+      responseText: "mailbox already exists",
+      executedCommand: 'A5 RENAME "Folders/A" "Folders/B"',
+    });
+    expect(sanitizeErrorMessage(err)).toBe("Error: the mail server refused the request: mailbox already exists");
+  });
+
+  it("redacts credentials in the server text", () => {
+    const err = Object.assign(new Error("Command failed"), { responseText: "bad request password=hunter2" });
+    expect(sanitizeErrorMessage(err)).not.toContain("hunter2");
+  });
+
+  it("never surfaces server text for a refused login", () => {
+    const err = Object.assign(new Error("Command failed"), {
+      responseText: "user x@y.z unknown",
+      executedCommand: 'A1 LOGIN "x@y.z" "(* value hidden *)"',
+    });
+    expect(sanitizeErrorMessage(err)).not.toContain("unknown");
+  });
+});

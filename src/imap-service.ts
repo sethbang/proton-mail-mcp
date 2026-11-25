@@ -405,6 +405,11 @@ export class ImapService {
       if (isMailboxMissingError(err)) {
         throw new Error(`Folder not found: ${folder}`);
       }
+      // A refused SELECT on something LIST still shows — e.g. a namespace
+      // container lingering after its last child was deleted — would surface
+      // as a bare "Command failed". Say what it is instead.
+      const status = (err as { responseStatus?: string }).responseStatus;
+      if (status === "NO" || status === "BAD") await this.assertSelectableFolder(folder);
       throw err;
     }
   }
@@ -1582,7 +1587,11 @@ export class ImapService {
         if (olderThan) query.before = olderThan;
 
         const result = await client.search(query, { uid: true });
-        if (!result || result.length === 0) return 0;
+        if (!result || result.length === 0) {
+          // Same guard as list/search: "Labels" isn't a mailbox with nothing unread.
+          await this.assertSelectableFolder(folder);
+          return 0;
+        }
 
         if (options.dryRun) return result.length;
 
@@ -2219,25 +2228,42 @@ export class ImapService {
    * `friendlyKind` controls the surfaced wording in the namespace-hint fallback
    * ("folder" vs "label") for unprefixed paths that Proton refuses outright.
    */
+  /**
+   * The mailbox's path as the server spells it. Bridge matches names
+   * case-insensitively when creating, but label and move paths must match
+   * exactly, so "already exists" must report the existing spelling.
+   */
+  private static async listedPath(client: ImapFlow, path: string): Promise<string> {
+    try {
+      const listed = await client.list();
+      const hit = Array.isArray(listed)
+        ? listed.find((mb) => (mb.path ?? "").toLowerCase() === path.toLowerCase())
+        : undefined;
+      return hit?.path ?? path;
+    } catch {
+      return path;
+    }
+  }
+
   private async createMailboxRaw(
     path: string,
     friendlyKind: "folder" | "label",
-  ): Promise<{ created: boolean; alreadyExists?: boolean }> {
+  ): Promise<{ created: boolean; alreadyExists?: boolean; path: string }> {
     this.log(`[IMAP] Creating ${friendlyKind} ${path}`);
     const client = this.createClient();
     try {
       await client.connect();
       try {
         await client.mailboxCreate(path);
-        return { created: true };
+        return { created: true, path };
       } catch (err) {
         const e = err as Error & { serverResponseCode?: string };
         if (e.serverResponseCode === "ALREADYEXISTS" || /already exists/i.test(e.message)) {
-          return { created: false, alreadyExists: true };
+          return { created: false, alreadyExists: true, path: await ImapService.listedPath(client, path) };
         }
         try {
           await client.status(path, { messages: true });
-          return { created: false, alreadyExists: true };
+          return { created: false, alreadyExists: true, path: await ImapService.listedPath(client, path) };
         } catch {
           // Probe failed — the mailbox really doesn't exist; the create
           // genuinely failed (not an idempotent already-exists).
@@ -2258,8 +2284,9 @@ export class ImapService {
         // (1) The exact path already exists but the status() probe didn't see it
         //     (STATUS can behave differently on Proton label-backed mailboxes) —
         //     treat as idempotent success, matching the create* contract.
-        if (existing.some((mb) => (mb.path ?? "").toLowerCase() === path.toLowerCase())) {
-          return { created: false, alreadyExists: true };
+        const sameName = existing.find((mb) => (mb.path ?? "").toLowerCase() === path.toLowerCase());
+        if (sameName) {
+          return { created: false, alreadyExists: true, path: sameName.path ?? path };
         }
 
         if (!/^(Folders|Labels)\//i.test(path)) {
@@ -2294,7 +2321,7 @@ export class ImapService {
     }
   }
 
-  async createFolder(path: string): Promise<{ created: boolean; alreadyExists?: boolean }> {
+  async createFolder(path: string): Promise<{ created: boolean; alreadyExists?: boolean; path: string }> {
     validateFolderPath(path);
     // Reject `.` and `..` segments at creation time. Previously create_folder
     // accepted them (Proton happily makes a literal `Folders/..` mailbox) but
@@ -2332,8 +2359,7 @@ export class ImapService {
     }
     const path = `Labels/${name}`;
     validateFolderPath(path);
-    const result = await this.createMailboxRaw(path, "label");
-    return { ...result, path };
+    return this.createMailboxRaw(path, "label");
   }
 
   async renameFolder(from: string, to: string): Promise<void> {
@@ -2373,6 +2399,14 @@ export class ImapService {
         `rename_folder requires the same namespace on both ends; converting between Folder and Label is not supported (got from: "${from}", to: "${to}"). Use bulk_move (for messages) or update_message_labels (to retag) explicitly.`,
       );
     }
+    // Proton labels are flat. Bridge answers a nested label target with a bare
+    // failure, after creating the missing parent (`Labels/Nested`) as a stray
+    // empty label. Refuse before anything is sent.
+    if (toNs === "labels" && to.split("/").length > 2) {
+      throw new Error(
+        `Labels can't be nested on Proton Mail, so "${to}" isn't a valid label name. Use a single name under Labels/ (e.g. "Labels/${to.split("/").slice(1).join(" ")}").`,
+      );
+    }
     this.log(`[IMAP] Renaming folder ${from} → ${to}`);
     const client = this.createClient();
     try {
@@ -2394,6 +2428,18 @@ export class ImapService {
           if (isMailboxMissingError(probeErr)) {
             throw new Error(`Folder not found: ${from}`);
           }
+        }
+        // Renaming onto a name that's taken also fails bare. Proton keeps
+        // folder and label names unique across both namespaces, so look for
+        // the target's name anywhere.
+        const leaf = (to.split("/").pop() ?? to).toLowerCase();
+        const taken = (await client.list().catch(() => [])).find(
+          (mb) => (mb.path ?? "").toLowerCase() === to.toLowerCase() || (mb.name ?? "").toLowerCase() === leaf,
+        );
+        if (taken && taken.path !== from) {
+          throw new Error(
+            `Can't rename "${from}" to "${to}": "${taken.path}" already uses that name, and Proton Mail requires folder and label names to be unique.`,
+          );
         }
         throw err;
       }
