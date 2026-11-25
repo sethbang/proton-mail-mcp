@@ -2397,14 +2397,16 @@ function registerTools(server: McpServer): void {
             return permanentDeleteRefusal("delete_message");
           }
           if (permanent) {
-            const counterpart = await imapService.findCounterpartCopy(folder, uid);
-            const success = await imapService.deleteMessage(folder, uid);
-            if (!success) {
+            // Through Trash: an expunge anywhere else only removes that
+            // folder's label (QA 2026-11-26 bug 1).
+            const result = await imapService.permanentlyDelete(folder, [uid]);
+            if (result.notFound.length) throw new Error(`Message UID ${uid} not found in ${folder}`);
+            if (result.failed.length) {
               return {
                 content: [
                   {
                     type: "text" as const,
-                    text: `Failed to delete message UID ${uid} — the server returned no confirmation.`,
+                    text: `Message UID ${uid} could not be permanently deleted: the server didn't confirm it left ${result.trash}. Check ${result.trash}; it may be there now.`,
                   },
                 ],
                 isError: true,
@@ -2414,7 +2416,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `Message UID ${uid} permanently deleted from ${folder}.${noteLine(counterpartNote(counterpart, "is gone"))}`,
+                  text: `Message UID ${uid} permanently deleted (moved to ${result.trash} and removed from there). Bridge can take a minute or two to stop showing it in All Mail.`,
                 },
               ],
             };
@@ -3136,15 +3138,22 @@ function registerTools(server: McpServer): void {
           }
           const resolvedUids = uids ?? (await imapService.resolveUidsFromCriteria(folder, match as SearchCriteria));
           const result = await imapService.bulkDelete(folder, resolvedUids, permanent);
-          const dest = permanent ? "expunged" : `moved to ${result.destination}`;
+          const dest = permanent
+            ? `permanently deleted from ${folder} (via ${result.destination})`
+            : `moved from ${folder} to ${result.destination}`;
           const notFoundInfo = formatBulkNotFound(result.notFound, !!uids, true);
+          const failed = result.failed ?? [];
+          const failedInfo = failed.length
+            ? `\n[partial] ${plural(failed.length, "message")} could not be ${permanent ? "deleted" : "moved"}: UIDs ${failed.slice(0, 50).join(", ")}.`
+            : "";
           return {
             content: [
               {
                 type: "text" as const,
-                text: `${result.deleted} message(s) ${dest} from ${folder}.${notFoundInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                text: `${plural(result.deleted, "message")} ${dest}.${notFoundInfo}${failedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
               },
             ],
+            ...(failed.length ? { isError: true } : {}),
           };
         } catch (error) {
           console.error(`[Error] bulk_delete failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -3653,7 +3662,10 @@ function registerTools(server: McpServer): void {
           }
           return {
             content: [
-              { type: "text" as const, text: `Emptied ${folder}: ${result.expunged} message(s) permanently deleted.` },
+              {
+                type: "text" as const,
+                text: `Emptied ${folder}: ${plural(result.expunged, "message")} permanently deleted.${result.failed?.length ? ` [partial] ${plural(result.failed.length, "message")} could not be deleted: UIDs ${result.failed.slice(0, 50).join(", ")}.` : ""}`,
+              },
             ],
           };
         } catch (error) {

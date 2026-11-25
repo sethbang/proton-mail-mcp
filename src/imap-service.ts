@@ -170,8 +170,19 @@ export interface BulkMoveResult {
 export interface BulkDeleteResult {
   deleted: number;
   notFound: number[];
+  /** UIDs that exist but the server refused to move or delete. */
+  failed?: number[];
   newUids?: number[]; // only when permanent=false (move to Trash supports UIDPLUS)
   destination?: string; // resolved Trash path when permanent=false
+}
+
+export interface PermanentDeleteResult {
+  /** Messages verified gone from Trash. */
+  deleted: number;
+  notFound: number[];
+  /** UIDs (in the source folder) that couldn't be deleted. */
+  failed: number[];
+  trash: string;
 }
 
 export interface BulkFlagResult {
@@ -305,6 +316,14 @@ export interface ThreadOpResult {
    * of a message you sent yourself). All Mail is left out: it holds everything.
    */
   alsoAffected: MailboxCopy[];
+}
+
+/**
+ * All Mail and Starred: views over every folder. Bridge refuses moves and
+ * expunges out of them, so mutations must start from a message's real folder.
+ */
+export function isAggregateView(path: string): boolean {
+  return /^(all mail|starred)$/i.test(path.trim());
 }
 
 /** Mailboxes that only show messages stored elsewhere: never a message's real folder. */
@@ -1673,7 +1692,11 @@ export class ImapService {
       const lock = await this.lockFolder(client, folder);
       try {
         await this.assertUidExists(client, folder, uid);
-        return await client.messageDelete(String(uid), { uid: true });
+        const ok = await client.messageDelete(String(uid), { uid: true });
+        // messageDelete is STORE +\Deleted then EXPUNGE. If the expunge was
+        // refused, don't leave the message marked \Deleted (QA 2026-11-26).
+        if (!ok) await client.messageFlagsRemove(String(uid), ["\\Deleted"], { uid: true }).catch(() => {});
+        return ok;
       } finally {
         lock.release();
       }
@@ -2327,6 +2350,81 @@ export class ImapService {
    * When permanent=false, moves to the resolved Trash folder (soft-delete).
    * When permanent=true, expunges via messageDelete.
    */
+  /**
+   * Delete messages for good, the only way Proton does it: move them to
+   * Trash, then expunge them there.
+   *
+   * Expunging in any other folder only removes that folder's label: the
+   * message survives in All Mail and its labels, in no folder at all (QA
+   * 2026-11-26 bug 1, where "permanently deleted" mail stayed readable).
+   * This moves exactly the given UIDs, takes their Trash UIDs from the
+   * move's UID map, expunges exactly those, and verifies they are gone. It
+   * never falls back to a plain EXPUNGE in Trash, which would also remove
+   * every other message there marked \Deleted.
+   */
+  async permanentlyDelete(folder: string, uids: number[]): Promise<PermanentDeleteResult> {
+    validateFolderPath(folder);
+    if (isAggregateView(folder)) {
+      throw new Error(
+        `"${folder}" only shows messages stored in other folders, so messages can't be deleted from it. Find the message in its real folder (e.g. with search_messages there) and delete it from there.`,
+      );
+    }
+    const trash = (await this.getSpecialFolders()).trash ?? "Trash";
+    this.log(`[IMAP] Permanently deleting ${uids.length} UIDs from ${folder} via ${trash}`);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      if (!client.capabilities?.has("UIDPLUS")) {
+        throw new Error(
+          "The server doesn't support UIDPLUS, so messages can't be deleted one by one without risking others in Trash. Nothing was deleted.",
+        );
+      }
+      const inTrash = folder === trash || folder.toLowerCase() === "trash";
+      let notFound: number[] = [];
+      const failed: number[] = [];
+      // Source UID -> UID in Trash.
+      const trashUid = new Map<number, number>();
+
+      const lock = await this.lockFolder(client, folder);
+      try {
+        const existing = await this.existingUidSet(client, uids);
+        notFound = uids.filter((u) => !existing.has(u));
+        const present = uids.filter((u) => existing.has(u));
+        if (inTrash) {
+          for (const u of present) trashUid.set(u, u);
+        } else if (present.length > 0) {
+          const moved = await client.messageMove(uidSet(present), trash, { uid: true });
+          if (moved === false) {
+            failed.push(...present);
+          } else {
+            for (const u of present) {
+              const t = moved.uidMap?.get(u);
+              if (t === undefined) failed.push(u);
+              else trashUid.set(u, t);
+            }
+          }
+        }
+      } finally {
+        lock.release();
+      }
+
+      if (trashUid.size > 0) {
+        const trashLock = await this.lockFolder(client, trash);
+        try {
+          const targets = [...trashUid.values()];
+          await client.messageDelete(uidSet(targets), { uid: true });
+          const left = await this.existingUidSet(client, targets);
+          for (const [source, t] of trashUid) if (left.has(t)) failed.push(source);
+        } finally {
+          trashLock.release();
+        }
+      }
+      return { deleted: trashUid.size - failed.filter((u) => trashUid.has(u)).length, notFound, failed, trash };
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
   async bulkDelete(folder: string, uids: number[], permanent: boolean): Promise<BulkDeleteResult> {
     validateFolderPath(folder);
     this.log(`[IMAP] Bulk-deleting ${uids.length} UIDs from ${folder} (permanent=${permanent})`);
@@ -2343,27 +2441,8 @@ export class ImapService {
       };
     }
 
-    const client = this.createClient();
-    try {
-      await client.connect();
-      const lock = await this.lockFolder(client, folder);
-      try {
-        const existingSet = await this.existingUidSet(client, uids);
-        const notFound = uids.filter((u) => !existingSet.has(u));
-        const toDelete = uids.filter((u) => existingSet.has(u));
-
-        if (toDelete.length === 0) {
-          return { deleted: 0, notFound };
-        }
-
-        await client.messageDelete(toDelete.join(","), { uid: true });
-        return { deleted: toDelete.length, notFound };
-      } finally {
-        lock.release();
-      }
-    } finally {
-      await client.logout().catch(() => {});
-    }
+    const result = await this.permanentlyDelete(folder, uids);
+    return { deleted: result.deleted, notFound: result.notFound, failed: result.failed, destination: result.trash };
   }
 
   /**
@@ -2912,7 +2991,10 @@ export class ImapService {
     }
   }
 
-  async emptyFolder(folder: string, options: { dryRun?: boolean } = {}): Promise<{ expunged: number }> {
+  async emptyFolder(
+    folder: string,
+    options: { dryRun?: boolean } = {},
+  ): Promise<{ expunged: number; failed?: number[] }> {
     validateFolderPath(folder);
     const dryRun = options.dryRun ?? false;
     this.log(`[IMAP] ${dryRun ? "Previewing empty of" : "Emptying"} folder ${folder}`);
@@ -2920,6 +3002,7 @@ export class ImapService {
     try {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
+      let released = false;
       try {
         const uids = (await client.search({ all: true }, { uid: true })) || [];
         if (uids.length === 0) {
@@ -2929,12 +3012,20 @@ export class ImapService {
         if (dryRun) {
           return { expunged: uids.length };
         }
-        // messageDelete performs STORE +\Deleted and EXPUNGE in one atomic step,
-        // so partial failures don't leave messages flagged-but-not-expunged.
+        const trash = (await this.getSpecialFolders()).trash ?? "Trash";
+        if (folder !== trash && folder.toLowerCase() !== "trash") {
+          // Outside Trash an expunge only removes this folder's label, so go
+          // through Trash, as a permanent delete does.
+          lock.release();
+          released = true;
+          const result = await this.permanentlyDelete(folder, uids);
+          return { expunged: result.deleted, failed: result.failed };
+        }
         await client.messageDelete(uidSet(uids), { uid: true });
-        return { expunged: uids.length };
+        const left = await this.existingUidSet(client, uids);
+        return { expunged: uids.length - left.size, failed: [...left] };
       } finally {
-        lock.release();
+        if (!released) lock.release();
       }
     } finally {
       await client.logout().catch(() => {});

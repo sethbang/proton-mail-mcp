@@ -23,6 +23,9 @@ const mockMailboxRename = vi.fn();
 const mockMailboxDelete = vi.fn();
 const mockMessageCopy = vi.fn();
 
+/** Server capabilities the mocked client reports; Bridge advertises UIDPLUS. */
+const mockCapabilities = new Map<string, boolean>([["UIDPLUS", true]]);
+
 /** What the mocked client reports as its selected mailbox (`client.mailbox`). */
 const mockSelectedMailbox: { value: false | { path: string; exists: number } } = { value: false };
 
@@ -36,6 +39,7 @@ vi.mock("imapflow", () => ({
       status: mockStatus,
       fetch: mockFetch,
       fetchOne: mockFetchOne,
+      capabilities: mockCapabilities,
       get mailbox() {
         return mockSelectedMailbox.value;
       },
@@ -3011,17 +3015,61 @@ describe("ImapService", () => {
   });
 
   describe("bulkDelete", () => {
-    it("permanent=true expunges via messageDelete", async () => {
-      mockFetch.mockImplementation(() => uidIter([1, 2]));
+    // QA 2026-11-26 bug 1: on Proton an expunge outside Trash only removes
+    // that folder's label. A permanent delete moves to Trash, then expunges
+    // exactly the moved UIDs there, then checks they're gone.
+    it("permanent=true moves to Trash, expunges exactly those UIDs there, and verifies", async () => {
+      mockList.mockResolvedValue([{ path: "Trash", specialUse: "\\Trash" }]);
+      mockFetch.mockImplementationOnce(() => uidIter([1, 2])).mockImplementationOnce(() => uidIter([]));
+      mockMessageMove.mockResolvedValueOnce({
+        uidMap: new Map([
+          [1, 201],
+          [2, 202],
+        ]),
+      });
       mockMessageDelete.mockResolvedValue(true);
 
-      const service = makeService();
-      const result = await service.bulkDelete("INBOX", [1, 2], true);
+      const result = await makeService().bulkDelete("INBOX", [1, 2], true);
 
-      expect(result.deleted).toBe(2);
-      expect(result.notFound).toEqual([]);
-      expect(result.newUids).toBeUndefined();
-      expect(mockMessageDelete).toHaveBeenCalledWith("1,2", { uid: true });
+      expect(mockMessageMove).toHaveBeenCalledWith("1:2", "Trash", { uid: true });
+      expect(mockGetMailboxLock).toHaveBeenLastCalledWith("Trash");
+      expect(mockMessageDelete).toHaveBeenCalledWith("201:202", { uid: true });
+      expect(result).toMatchObject({ deleted: 2, notFound: [], failed: [] });
+    });
+
+    it("reports a message still in Trash after the expunge as failed, not deleted", async () => {
+      mockList.mockResolvedValue([{ path: "Trash", specialUse: "\\Trash" }]);
+      mockFetch.mockImplementationOnce(() => uidIter([1])).mockImplementationOnce(() => uidIter([201]));
+      mockMessageMove.mockResolvedValueOnce({ uidMap: new Map([[1, 201]]) });
+      mockMessageDelete.mockResolvedValue(false);
+      const result = await makeService().bulkDelete("INBOX", [1], true);
+      expect(result).toMatchObject({ deleted: 0, failed: [1] });
+    });
+
+    it("expunges in place when the messages are already in Trash", async () => {
+      mockList.mockResolvedValue([{ path: "Trash", specialUse: "\\Trash" }]);
+      mockFetch.mockImplementationOnce(() => uidIter([7])).mockImplementationOnce(() => uidIter([]));
+      mockMessageDelete.mockResolvedValue(true);
+      const result = await makeService().bulkDelete("Trash", [7, 99], true);
+      expect(mockMessageMove).not.toHaveBeenCalled();
+      expect(mockMessageDelete).toHaveBeenCalledWith("7", { uid: true });
+      expect(result).toMatchObject({ deleted: 1, notFound: [99] });
+    });
+
+    it("refuses without UIDPLUS rather than risk a mailbox-wide EXPUNGE", async () => {
+      mockList.mockResolvedValue([{ path: "Trash", specialUse: "\\Trash" }]);
+      mockCapabilities.delete("UIDPLUS");
+      try {
+        await expect(makeService().bulkDelete("INBOX", [1], true)).rejects.toThrow(/UIDPLUS/);
+        expect(mockMessageDelete).not.toHaveBeenCalled();
+      } finally {
+        mockCapabilities.set("UIDPLUS", true);
+      }
+    });
+
+    it("refuses All Mail and Starred as the source", async () => {
+      await expect(makeService().bulkDelete("All Mail", [1], true)).rejects.toThrow(/real folder/);
+      await expect(makeService().bulkDelete("Starred", [1], true)).rejects.toThrow(/real folder/);
     });
 
     it("permanent=false moves to resolved Trash path and reports newUids", async () => {
@@ -3055,32 +3103,36 @@ describe("ImapService", () => {
     });
 
     it("reports notFound UIDs from the pre-check", async () => {
-      mockFetch.mockImplementation(() => uidIter([1])); // 99 is phantom
+      mockList.mockResolvedValue([{ path: "Trash", specialUse: "\\Trash" }]);
+      mockFetch.mockImplementationOnce(() => uidIter([1])).mockImplementationOnce(() => uidIter([])); // 99 is phantom
+      mockMessageMove.mockResolvedValueOnce({ uidMap: new Map([[1, 301]]) });
       mockMessageDelete.mockResolvedValue(true);
 
-      const service = makeService();
-      const result = await service.bulkDelete("INBOX", [1, 99], true);
+      const result = await makeService().bulkDelete("INBOX", [1, 99], true);
 
       expect(result.notFound).toEqual([99]);
-      expect(mockMessageDelete).toHaveBeenCalledWith("1", { uid: true });
+      expect(mockMessageMove).toHaveBeenCalledWith("1", "Trash", { uid: true });
     });
 
     it("trusts FETCH over SEARCH for the existence pre-check (regression: Proton SEARCH lag)", async () => {
-      // Reproduces a Proton Mail Bridge quirk: IMAP SEARCH can
-      // lag the live mailbox state. If pre-check trusted SEARCH, two UIDs would be
-      // (incorrectly) reported as notFound even though FETCH (= ground truth)
-      // confirms all three exist and would be deleted successfully. This locks in
-      // the contract that the pre-check uses FETCH, not SEARCH.
+      // IMAP SEARCH can lag the live mailbox on Bridge; FETCH is ground truth.
+      mockList.mockResolvedValue([{ path: "Trash", specialUse: "\\Trash" }]);
       mockSearch.mockResolvedValue([7]); // stale index — disagrees with reality
-      mockFetch.mockImplementation(() => uidIter([5, 6, 7])); // ground truth
+      mockFetch.mockImplementationOnce(() => uidIter([5, 6, 7])).mockImplementationOnce(() => uidIter([]));
+      mockMessageMove.mockResolvedValueOnce({
+        uidMap: new Map([
+          [5, 15],
+          [6, 16],
+          [7, 17],
+        ]),
+      });
       mockMessageDelete.mockResolvedValue(true);
 
-      const service = makeService();
-      const result = await service.bulkDelete("Sent", [5, 6, 7], true);
+      const result = await makeService().bulkDelete("Sent", [5, 6, 7], true);
 
       expect(result.deleted).toBe(3);
       expect(result.notFound).toEqual([]);
-      expect(mockMessageDelete).toHaveBeenCalledWith("5,6,7", { uid: true });
+      expect(mockMessageMove).toHaveBeenCalledWith("5:7", "Trash", { uid: true });
     });
   });
 
@@ -3719,7 +3771,9 @@ describe("ImapService", () => {
 
   describe("emptyFolder", () => {
     it("deletes all messages atomically via messageDelete; returns expunged count", async () => {
+      mockList.mockResolvedValue([{ path: "Trash", specialUse: "\\Trash" }]);
       mockSearch.mockResolvedValue([10, 11, 12]);
+      mockFetch.mockImplementation(() => uidIter([])); // verify: none left
       mockMessageDelete.mockResolvedValue(true);
 
       const service = makeService();
@@ -3729,6 +3783,26 @@ describe("ImapService", () => {
       expect(mockMessageDelete).toHaveBeenCalledWith("10:12", { uid: true });
       // Old code path used messageFlagsAdd + a non-existent expunge() — neither should fire now.
       expect(mockMessageFlagsAdd).not.toHaveBeenCalled();
+    });
+
+    it("empties a folder other than Trash by way of Trash (an expunge elsewhere only removes a label)", async () => {
+      mockList.mockResolvedValue([
+        { path: "Trash", specialUse: "\\Trash" },
+        { path: "Spam", specialUse: "\\Junk" },
+      ]);
+      mockSearch.mockResolvedValue([4, 5]);
+      mockFetch.mockImplementationOnce(() => uidIter([4, 5])).mockImplementationOnce(() => uidIter([]));
+      mockMessageMove.mockResolvedValueOnce({
+        uidMap: new Map([
+          [4, 40],
+          [5, 41],
+        ]),
+      });
+      mockMessageDelete.mockResolvedValue(true);
+      const result = await makeService().emptyFolder("Spam");
+      expect(mockMessageMove).toHaveBeenCalledWith("4:5", "Trash", { uid: true });
+      expect(mockMessageDelete).toHaveBeenCalledWith("40:41", { uid: true });
+      expect(result.expunged).toBe(2);
     });
 
     it("returns {expunged: 0} for empty folder without calling messageDelete", async () => {
