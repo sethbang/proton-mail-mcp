@@ -148,6 +148,71 @@ export function extractEmailAddress(fragment: string): string | null {
   return raw.length > 0 && raw.includes("@") ? raw : null;
 }
 
+export interface ParsedAddress {
+  name: string;
+  address: string;
+}
+
+/**
+ * Parse a recipient list the way people write one: `a@x.com`, `Jane Doe
+ * <jane@x.com>`, `"Doe, Jane" <jane@x.com>`, separated by commas or
+ * semicolons (QA 2026-11-25 pain point 10; each of these used to be refused).
+ *
+ * Returns every address, plus the entries that aren't one, as typed, so an
+ * error can name them. Line breaks make the whole value invalid (header
+ * injection), as do RFC 5322 groups ("Team: a@x, b@y;"), which nothing here
+ * needs.
+ */
+export function parseAddressList(value: string): { addresses: ParsedAddress[]; invalid: string[] } {
+  if (/[\r\n]/.test(value)) return { addresses: [], invalid: ["(the list contains a line break)"] };
+  const addresses: ParsedAddress[] = [];
+  const invalid: string[] = [];
+  for (const entry of addressparser(value)) {
+    if ("group" in entry && entry.group) {
+      invalid.push(`${entry.name}: (address groups aren't supported)`);
+      continue;
+    }
+    const address = ("address" in entry ? entry.address : "")?.trim() ?? "";
+    const name = (entry.name ?? "").trim();
+    if (!address && !name) continue;
+    if (!address || !isValidEmailAddress(address)) {
+      invalid.push(name && address ? `${name} <${address}>` : address || name);
+      continue;
+    }
+    addresses.push({ name, address });
+  }
+  return { addresses, invalid };
+}
+
+/** One address as a header value: `Name <a@x.com>`, `"Doe, Jane" <a@x.com>` or `a@x.com`. */
+export function formatParsedAddress(a: ParsedAddress): string {
+  if (!a.name) return a.address;
+  // Quote only names that need it (commas, quotes, brackets...): "Doe, Jane".
+  const plain = /^[\p{L}\p{N} .'!#$%&*+\-/=?^_`{|}~]+$/u.test(a.name);
+  return plain ? `${a.name} <${a.address}>` : `"${a.name.replace(/["\\]/g, "\\$&")}" <${a.address}>`;
+}
+
+/**
+ * Whether `address` reaches the account itself: the same address, or the
+ * same mailbox with a `+tag` (Proton delivers you+anything@ to you). The
+ * domain must match exactly; other aliases aren't guessed at.
+ */
+export function isSelfAddress(address: string, self: string): boolean {
+  const a = address.trim().toLowerCase();
+  const me = (extractEmailAddress(self) ?? self).trim().toLowerCase();
+  if (a === me) return true;
+  const [local, domain] = a.split("@");
+  const [myLocal, myDomain] = me.split("@");
+  return !!domain && domain === myDomain && local.replace(/\+.*$/, "") === myLocal;
+}
+
+/** Bare lowercased addresses in a list, in order; unparseable entries kept as typed (fail closed). */
+export function addressesIn(value: string | undefined): string[] {
+  if (!value) return [];
+  const { addresses, invalid } = parseAddressList(value);
+  return [...addresses.map((a) => a.address.toLowerCase()), ...invalid.map((i) => i.toLowerCase())];
+}
+
 /**
  * Build the reply-all recipient split (primary `to` + `cc`), excluding the
  * authenticated user from EVERY slot. Participants are gathered in priority
@@ -170,18 +235,16 @@ export function buildReplyAllRecipients(
   userAddress: string,
   extraCc?: string,
 ): { to: string; cc?: string } | null {
-  const self = userAddress.toLowerCase();
   const seen = new Set<string>();
   const ordered: string[] = [];
   for (const fragment of [originalFrom, originalTo, originalCc, extraCc]) {
     if (!fragment) continue;
-    for (const part of fragment.split(",")) {
-      const trimmed = part.trim();
-      if (!trimmed) continue;
-      const addr = extractEmailAddress(trimmed);
-      if (!addr || addr === self || seen.has(addr)) continue;
+    for (const parsed of parseAddressList(fragment).addresses) {
+      const addr = parsed.address.toLowerCase();
+      // Plus-addresses of the account are the account too (QA pain point 11).
+      if (isSelfAddress(addr, userAddress) || seen.has(addr)) continue;
       seen.add(addr);
-      ordered.push(trimmed);
+      ordered.push(formatParsedAddress(parsed));
     }
   }
   if (ordered.length === 0) return null;
@@ -203,16 +266,11 @@ export function buildReplyAllRecipients(
  * never silently dropped from the guard's view.
  */
 export function externalRecipientAddresses(recipientLists: (string | undefined)[], selfAddress: string): string[] {
-  const self = (extractEmailAddress(selfAddress) ?? selfAddress).trim().toLowerCase();
   const seen = new Set<string>();
   const out: string[] = [];
   for (const list of recipientLists) {
-    if (!list) continue;
-    for (const part of list.split(",")) {
-      const trimmed = part.trim();
-      if (!trimmed) continue;
-      const addr = extractEmailAddress(trimmed) ?? trimmed.toLowerCase();
-      if (addr === self || seen.has(addr)) continue;
+    for (const addr of addressesIn(list)) {
+      if (isSelfAddress(addr, selfAddress) || seen.has(addr)) continue;
       seen.add(addr);
       out.push(addr);
     }
@@ -285,10 +343,17 @@ export function isValidDateString(s: string): boolean {
  */
 export function validateBulkInput(input: { uids?: number[]; match?: Record<string, unknown> }): void {
   const hasUids = Array.isArray(input.uids) && input.uids.length > 0;
-  const hasMatch = !!input.match && Object.keys(input.match).length > 0;
+  // Keys set to undefined don't narrow anything either.
+  const criteria = input.match ? Object.values(input.match).filter((v) => v !== undefined) : [];
+  const hasMatch = criteria.length > 0;
 
   if (input.uids !== undefined && Array.isArray(input.uids) && input.uids.length === 0) {
     throw new Error("uids must contain at least one UID");
+  }
+  if (input.match !== undefined && !hasMatch && !hasUids) {
+    throw new Error(
+      "match needs at least one criterion (e.g. from, subject, since, before, seen). An empty match would select every message in the folder, so it's refused.",
+    );
   }
   if (hasUids && hasMatch) {
     throw new Error("Provide one of `uids` or `match` (got both)");
@@ -348,6 +413,7 @@ export function validateListId(value: string): string {
   return value;
 }
 
+import addressparser from "nodemailer/lib/addressparser/index.js";
 import type { PathLike } from "node:fs";
 import * as nodePath from "node:path";
 import * as nodeFs from "node:fs/promises";

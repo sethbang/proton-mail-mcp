@@ -10,6 +10,8 @@ import {
   sanitizeErrorMessage,
   assertMoveDestination,
   labelSourceMoveNote,
+  parseAddressList,
+  isSelfAddress,
   isValidDateString,
   validateBulkInput,
   permanentDeleteNeedsConfirm,
@@ -975,5 +977,51 @@ describe("move guards (QA 2026-11-25 B6, B7, pain 6)", () => {
   it("warns when moving out of a label view", () => {
     expect(labelSourceMoveNote("Labels/Work")).toMatch(/removed the label/);
     expect(labelSourceMoveNote("INBOX")).toBeUndefined();
+  });
+});
+
+describe("recipient lists (QA 2026-11-25 pain points 10-12)", () => {
+  it("accepts the forms people paste", () => {
+    const { addresses, invalid } = parseAddressList('"Doe, Jane" <jane@x.com>; Bob Smith <bob@y.org>, c@z.net');
+    expect(invalid).toEqual([]);
+    expect(addresses).toEqual([
+      { name: "Doe, Jane", address: "jane@x.com" },
+      { name: "Bob Smith", address: "bob@y.org" },
+      { name: "", address: "c@z.net" },
+    ]);
+  });
+
+  it("names the entries that aren't addresses", () => {
+    expect(parseAddressList("ok@x.com, not-an-address").invalid).toEqual(["not-an-address"]);
+    expect(parseAddressList("Jane <jane@>, ok@x.com").invalid).toEqual(["Jane <jane@>"]);
+  });
+
+  it("refuses line breaks and address groups (header injection)", () => {
+    expect(parseAddressList("a@b.c\r\nBcc: evil@x.com").invalid).toHaveLength(1);
+    expect(parseAddressList("Team: a@b.c, d@e.f;").invalid[0]).toMatch(/groups/);
+  });
+
+  it("treats the account's plus-addresses as the account, on the same domain only", () => {
+    expect(isSelfAddress("me+qa@proton.me", "me@proton.me")).toBe(true);
+    expect(isSelfAddress("ME@proton.me", "me@proton.me")).toBe(true);
+    expect(isSelfAddress("me+qa@evil.example", "me@proton.me")).toBe(false);
+    expect(isSelfAddress("mee@proton.me", "me@proton.me")).toBe(false);
+  });
+
+  it("reply-all leaves out the account's plus-addresses", () => {
+    const r = buildReplyAllRecipients("Alice <alice@x.y>", "me+qa@pm.me", "me+cc@pm.me, bob@x.y", "me@pm.me");
+    expect(r).toEqual({ to: "Alice <alice@x.y>", cc: "bob@x.y" });
+  });
+
+  it("judges a recipient by its address, not a display name that looks like the account", () => {
+    expect(externalRecipientAddresses(['"me@pm.me" <other@evil.example>'], "me@pm.me")).toEqual(["other@evil.example"]);
+    expect(externalRecipientAddresses(["Me <me+anything@pm.me>"], "me@pm.me")).toEqual([]);
+  });
+});
+
+describe("validateBulkInput: empty match (QA 2026-11-25)", () => {
+  it("explains that an empty match needs a criterion", () => {
+    expect(() => validateBulkInput({ match: {} })).toThrow(/match needs at least one criterion/);
+    expect(() => validateBulkInput({ match: { from: undefined } })).toThrow(/at least one criterion/);
   });
 });

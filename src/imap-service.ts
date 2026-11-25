@@ -1179,6 +1179,27 @@ export class ImapService {
   }
 
   /**
+   * Summaries (date, sender, subject) of up to `max` of `uids`, newest first,
+   * so a dry-run can show what it would touch instead of bare UIDs.
+   */
+  async describeUids(folder: string, uids: number[], max = 50): Promise<MessageSummary[]> {
+    validateFolderPath(folder);
+    if (uids.length === 0) return [];
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const lock = await this.lockFolder(client, folder);
+      try {
+        return (await this.fetchDatePage(client, uids, max)).messages;
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
    * Resolve UIDs from a SearchCriteria object by running an IMAP SEARCH.
    * Used as the `match` path for bulk operations.
    * Rejects `hasAttachment` since that filter requires fetching bodyStructure.

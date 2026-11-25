@@ -18,7 +18,6 @@ import type { MailSettings } from "./config.js";
 import { diagnose, formatReport } from "./doctor.js";
 import type { MailboxCopy, MessageSummary, SearchCriteria, ThreadMember, ThreadOpResult } from "./imap-service.js";
 import {
-  isValidEmailAddress,
   validateImapFlag,
   sanitizeErrorMessage,
   isValidDateString,
@@ -35,10 +34,12 @@ import {
   isValidBase64,
   isValidMimeContentType,
   looksLikeAddressInDisplayName,
-  extractEmailAddress,
   buildReplyAllRecipients,
   externalRecipientAddresses,
   labelSourceMoveNote,
+  parseAddressList,
+  formatParsedAddress,
+  addressesIn,
 } from "./validation.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
@@ -223,6 +224,25 @@ function counterpartNote(copy: MailboxCopy | undefined, verb: string): string | 
   return `Note: this message was also in ${copy.folder} (UID ${copy.uid}). Proton stores it once, so it ${verb} there too.`;
 }
 
+/**
+ * The messages a bulk dry-run would touch: date, sender and subject for up to
+ * 50 of them (QA 2026-11-25: bare UIDs gave nothing to check against). Falls
+ * back to the UIDs if the summaries can't be fetched.
+ */
+async function previewRows(folder: string, uids: number[]): Promise<string> {
+  if (uids.length === 0) return "";
+  try {
+    const rows = await imapService.describeUids(folder, uids, 50);
+    const more = uids.length > rows.length ? `\n  …and ${uids.length - rows.length} more` : "";
+    return `\n${formatMessageRows(rows)
+      .split("\n")
+      .map((l) => `  ${l}`)
+      .join("\n")}${more}`;
+  } catch {
+    return `\nUIDs (up to 50): ${uids.slice(0, 50).join(", ")}`;
+  }
+}
+
 /** A note on its own paragraph, or nothing. */
 function noteLine(note: string | undefined): string {
   return note ? `\n\n${note}` : "";
@@ -291,9 +311,26 @@ const imapConfig: ImapConfig = {
 const emailService = new EmailService(emailConfig);
 const imapService = new ImapService(imapConfig);
 
-// Validate comma-separated email addresses, rejecting dangerous characters
-function validateAddresses(value: string): boolean {
-  return value.split(",").every((addr) => isValidEmailAddress(addr.trim()));
+/**
+ * Zod check for a recipient list field: accepts the forms parseAddressList
+ * does, and names the entries it can't use instead of a generic "each address
+ * must be valid".
+ */
+function addressCheck(field: string) {
+  return (value: string, ctx: z.RefinementCtx) => {
+    const { addresses, invalid } = parseAddressList(value);
+    if (invalid.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: `${field} contains ${invalid.length === 1 ? "an entry that isn't" : "entries that aren't"} a valid email address: ${invalid
+          .slice(0, 3)
+          .map((i) => `"${i}"`)
+          .join(", ")}. Use name@example.com or "Name" <name@example.com>, separated by commas or semicolons.`,
+      });
+    } else if (addresses.length === 0) {
+      ctx.addIssue({ code: "custom", message: `${field} has no email address in it.` });
+    }
+  };
 }
 
 /**
@@ -302,13 +339,7 @@ function validateAddresses(value: string): boolean {
  * actually goes out (Proton dedupes deliveries when To/CC/BCC overlap).
  */
 function parseAddrSet(value: string | undefined): Set<string> {
-  if (!value) return new Set();
-  return new Set(
-    value
-      .split(",")
-      .map((s) => s.trim().toLowerCase())
-      .filter((s) => s.length > 0),
-  );
+  return new Set(addressesIn(value));
 }
 
 /**
@@ -326,15 +357,13 @@ function dedupeAddressList(value: string | undefined): string | undefined {
   if (!value) return value;
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const part of value.split(",")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const addr = extractEmailAddress(trimmed);
-    if (addr) {
-      if (seen.has(addr)) continue;
-      seen.add(addr);
-    }
-    out.push(trimmed);
+  // Parsed, not split on commas: "Doe, Jane" <j@x.com> is one recipient, and
+  // semicolon-separated lists come out comma-separated for SMTP.
+  for (const parsed of parseAddressList(value).addresses) {
+    const addr = parsed.address.toLowerCase();
+    if (seen.has(addr)) continue;
+    seen.add(addr);
+    out.push(formatParsedAddress(parsed));
   }
   return out.length > 0 ? out.join(", ") : undefined;
 }
@@ -576,8 +605,9 @@ function enforceOutbound(outbound: { external: string[]; blocked: boolean }): vo
  * exactly what a live call would put on the wire — minus the send, the
  * Sent-copy verification, and (for forward) the attachment byte download.
  *
- * To/Cc are shown verbatim (they're visible to every recipient anyway); Bcc is
- * shown as a count to preserve the same masking the live path uses. The
+ * To/Cc/Bcc are all shown: the preview goes only to the caller, who supplied
+ * them. (It used to mask Bcc as a count and then list the same addresses as
+ * external recipients — QA 2026-11-25 pain point 12.) The
  * `[outbound:*]` token reports the guard outcome so an agent can branch:
  * `would-block` (live send refused), `self-only-ok` (restricted, all-self), or
  * `external:N` (unrestricted, N external recipients). External addresses are
@@ -605,7 +635,9 @@ function buildSendDryRun(opts: {
 
   const lines = [`[${tokens.join(" ")}] DRY RUN — ${opts.label} was NOT sent. Resolved outbound:`, `  To: ${opts.to}`];
   if (opts.cc) lines.push(`  CC: ${opts.cc}`);
-  if (bccSet.size > 0) lines.push(`  BCC: ${bccSet.size} recipient${bccSet.size === 1 ? "" : "s"} (masked)`);
+  // The dry-run goes only to the caller, who supplied these addresses, so
+  // they're shown; the live send keeps them out of the headers others see.
+  if (bccSet.size > 0) lines.push(`  BCC: ${[...bccSet].join(", ")} (hidden from the other recipients)`);
   lines.push(`  Subject: ${opts.subject}`);
   lines.push(
     `  Body: ${opts.bodyChars} char(s)${opts.isHtml ? ", HTML" : ", plain text"}${opts.sanitized ? " (sanitized)" : ""}`,
@@ -623,6 +655,9 @@ function buildSendDryRun(opts: {
   } else {
     lines.push(`  All recipients are the authenticated account itself — a live send loops back to you.`);
   }
+  lines.push(
+    "  Not checked: whether the SMTP server is reachable and accepts the login. Run check_connection for that.",
+  );
   return { content: [{ type: "text" as const, text: lines.join("\n") }] };
 }
 
@@ -733,7 +768,7 @@ function registerTools(server: McpServer): void {
             .string()
             .min(1, "Recipient is required")
             .max(10_000, "To field too long")
-            .refine(validateAddresses, "Each 'to' address must be a valid email")
+            .superRefine(addressCheck("to"))
             .describe("Recipient email address(es). Multiple addresses can be separated by commas."),
           subject: z
             .string()
@@ -764,19 +799,19 @@ function registerTools(server: McpServer): void {
           cc: z
             .string()
             .max(10_000, "CC field too long")
-            .refine(validateAddresses, "Each CC address must be a valid email")
+            .superRefine(addressCheck("cc"))
             .optional()
             .describe("CC recipient(s), separated by commas"),
           bcc: z
             .string()
             .max(10_000, "BCC field too long")
-            .refine(validateAddresses, "Each BCC address must be a valid email")
+            .superRefine(addressCheck("bcc"))
             .optional()
             .describe("BCC recipient(s), separated by commas"),
           replyTo: z
             .string()
             .max(10_000, "Reply-To field too long")
-            .refine(validateAddresses, "Reply-To must be a valid email")
+            .superRefine(addressCheck("replyTo"))
             .optional()
             .describe(
               "Reply-To email address. Note: Proton SMTP may rewrite or ignore values that don't match authenticated identities.",
@@ -954,7 +989,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Failed to send email: ${sanitizeError(error)}`,
+                text: `${dryRun ? "Dry run stopped" : "Failed to send email"}: ${sanitizeError(error)}`,
               },
             ],
             isError: true,
@@ -999,13 +1034,13 @@ function registerTools(server: McpServer): void {
           cc: z
             .string()
             .max(10_000)
-            .refine(validateAddresses, "Each CC address must be a valid email")
+            .superRefine(addressCheck("cc"))
             .optional()
             .describe("Additional CC recipients, separated by commas"),
           bcc: z
             .string()
             .max(10_000)
-            .refine(validateAddresses, "Each BCC address must be a valid email")
+            .superRefine(addressCheck("bcc"))
             .optional()
             .describe("BCC recipients, separated by commas"),
           replyAll: z
@@ -1134,7 +1169,12 @@ function registerTools(server: McpServer): void {
         } catch (error) {
           console.error(`[Error] Failed to reply: ${error instanceof Error ? error.message : String(error)}`);
           return {
-            content: [{ type: "text" as const, text: `Failed to reply: ${sanitizeError(error)}` }],
+            content: [
+              {
+                type: "text" as const,
+                text: `${dryRun ? "Dry run stopped" : "Failed to reply"}: ${sanitizeError(error)}`,
+              },
+            ],
             isError: true,
           };
         }
@@ -1173,13 +1213,13 @@ function registerTools(server: McpServer): void {
           cc: z
             .string()
             .max(10_000)
-            .refine(validateAddresses, "Each CC address must be a valid email")
+            .superRefine(addressCheck("cc"))
             .optional()
             .describe("Additional CC recipients beyond the original to+cc, separated by commas"),
           bcc: z
             .string()
             .max(10_000)
-            .refine(validateAddresses, "Each BCC address must be a valid email")
+            .superRefine(addressCheck("bcc"))
             .optional()
             .describe("BCC recipients, separated by commas"),
           includeQuote: z
@@ -1279,7 +1319,12 @@ function registerTools(server: McpServer): void {
         } catch (error) {
           console.error(`[Error] Failed to reply-all: ${error instanceof Error ? error.message : String(error)}`);
           return {
-            content: [{ type: "text" as const, text: `Failed to reply-all: ${sanitizeError(error)}` }],
+            content: [
+              {
+                type: "text" as const,
+                text: `${dryRun ? "Dry run stopped" : "Failed to reply-all"}: ${sanitizeError(error)}`,
+              },
+            ],
             isError: true,
           };
         }
@@ -1305,7 +1350,7 @@ function registerTools(server: McpServer): void {
             .string()
             .min(1, "Recipient is required")
             .max(10_000)
-            .refine(validateAddresses, "Each 'to' address must be a valid email")
+            .superRefine(addressCheck("to"))
             .describe("Recipient email address(es), separated by commas"),
           body: z
             .string()
@@ -1329,13 +1374,13 @@ function registerTools(server: McpServer): void {
           cc: z
             .string()
             .max(10_000)
-            .refine(validateAddresses, "Each CC address must be a valid email")
+            .superRefine(addressCheck("cc"))
             .optional()
             .describe("CC recipients, separated by commas"),
           bcc: z
             .string()
             .max(10_000)
-            .refine(validateAddresses, "Each BCC address must be a valid email")
+            .superRefine(addressCheck("bcc"))
             .optional()
             .describe("BCC recipients, separated by commas"),
           includeAttachments: z
@@ -1526,7 +1571,12 @@ function registerTools(server: McpServer): void {
         } catch (error) {
           console.error(`[Error] Failed to forward: ${error instanceof Error ? error.message : String(error)}`);
           return {
-            content: [{ type: "text" as const, text: `Failed to forward: ${sanitizeError(error)}` }],
+            content: [
+              {
+                type: "text" as const,
+                text: `${dryRun ? "Dry run stopped" : "Failed to forward"}: ${sanitizeError(error)}`,
+              },
+            ],
             isError: true,
           };
         }
@@ -2478,7 +2528,7 @@ function registerTools(server: McpServer): void {
             .string()
             .min(1, "Recipient is required")
             .max(10_000)
-            .refine(validateAddresses, "Each 'to' address must be a valid email")
+            .superRefine(addressCheck("to"))
             .describe("Recipient email address(es), comma-separated"),
           subject: z
             .string()
@@ -2507,19 +2557,19 @@ function registerTools(server: McpServer): void {
           cc: z
             .string()
             .max(10_000)
-            .refine(validateAddresses, "Each CC address must be a valid email")
+            .superRefine(addressCheck("cc"))
             .optional()
             .describe("CC recipient(s), comma-separated"),
           bcc: z
             .string()
             .max(10_000)
-            .refine(validateAddresses, "Each BCC address must be a valid email")
+            .superRefine(addressCheck("bcc"))
             .optional()
             .describe("BCC recipient(s), comma-separated"),
           replyTo: z
             .string()
             .max(10_000, "Reply-To field too long")
-            .refine(validateAddresses, "Reply-To must be a valid email")
+            .superRefine(addressCheck("replyTo"))
             .optional()
             .describe(
               "Reply-To email address. Note: Proton SMTP may rewrite or ignore values that don't match authenticated identities.",
@@ -2696,7 +2746,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `[Dry-run] Would move ${existing.length} message(s) from ${folder} to ${destination}.${notFoundInfo}\nUIDs (up to 50 shown): ${existing.slice(0, 50).join(", ")}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                  text: `[Dry-run] Would move ${existing.length} message(s) from ${folder} to ${destination}.${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
                 },
               ],
             };
@@ -2783,7 +2833,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `[Dry-run] Would delete ${existing.length} message(s) from ${folder} (${permanent ? "permanent" : "to Trash"}).${notFoundInfo}\nUIDs (up to 50): ${existing.slice(0, 50).join(", ")}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                  text: `[Dry-run] Would delete ${existing.length} message(s) from ${folder} (${permanent ? "permanent" : "to Trash"}).${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
                 },
               ],
             };
@@ -2889,7 +2939,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `[Dry-run] Would update flags on ${existing.length} message(s) in ${folder}. Add: [${flagsToAdd.join(", ")}], Remove: [${flagsToRemove.join(", ")}].${notFoundInfo}\nUIDs (up to 50): ${existing.slice(0, 50).join(", ")}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                  text: `[Dry-run] Would update flags on ${existing.length} message(s) in ${folder}. Add: [${flagsToAdd.join(", ")}], Remove: [${flagsToRemove.join(", ")}].${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
                 },
               ],
             };
@@ -3197,7 +3247,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `[Dry-run] Would update labels on ${existing.length} message(s) in ${folder}. Add: [${labelsToAdd.join(", ")}], Remove: [${labelsToRemove.join(", ")}].${notFoundInfo}\nUIDs (up to 50): ${existing.slice(0, 50).join(", ")}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                  text: `[Dry-run] Would update labels on ${existing.length} message(s) in ${folder}. Add: [${labelsToAdd.join(", ")}], Remove: [${labelsToRemove.join(", ")}].${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
                 },
               ],
             };
