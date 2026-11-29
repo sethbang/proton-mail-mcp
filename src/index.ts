@@ -4613,7 +4613,9 @@ function buildServer(): McpServer {
 function wellFormedStdioTransport(): StdioServerTransport {
   const wire = new StdioServerTransport();
   const send = wire.send.bind(wire);
-  wire.send = (message) => send(wellFormedDeep(message));
+  // Round-trip first, so what is cleaned is exactly what will be serialized
+  // (toJSON applied; class instances and null-prototype objects flattened).
+  wire.send = (message) => send(wellFormedDeep(JSON.parse(JSON.stringify(message)) as typeof message));
   return wire;
 }
 
