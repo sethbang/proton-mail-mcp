@@ -1230,6 +1230,27 @@ describe("ImapService", () => {
       expect(msg.originalLength).toBe(1000);
     });
 
+    it("cuts the body on a character boundary, never inside an emoji", async () => {
+      mockFetchOne.mockResolvedValueOnce({
+        uid: 47,
+        envelope: {
+          subject: "Emoji",
+          from: [{ address: "s@example.com" }],
+          to: [],
+          date: new Date(),
+          messageId: "<e@x>",
+        },
+        flags: new Set(),
+        bodyStructure: { type: "text/plain", part: "1" },
+      });
+      mockDownloadPart("a".repeat(99) + "😀" + "b".repeat(50));
+      const msg = await new ImapService(baseConfig).readMessage("INBOX", 47, { maxBodyLength: 100 });
+      expect(msg.body).toBe("a".repeat(99));
+      expect(msg.body.isWellFormed()).toBe(true);
+      expect(msg.truncated).toBe(true);
+      expect(msg.originalLength).toBe(151);
+    });
+
     it("reads single-part text/plain with no part field on root structure", async () => {
       mockFetchOne.mockResolvedValueOnce({
         uid: 50,
@@ -4269,6 +4290,30 @@ describe("ImapService", () => {
       const result = await service.listMessages("INBOX", 10, undefined, { includeSnippet: true });
       expect(result[0].snippet).toMatch(/Hello there agent/);
       expect(result[0].snippet?.length).toBeLessThanOrEqual(201); // 200 + ellipsis
+    });
+
+    it("never splits an emoji when cutting the snippet at 200", async () => {
+      mockSearch.mockResolvedValue([1]);
+      mockFetch.mockReturnValue(
+        (async function* () {
+          yield {
+            uid: 1,
+            envelope: { date: new Date("2026-05-20"), subject: "Hi", from: [{ address: "a@b.c" }], to: [] },
+            flags: [],
+            bodyStructure: { type: "text/plain", part: "1" },
+          };
+        })(),
+      );
+      mockFetchOne.mockResolvedValue({ uid: 1, bodyStructure: { type: "text/plain", part: "1" } });
+      mockDownload.mockResolvedValue({
+        content: (async function* () {
+          yield Buffer.from("a".repeat(199) + "😀 and more text after");
+        })(),
+        meta: {},
+      });
+      const result = await makeService().listMessages("INBOX", 10, undefined, { includeSnippet: true });
+      expect(result[0].snippet).toBe("a".repeat(199) + "…");
+      expect(result[0].snippet!.isWellFormed()).toBe(true);
     });
 
     it("returns empty snippet rather than failing the row when downloadPart throws", async () => {

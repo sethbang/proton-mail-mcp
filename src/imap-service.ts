@@ -21,6 +21,7 @@ import {
   type MailboxEntry,
   type MailboxKind,
 } from "./mailbox-names.js";
+import { cutText, truncateText } from "./text.js";
 
 export type { SpecialFolders } from "./special-folders.js";
 
@@ -1014,7 +1015,9 @@ export class ImapService {
    * Prefers text/plain when available. Falls back to text/html with tags
    * stripped. Pass `preferHtml: true` to get raw HTML instead.
    *
-   * Body is truncated to `maxBodyLength` characters (default 50 000).
+   * Body is truncated to `maxBodyLength` characters (default 50 000), counted
+   * in UTF-16 code units like `originalLength`; the cut ends on a grapheme
+   * boundary, so it never splits an emoji.
    */
   async readMessage(
     folder: string,
@@ -1083,7 +1086,7 @@ export class ImapService {
         let originalLength: number | undefined;
         if (body.length > maxLen) {
           originalLength = body.length;
-          body = body.slice(0, maxLen);
+          body = cutText(body, maxLen);
           truncated = true;
         }
 
@@ -3866,7 +3869,7 @@ export class ImapService {
           raw = stripHtml(await this.downloadPart(client, msg.uid, htmlPart));
         }
         const collapsed = raw.replace(/\s+/g, " ").trim();
-        msg.snippet = collapsed.length > 200 ? collapsed.slice(0, 200) + "…" : collapsed;
+        msg.snippet = truncateText(collapsed, 200);
       } catch {
         msg.snippet = "";
       }

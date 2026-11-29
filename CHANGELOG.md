@@ -40,6 +40,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 ### Fixed
 
+- **Replies that strict JSON parsers reject.** Snippets, bodies and error texts were cut by UTF-16 length, so an emoji at the cut left half a surrogate pair. Node and Claude Desktop accept the resulting `\ud83d`, but the Python MCP SDK (pydantic-core) rejects the whole line and the call's result is lost. Cuts now end on a character (grapheme) boundary, and every message written on stdio has any remaining lone surrogate replaced with U+FFFD. That also covers the SDK's own validation errors, which echo the client's input back. `maxBodyLength` and `originalLength` count UTF-16 code units.
 - **IMAP over STARTTLS rejected Bridge's certificate** ("Host: localhost. is not cert's CN: 127.0.0.1"). It is now verified against the configured IP and, on loopback, the system certificate store. `NODE_TLS_REJECT_UNAUTHORIZED=0` is no longer needed, and the server warns while it is set.
 - **Subject search** matches the decoded subject: Bridge compares against the encoded header, so multi-word, emoji and accented subjects never matched. The same check guards the bulk `match` paths.
 - **Permanent delete really deletes**: messages are moved to Trash and removed there, the only way Proton deletes for good; 1.x expunged in place, which only removed the folder's label and left the message alive in All Mail and its labels. Failures are reported, not counted as deleted.

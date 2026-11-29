@@ -6,7 +6,7 @@
  * This MCP server provides email sending and reading functionality
  * using Proton Mail's SMTP service and Proton Mail Bridge IMAP.
  */
-import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import * as fs from "node:fs/promises";
@@ -54,6 +54,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   isTextContentType,
 } from "./validation.js";
+import { wellFormedDeep } from "./text.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
 // for the doctor and the server alike. See scrubUnexpandedPlaceholders.
@@ -2233,7 +2234,9 @@ function registerTools(server: McpServer): void {
           .max(500_000)
           .optional()
           .default(50_000)
-          .describe("Maximum body length in characters before truncation (default: 50000, min: 100, max: 500000)"),
+          .describe(
+            "Maximum body length in characters (UTF-16 code units, as JavaScript counts them) before truncation; the cut never splits an emoji or other character (default: 50000, min: 100, max: 500000)",
+          ),
         showHeaders: z
           .boolean()
           .optional()
@@ -4596,6 +4599,24 @@ function buildServer(): McpServer {
   return server;
 }
 
+/**
+ * The stdio transport, with every outgoing message made valid Unicode.
+ *
+ * A lone surrogate (from a length cut, from mail that decodes to one, or from
+ * a client's own input echoed back in a validation error) is written by
+ * JSON.stringify as "\ud83d". Node and Claude Desktop accept that; strict
+ * parsers such as pydantic-core (the Python MCP SDK) reject the whole line,
+ * and the call's result is lost. Cleaning at the transport covers tool
+ * results, errors (including the SDK's own) and notifications alike; the
+ * length cuts are also safe on their own (text.ts).
+ */
+function wellFormedStdioTransport(): StdioServerTransport {
+  const wire = new StdioServerTransport();
+  const send = wire.send.bind(wire);
+  wire.send = (message) => send(wellFormedDeep(message));
+  return wire;
+}
+
 // ─── Server Startup ─────────────────────────────────────────────────────────
 
 async function main() {
@@ -4638,7 +4659,7 @@ async function main() {
   // the same factory, so clients that have not adopted 2026-07-28 keep working.
   // Passing { legacy: "reject" } would make this server modern-only and break
   // every one of them.
-  const handle = serveStdio(() => buildServer());
+  const handle = serveStdio(() => buildServer(), { transport: wellFormedStdioTransport() });
 
   const shutdown = (): void => {
     void handle.close();

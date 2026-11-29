@@ -1124,3 +1124,20 @@ describe("buildReplyAllRecipients: extra Cc stays in Cc (QA 2026-11-27)", () => 
     });
   });
 });
+
+describe("sanitizeErrorMessage never splits an emoji when truncating", () => {
+  it("long plain error", () => {
+    const out = sanitizeErrorMessage(new Error("a".repeat(499) + "😀" + "b".repeat(100)));
+    expect(out.isWellFormed()).toBe(true);
+    expect(out.endsWith("…")).toBe(true);
+  });
+  it("long server refusal", () => {
+    const e = Object.assign(new Error("Command failed"), {
+      responseText: "x".repeat(299) + "😀" + "y".repeat(50),
+      executedCommand: "A1 UID MOVE 1 Archive",
+    });
+    const out = sanitizeErrorMessage(e);
+    expect(out.isWellFormed()).toBe(true);
+    expect(out).toContain("x".repeat(299) + "…");
+  });
+});

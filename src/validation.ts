@@ -454,6 +454,7 @@ import * as nodePath from "node:path";
 import * as nodeFs from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import sanitizeHtmlLib from "sanitize-html";
+import { cutText, truncateText } from "./text.js";
 
 /**
  * Conservative HTML allowlist for the `sanitizeHtml: true` opt-in on send /
@@ -907,7 +908,7 @@ function imapRefusalText(error: Error): string | undefined {
     return undefined;
   }
   const text = redactSecrets(e.responseText.trim().replace(/\s+/g, " "));
-  return text.length <= 300 ? text : `${text.slice(0, 300)}…`;
+  return truncateText(text, 300);
 }
 
 /**
@@ -969,7 +970,7 @@ export function sanitizeErrorMessage(error: unknown): string {
   // server bug rather than a deliberate truncation. Credential redaction has
   // already run, so longer strings are safe.
   const sanitized = redactSecrets(error.message);
-  const truncated = sanitized.length <= 500 ? sanitized : sanitized.slice(0, 500).replace(/\s\S*$/, "") + "…";
+  const truncated = sanitized.length <= 500 ? sanitized : cutText(sanitized, 500).replace(/\s\S*$/, "") + "…";
   return `${name}: ${truncated}`;
 }
 
