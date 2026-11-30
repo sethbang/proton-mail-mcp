@@ -2246,9 +2246,21 @@ export class ImapService {
    * Returns `uid: undefined` when the lookup didn't converge — the caller should
    * surface that as a best-effort miss, not an error.
    */
+  /**
+   * Sent-copy lookup schedules (waits between attempts). SMTP accepting the
+   * message is the success condition; the lookup only confirms it. "quick"
+   * (the default) gives up after ~5 s so a send doesn't hold the tool call for
+   * the ~30 s Proton can take to file the copy (Mate run 2026-11-29: most of
+   * every send was this wait); "wait" keeps the full ~30 s window.
+   */
+  static readonly SENT_LOOKUP = {
+    quick: [500, 1000, 1500, 2000],
+    wait: [500, 1000, 2000, 3500, 5500, 7500, 10000],
+  } as const;
+
   async findSentCopyMeta(
     messageId: string,
-    options: { retries?: number; backoffMs?: number[] } = {},
+    options: { budget?: "quick" | "wait"; retries?: number; backoffMs?: number[] } = {},
   ): Promise<{ uid?: number; folder: string; replyTo?: string }> {
     // Default to 8 attempts with 7 waits totaling ~30s — Proton Bridge SEARCH
     // lag occasionally exceeded the prior ~17s window under burst conditions,
@@ -2258,8 +2270,9 @@ export class ImapService {
     // value would fire only if a 9th attempt existed). The loop breaks as soon
     // as the Message-ID resolves, so a fast-converging Sent copy still returns
     // in ~1s — the long tail only kicks in when the bridge actually lags.
-    const retries = options.retries ?? 8;
-    const backoff = options.backoffMs ?? [500, 1000, 2000, 3500, 5500, 7500, 10000];
+    const schedule = ImapService.SENT_LOOKUP[options.budget ?? "quick"];
+    const backoff = options.backoffMs ?? [...schedule];
+    const retries = options.retries ?? backoff.length + 1;
     this.log(`[IMAP] Looking up Sent copy for Message-ID ${messageId} (retries=${retries})`);
 
     const client = this.createClient();

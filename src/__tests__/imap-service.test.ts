@@ -2391,6 +2391,41 @@ describe("ImapService", () => {
       expect(meta.folder).toBe("Sent");
     });
 
+    it("quick budget (the default) gives up after ~5 s and 5 attempts", async () => {
+      vi.useFakeTimers();
+      try {
+        mockList.mockResolvedValueOnce([{ path: "Sent", name: "Sent", specialUse: "\\Sent" }]);
+        mockSearch.mockResolvedValue([]);
+        mockSearch.mockClear();
+        const started = Date.now();
+        const pending = makeService().findSentCopyMeta("<never@example.com>");
+        await vi.runAllTimersAsync();
+        const meta = await pending;
+        expect(meta.uid).toBeUndefined();
+        expect(mockSearch).toHaveBeenCalledTimes(5);
+        expect(Date.now() - started).toBe(5000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('budget "wait" keeps the full ~30 s window (8 attempts)', async () => {
+      vi.useFakeTimers();
+      try {
+        mockList.mockResolvedValueOnce([{ path: "Sent", name: "Sent", specialUse: "\\Sent" }]);
+        mockSearch.mockResolvedValue([]);
+        mockSearch.mockClear();
+        const started = Date.now();
+        const pending = makeService().findSentCopyMeta("<never@example.com>", { budget: "wait" });
+        await vi.runAllTimersAsync();
+        await pending;
+        expect(mockSearch).toHaveBeenCalledTimes(8);
+        expect(Date.now() - started).toBe(30000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("falls back to the literal 'Sent' name when no \\Sent annotation is published", async () => {
       mockList.mockResolvedValueOnce([{ path: "INBOX", name: "Inbox", specialUse: "\\Inbox" }]);
       mockSearch.mockResolvedValueOnce([7]);
