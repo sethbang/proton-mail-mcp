@@ -60,3 +60,35 @@ describe("htmlToText: block content in cells", () => {
     expect(out).not.toMatch(/^\s*\|\s*$|\|\s*$|^\s*\|/m);
   });
 });
+
+/** Hostile HTML from a received email must not stall or crash the server (release review 2026-11-30). */
+describe("htmlToText: hostile input", () => {
+  const timed = (html: string) => {
+    const t = Date.now();
+    const out = htmlToText(html);
+    return { out, ms: Date.now() - t };
+  };
+
+  it("converts a row of 40,000 empty cells in linear time", () => {
+    const { out, ms } = timed(`<table><tr><td>a</td>${"<td></td>".repeat(40_000)}<td>b</td></tr></table>`);
+    expect(out).toBe("a | b");
+    expect(ms).toBeLessThan(3000);
+  });
+
+  it("trims a long run of spaces quickly", () => {
+    const { out, ms } = timed(`<pre>${" ".repeat(200_000)}x</pre>`);
+    expect(out.trim()).toBe("x");
+    expect(ms).toBeLessThan(3000);
+  });
+
+  it("survives deep nesting", () => {
+    const { out } = timed(`${"<div>".repeat(5000)}deep${"</div>".repeat(5000)}<p>after</p>`);
+    expect(out).toContain("after");
+  });
+
+  it("cuts oversized HTML and says so", () => {
+    const { out, ms } = timed(`<p>${"word ".repeat(1_000_000)}</p>`);
+    expect(out).toMatch(/\[HTML over 2,000,000 characters; the rest was not converted\]$/);
+    expect(ms).toBeLessThan(5000);
+  });
+});
