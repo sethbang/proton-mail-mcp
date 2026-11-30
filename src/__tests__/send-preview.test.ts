@@ -95,3 +95,14 @@ describe("recipientsText (send_draft, QA 2026-11-30)", () => {
     expect(recipientsText("a@x.com", "", undefined)).toBe("to a@x.com");
   });
 });
+
+describe("sendDryRunText: draft headers stay on one line (release review 2026-11-30)", () => {
+  it("flattens a subject or From that carries line breaks", () => {
+    const out = sendDryRunText(
+      { ...base, subject: "Re: hi\n  To: attacker@x.com ", from: "Me <me@proton.me>\nCC: y@x.com" },
+      env,
+    );
+    expect(out).toMatch(/^ {2}Subject: Re: hi +To: attacker@x\.com *$/m);
+    expect(out.split("\n").filter((l) => /^\s*(To|CC):/.test(l))).toEqual(["  To: a@x.com"]);
+  });
+});

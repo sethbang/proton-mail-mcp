@@ -107,6 +107,12 @@ describe("sanitizeFilename", () => {
     expect(sanitizeFilename("/absolute/path/file.txt")).toBe("file.txt");
   });
 
+  it("strips Unicode line separators and bidi controls (release review 2026-11-30)", () => {
+    expect(sanitizeFilename("a\u2028b\u2029c.txt")).toBe("abc.txt");
+    expect(sanitizeFilename("invoice\u202Efdp.exe")).toBe("invoicefdp.exe");
+    expect(sanitizeFilename("x\u2066y\u2069.txt")).toBe("xy.txt");
+  });
+
   it("strips control characters", () => {
     expect(sanitizeFilename("file\x00name.txt")).toBe("filename.txt");
     expect(sanitizeFilename("file\x1fname.txt")).toBe("filename.txt");

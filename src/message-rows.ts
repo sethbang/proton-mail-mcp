@@ -12,8 +12,12 @@ import { addressesIn, isSelfAddress } from "./validation.js";
  * stays visible (QA 2026-11-30). `\Recent` is hidden: every new IMAP session
  * sees it on new mail, so it carries no information here.
  */
-/** Control characters (line breaks included) as spaces, so one row stays one line. */
-export const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ");
+/**
+ * Control characters (line breaks included) as spaces, so one row stays one
+ * line; bidi controls, which can reorder what the line shows, dropped.
+ */
+export const oneLine = (s: string) =>
+  s.replace(/[\u202a-\u202e\u2066-\u2069]/g, "").replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ");
 
 /** A subject for a row: one line, quoted as a JSON string. */
 export const rowSubject = (subject: string) => JSON.stringify(oneLine(subject));

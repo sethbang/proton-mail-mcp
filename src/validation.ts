@@ -90,8 +90,10 @@ export function validatePartNumber(partNumber: string): string {
 export function sanitizeFilename(filename: string): string {
   // Take only the last path segment (basename)
   const basename = filename.replace(/^.*[/\\]/, "");
-  // Strip control characters and null bytes
-  const cleaned = basename.replace(/[\x00-\x1f\x7f]/g, "");
+  // Strip control characters, null bytes, Unicode line separators and bidi
+  // controls: a decoded name can carry any of them, and it is printed outside
+  // the untrusted-content fence (release review 2026-11-30).
+  const cleaned = basename.replace(/[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "");
   return cleaned || "attachment";
 }
 

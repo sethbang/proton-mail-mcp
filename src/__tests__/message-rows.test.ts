@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatMessageRows, listHeading } from "../message-rows.js";
+import { formatMessageRows, listHeading, oneLine } from "../message-rows.js";
 import type { MessageSummary } from "../imap-service.js";
 
 const SELF = "me@proton.me";
@@ -64,5 +64,11 @@ describe("formatMessageRows: sender-controlled text can't forge row fields (QA 2
       SELF,
     );
     expect(out.split("\n")).toHaveLength(1);
+  });
+});
+
+describe("oneLine (release review 2026-11-30)", () => {
+  it("drops bidi controls and flattens line breaks", () => {
+    expect(oneLine("Re: a\u202Eevil\nFrom: x\u2066y")).toBe("Re: aevil From: xy");
   });
 });

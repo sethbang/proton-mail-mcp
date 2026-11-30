@@ -2229,7 +2229,11 @@ function registerTools(server: McpServer): void {
         // Drafts keep their Bcc; show it (QA 2026-11-26: only send_draft's dry run did).
         if (msg.bcc) parts.push(`BCC: ${oneLine(msg.bcc)}`);
         const shownFlags = msg.flags.filter((f) => f !== "\\Recent");
-        parts.push(`Date: ${msg.date}`, `Message-ID: ${msg.messageId}`, `Flags: ${shownFlags.join(", ") || "none"}`);
+        parts.push(
+          `Date: ${msg.date}`,
+          `Message-ID: ${oneLine(msg.messageId ?? "")}`,
+          `Flags: ${shownFlags.join(", ") || "none"}`,
+        );
         if (showLabels) {
           const labels = await imapService.labelsForMessage(msg.messageId);
           parts.push(`Labels: ${labels.map((l) => l.replace(/^Labels\//, "")).join(", ") || "none"}`);
@@ -3257,7 +3261,7 @@ function registerTools(server: McpServer): void {
             const shared = addressesIn(to).some((a) => oldTo.has(a));
             if (!sameSubject && !shared && !replaceUnrelated) {
               throw new Error(
-                `Draft UID ${replaceDraftUid} looks unrelated ("${old.subject}" to ${old.to || "nobody"}), so it wasn't replaced. Check the UID, or pass replaceUnrelated: true to replace it anyway.`,
+                `Draft UID ${replaceDraftUid} looks unrelated (${rowSubject(old.subject)} to ${oneLine(old.to || "nobody")}), so it wasn't replaced. Check the UID, or pass replaceUnrelated: true to replace it anyway.`,
               );
             }
           }

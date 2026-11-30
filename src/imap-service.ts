@@ -13,6 +13,7 @@ import {
   assertFolderDestination,
   assertNoFlagOverlap,
   isSelfAddress,
+  sanitizeFilename,
 } from "./validation.js";
 import { SpecialFolderResolver, type SpecialFolders } from "./special-folders.js";
 import {
@@ -1636,8 +1637,10 @@ export class ImapService {
       const encodedSize = structure.size || 0;
       attachments.push({
         partNumber: structure.part || "",
-        filename: filename || "unnamed",
-        contentType: structure.type || "application/octet-stream",
+        // Sender-controlled and printed outside the untrusted-content fence:
+        // one line, no path, no bidi tricks (release review 2026-11-30).
+        filename: filename ? sanitizeFilename(filename) : "unnamed",
+        contentType: /^[\w.+-]+\/[\w.+-]+/.exec(structure.type ?? "")?.[0] ?? "application/octet-stream",
         size: ImapService.decodedSizeEstimate(encodedSize, structure.encoding),
         encodedSize,
         // Embedded in the body: marked inline, or unmarked and nameless. An

@@ -2,6 +2,7 @@
 import { htmlToText } from "./html-text.js";
 import { truncateText } from "./text.js";
 import { addressesIn, sanitizeFilename } from "./validation.js";
+import { oneLine } from "./message-rows.js";
 
 export interface SendDryRunOptions {
   label: string;
@@ -71,19 +72,21 @@ export function sendDryRunText(opts: SendDryRunOptions, env: SendDryRunEnv): str
 
   const lines = [
     `[${tokens.join(" ")}] DRY RUN — ${opts.label} was NOT sent. Resolved outbound:`,
-    `  From: ${opts.from}`,
-    `  To: ${opts.to}`,
+    // A draft's headers can come from a received message (a reply's
+    // subject): one line each, outside any fence (release review 2026-11-30).
+    `  From: ${oneLine(opts.from)}`,
+    `  To: ${oneLine(opts.to)}`,
   ];
-  if (opts.cc) lines.push(`  CC: ${opts.cc}`);
+  if (opts.cc) lines.push(`  CC: ${oneLine(opts.cc)}`);
   // The dry-run goes only to the caller, who supplied these addresses, so
   // they're shown; the live send keeps them out of the headers others see.
-  if (bccSet.size > 0) lines.push(`  BCC: ${[...bccSet].join(", ")} (hidden from the other recipients)`);
-  lines.push(`  Subject: ${opts.subject}`);
+  if (bccSet.size > 0) lines.push(`  BCC: ${oneLine([...bccSet].join(", "))} (hidden from the other recipients)`);
+  lines.push(`  Subject: ${oneLine(opts.subject)}`);
   // Proton rewrote a Reply-To to the account's address in live sends, even a
   // +alias of it (QA 2026-11-30 Pace), so the preview can't promise it.
   if (opts.replyTo)
     lines.push(
-      `  Reply-To: ${opts.replyTo} (may be rewritten to your From address on send; the result says [reply-to:rewritten] if so)`,
+      `  Reply-To: ${oneLine(opts.replyTo)} (may be rewritten to your From address on send; the result says [reply-to:rewritten] if so)`,
     );
   lines.push(
     opts.messageBytes !== undefined
