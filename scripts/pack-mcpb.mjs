@@ -54,6 +54,20 @@ try {
   const { MCPB_SIGN_CERT: cert, MCPB_SIGN_KEY: key, MCPB_SIGN_INTERMEDIATE: intermediate } = process.env;
   if (cert || key) {
     if (!cert || !key) throw new Error("Set both MCPB_SIGN_CERT and MCPB_SIGN_KEY to sign, or neither.");
+    // mcpb 2.1.2's `sign` appends the signature without declaring it in the
+    // zip's comment length, and Claude Desktop then refuses the bundle
+    // ("Invalid comment length", modelcontextprotocol/mcpb#278; fixed on main
+    // by #204, unreleased as of 2026-11-30). Its `verify` can never report
+    // "signed" either (#277, #305). Sign only with a release that has both fixes.
+    const mcpbVersion = JSON.parse(
+      fs.readFileSync(path.join(root, "node_modules", "@anthropic-ai", "mcpb", "package.json"), "utf8"),
+    ).version;
+    const [maj, min, pat] = mcpbVersion.split(".").map(Number);
+    if (maj < 2 || (maj === 2 && (min < 1 || (min === 1 && pat <= 2)))) {
+      throw new Error(
+        `Not signing: @anthropic-ai/mcpb ${mcpbVersion} writes signed bundles Claude Desktop can't open (modelcontextprotocol/mcpb#278). The unsigned bundle above is fine to ship.`,
+      );
+    }
     const mcpb = path.join(root, "node_modules", ".bin", "mcpb");
     run(
       mcpb,
