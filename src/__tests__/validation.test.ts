@@ -1159,6 +1159,55 @@ describe("sanitizeEmailHtmlWithReport (QA 2026-11-26 markdown losses)", () => {
   });
 });
 
+describe("sanitizeEmailHtmlWithReport says everything it stripped (QA 2026-11-30)", () => {
+  it("reports scripts, handlers, styles and javascript links", () => {
+    const { notes } = sanitizeEmailHtmlWithReport(
+      '<p onclick="x()" style="color:red">Hi <a href="javascript:alert(1)">link</a></p><script>alert(1)</script><img src="https://t.example/p.gif" alt="logo" onerror="y()">',
+    );
+    expect(notes).toEqual([
+      "1 remote image replaced by its alt text",
+      "1 <script> element removed",
+      "1 event-handler attribute removed",
+      "1 inline style removed",
+      "1 link with a disallowed scheme (e.g. javascript:) removed",
+    ]);
+  });
+
+  it("counts hostile variants without echoing them", () => {
+    const { notes } = sanitizeEmailHtmlWithReport(
+      '<P ONCLICK="STEAL1()">a</P><a href="&#106;avascript:XLINK9">b</a><script>NEVER7',
+    );
+    const text = notes.join(" ");
+    expect(text).toContain("1 event-handler attribute removed");
+    expect(text).toContain("1 link with a disallowed scheme (e.g. javascript:) removed");
+    for (const leak of ["STEAL1", "XLINK9", "NEVER7", "ONCLICK", "onclick"]) expect(text).not.toContain(leak);
+  });
+
+  it("output is unchanged by the tally", () => {
+    const fixtures = [
+      '<p onclick="x()" style="color:red">Hi <a href="javascript:alert(1)">link</a></p><script>alert(1)</script>',
+      '<P ONCLICK="STEAL1()">a</P><a href="&#106;avascript:XLINK9">b</a><script>NEVER7',
+      '<table><tr><td class="c" data-x="1">x</td></tr></table><iframe src="https://e.example"></iframe>',
+      '<p><img src="cid:inline" width="3"><a href="mailto:a@b.c" target="_blank">m</a></p>',
+    ];
+    for (const f of fixtures) {
+      const tally = { tags: {}, handlers: 0, styles: 0, attributes: 0, links: 0 };
+      expect(sanitizeEmailHtml(f, tally)).toBe(sanitizeEmailHtml(f));
+    }
+  });
+
+  it("counts other dropped attributes and tags", () => {
+    const { notes } = sanitizeEmailHtmlWithReport(
+      '<table><tr><td class="c" data-x="1">x</td></tr></table><iframe src="https://e.example"></iframe><style>p{}</style>',
+    );
+    expect(notes).toEqual([
+      "1 <style> element removed",
+      "1 <iframe> tag removed (any text inside kept)",
+      "2 other attributes removed",
+    ]);
+  });
+});
+
 describe("isTextContentType (download_attachment asText)", () => {
   it("accepts text-like types and refuses binary ones", () => {
     for (const t of [

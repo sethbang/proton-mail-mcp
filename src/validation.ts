@@ -516,7 +516,8 @@ export function sanitizeEmailHtmlWithReport(html: string): { html: string; notes
       if (text) withAlt++;
       return text ? `[${escapeText(text)}]` : "";
     });
-  const out = sanitizeEmailHtml(pre)
+  const tally: StripTally = { tags: {}, handlers: 0, styles: 0, attributes: 0, links: 0 };
+  const out = sanitizeEmailHtml(pre, tally)
     .replace(/<p>\s*<\/p>/g, "")
     .replace(/([☐☑]) {2,}/g, "$1 ");
   const notes: string[] = [];
@@ -531,6 +532,7 @@ export function sanitizeEmailHtmlWithReport(html: string): { html: string; notes
     notes.push(`${n} remote image${n === 1 ? "" : "s"} without alt text removed`);
   }
   if (checkboxes) notes.push(`${checkboxes} task checkbox${checkboxes === 1 ? "" : "es"} shown as ☐/☑`);
+  notes.push(...tallyNotes(tally));
   return { html: out, notes };
 }
 
@@ -539,56 +541,113 @@ function escapeText(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-export function sanitizeEmailHtml(html: string): string {
+/** The sending allowlist, shared by the sanitizer and the tally that reports what it dropped. */
+const ALLOWED_TAGS: string[] = [
+  "p",
+  "br",
+  "b",
+  "i",
+  "em",
+  "strong",
+  "u",
+  "s",
+  "del",
+  "strike",
+  "code",
+  "pre",
+  "blockquote",
+  "ul",
+  "ol",
+  "li",
+  "hr",
+  "a",
+  "img",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "span",
+  "div",
+  "table",
+  "thead",
+  "tbody",
+  "tr",
+  "th",
+  "td",
+];
+const ALLOWED_ATTRIBUTES: Record<string, string[]> = {
+  a: ["href", "title"],
+  img: ["src", "alt", "title"],
+};
+const ALLOWED_SCHEMES = ["mailto", "http", "https"];
+const ALLOWED_SCHEMES_BY_TAG: Record<string, string[]> = { img: ["cid", "data"] };
+/** sanitize-html's default nonTextTags: dropped with everything inside them. */
+const CONTENT_DROPPING_TAGS = new Set(["script", "style", "textarea", "option"]);
+const URL_ATTRIBUTES = new Set(["href", "src"]);
+
+/** What the allowlist dropped, by kind. Counts only: never names or values from the input. */
+export type StripTally = {
+  tags: Record<string, number>;
+  handlers: number;
+  styles: number;
+  attributes: number;
+  links: number;
+};
+
+/** Record what the allowlist will drop from one opening tag. */
+function tallyTag(tally: StripTally, name: string, attribs: Record<string, string>): void {
+  if (!ALLOWED_TAGS.includes(name)) {
+    tally.tags[name] = (tally.tags[name] ?? 0) + 1;
+    return;
+  }
+  const allowed = ALLOWED_ATTRIBUTES[name] ?? [];
+  for (const [attr, value] of Object.entries(attribs)) {
+    if (!allowed.includes(attr)) {
+      if (attr.startsWith("on")) tally.handlers++;
+      else if (attr === "style") tally.styles++;
+      else tally.attributes++;
+    } else if (URL_ATTRIBUTES.has(attr)) {
+      // Browsers ignore whitespace and control characters inside a scheme.
+      const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(value.replace(/[\x00-\x20]/g, ""))?.[1]?.toLowerCase();
+      if (scheme && !(ALLOWED_SCHEMES_BY_TAG[name] ?? ALLOWED_SCHEMES).includes(scheme)) tally.links++;
+    }
+  }
+}
+
+/** Notes for a tally, in a fixed order. */
+function tallyNotes(t: StripTally): string[] {
+  const n = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+  const notes: string[] = [];
+  const names = Object.keys(t.tags).sort();
+  for (const name of names.filter((x) => CONTENT_DROPPING_TAGS.has(x))) {
+    notes.push(`${n(t.tags[name], `<${name}> element`, `<${name}> elements`)} removed`);
+  }
+  for (const name of names.filter((x) => !CONTENT_DROPPING_TAGS.has(x))) {
+    notes.push(`${n(t.tags[name], `<${name}> tag`, `<${name}> tags`)} removed (any text inside kept)`);
+  }
+  if (t.handlers) notes.push(`${n(t.handlers, "event-handler attribute", "event-handler attributes")} removed`);
+  if (t.styles) notes.push(`${n(t.styles, "inline style", "inline styles")} removed`);
+  if (t.links) {
+    notes.push(`${n(t.links, "link", "links")} with a disallowed scheme (e.g. javascript:) removed`);
+  }
+  if (t.attributes) notes.push(`${n(t.attributes, "other attribute", "other attributes")} removed`);
+  return notes;
+}
+
+export function sanitizeEmailHtml(html: string, tally?: StripTally): string {
   return sanitizeHtmlLib(html, {
-    allowedTags: [
-      "p",
-      "br",
-      "b",
-      "i",
-      "em",
-      "strong",
-      "u",
-      "s",
-      "del",
-      "strike",
-      "code",
-      "pre",
-      "blockquote",
-      "ul",
-      "ol",
-      "li",
-      "hr",
-      "a",
-      "img",
-      "h1",
-      "h2",
-      "h3",
-      "h4",
-      "h5",
-      "h6",
-      "span",
-      "div",
-      "table",
-      "thead",
-      "tbody",
-      "tr",
-      "th",
-      "td",
-    ],
-    allowedAttributes: {
-      a: ["href", "title"],
-      img: ["src", "alt", "title"],
-    },
-    allowedSchemes: ["mailto", "http", "https"],
-    allowedSchemesByTag: {
-      img: ["cid", "data"],
-    },
+    allowedTags: ALLOWED_TAGS,
+    allowedAttributes: ALLOWED_ATTRIBUTES,
+    allowedSchemes: ALLOWED_SCHEMES,
+    allowedSchemesByTag: ALLOWED_SCHEMES_BY_TAG,
     // A remote image loses its src (beacons), which used to leave an empty
     // <img /> behind; drop the tag instead (QA 2026-11-25).
     exclusiveFilter: (frame) => frame.tag === "img" && !frame.attribs.src,
     disallowedTagsMode: "discard",
     parser: { lowerCaseTags: true, lowerCaseAttributeNames: true },
+    ...(tally ? { onOpenTag: (name: string, attribs: Record<string, string>) => tallyTag(tally, name, attribs) } : {}),
   });
 }
 
