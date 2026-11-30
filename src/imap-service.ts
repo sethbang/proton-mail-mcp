@@ -351,6 +351,12 @@ export interface PerFolderResult {
   failed?: number[];
   /** UIDs where a flag change didn't stick. */
   notApplied?: number[];
+  /** The moved messages' UIDs in the destination (move_thread, soft delete_thread). */
+  newUids?: number[];
+  /** None of this folder's members were there at action time (Bridge may be catching up). */
+  gone?: true;
+  /** Why this folder was left alone, e.g. "already in Archive". */
+  skipped?: string;
   error?: string;
 }
 
@@ -3903,10 +3909,16 @@ export class ImapService {
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       if (folder === destination) {
         // Skip self-move to avoid IMAP errors when one of the walked folders == destination.
-        return { folder, affected: 0, notFound: [] };
+        return { folder, affected: 0, notFound: [], skipped: `already in ${destination}` };
       }
       const r = await this.bulkMove(folder, uids, destination);
-      return { folder, affected: r.moved, notFound: r.notFound, failed: r.failed };
+      return {
+        folder,
+        affected: r.moved,
+        notFound: r.notFound,
+        failed: r.failed,
+        ...(r.newUids.length ? { newUids: r.newUids } : {}),
+      };
     });
   }
 
@@ -3915,10 +3927,16 @@ export class ImapService {
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       // Already in Trash: nothing to move.
       if (trash !== undefined && folder.toLowerCase() === trash.toLowerCase()) {
-        return { folder, affected: 0, notFound: [] };
+        return { folder, affected: 0, notFound: [], skipped: `already in ${trash}` };
       }
       const r = await this.bulkDelete(folder, uids, permanent);
-      return { folder, affected: r.deleted, notFound: r.notFound, failed: r.failed };
+      return {
+        folder,
+        affected: r.deleted,
+        notFound: r.notFound,
+        failed: r.failed,
+        ...(r.newUids?.length ? { newUids: r.newUids } : {}),
+      };
     });
   }
 
@@ -3938,9 +3956,10 @@ export class ImapService {
   /**
    * Re-resolve current UIDs in `folder` for any of the given Message-IDs. Used
    * by threadOp to sidestep stale-UID accounting on Proton's label model: when
-   * a thread member is moved out of one folder, Proton may cascade the change
-   * into another folder's view (e.g., moving from INBOX to Trash strips the
-   * `All Mail` label too, since All Mail excludes Trash). If we operated on
+   * a thread member is moved out of one folder, Proton applies the change to
+   * the message, so other folders' views change too, on Bridge's schedule
+   * (e.g. moving from INBOX to Trash drops the INBOX copy; All Mail, which
+   * includes Trash on Bridge, keeps listing it). If we operated on
    * upfront-snapshotted UIDs we'd see them as `notFound` even though the
    * underlying message did move. Re-resolving by Message-ID at the moment we
    * touch each folder produces accurate per-folder accounting.
@@ -4000,7 +4019,7 @@ export class ImapService {
         // a clean 0/0, not as spurious notFound entries.
         const currentUids = await this.resolveUidsByMessageIds(folder, [...messageIds]);
         if (currentUids.length === 0) {
-          perFolder.push({ folder, affected: 0, notFound: [] });
+          perFolder.push({ folder, affected: 0, notFound: [], gone: true });
           continue;
         }
         const r = await op(folder, currentUids);

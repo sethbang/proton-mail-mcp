@@ -4503,7 +4503,8 @@ describe("ImapService", () => {
       const service = makeService();
       const result = await service.moveThread("<m@id>", "Archive", false);
 
-      expect(result.perFolder).toEqual([{ folder: "INBOX", affected: 1, notFound: [] }]);
+      // moveThread returns destination UIDs (QA 2026-11-30)
+      expect(result.perFolder).toEqual([{ folder: "INBOX", affected: 1, notFound: [], newUids: [442] }]);
       expect(result.total).toBe(1);
     });
 
@@ -4605,9 +4606,10 @@ describe("ImapService", () => {
 
       const inbox = result.perFolder.find((p) => p.folder === "INBOX");
       const allMail = result.perFolder.find((p) => p.folder === "All Mail");
-      expect(inbox).toEqual({ folder: "INBOX", affected: 1, notFound: [] });
-      // Critical assertion: All Mail reports clean 0/0, NOT { affected: 0, notFound: [27] }.
-      expect(allMail).toEqual({ folder: "All Mail", affected: 0, notFound: [] });
+      expect(inbox).toEqual({ folder: "INBOX", affected: 1, notFound: [], newUids: [99] });
+      // Critical assertion: All Mail reports 0 and no notFound, NOT { affected: 0, notFound: [27] };
+      // threadOp marks a folder gone when re-resolution is empty.
+      expect(allMail).toEqual({ folder: "All Mail", affected: 0, notFound: [], gone: true });
       expect(result.total).toBe(1);
     });
   });
@@ -4888,7 +4890,8 @@ describe("ImapService", () => {
 
       expect(bulkMove).not.toHaveBeenCalled();
       expect(result.total).toBe(0);
-      expect(result.perFolder).toEqual([{ folder: "Trash", affected: 0, notFound: [] }]);
+      // deleteThread soft skips Trash with a reason
+      expect(result.perFolder).toEqual([{ folder: "Trash", affected: 0, notFound: [], skipped: "already in Trash" }]);
     });
   });
 });

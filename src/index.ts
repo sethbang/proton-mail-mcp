@@ -59,7 +59,13 @@ import { wellFormedDeep, fenceToken, plural } from "./text.js";
 import { formatMessageRows, listHeading, pageCountText } from "./message-rows.js";
 import { sendDryRunText, sendResultTokens, type SendDryRunOptions } from "./send-preview.js";
 import { formatMessageActionPreview } from "./message-preview.js";
-import { formatCopies, formatThreadPreview, threadMoveSkip } from "./thread-preview.js";
+import {
+  formatCopies,
+  formatThreadPreview,
+  formatThreadResult,
+  threadMoveSkip,
+  threadResultIsPartial,
+} from "./thread-preview.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
 // for the doctor and the server alike. See scrubUnexpandedPlaceholders.
@@ -975,38 +981,10 @@ function buildSendDryRun(opts: SendDryRunOptions): { content: { type: "text"; te
   return { content: [{ type: "text" as const, text }] };
 }
 
-function formatThreadResult(result: ThreadOpResult, verb: string, destination?: string): string {
-  const partial = threadResultIsPartial(result);
-  const lines = [
-    `${partial ? "[partial] " : ""}${verb} ${plural(result.total, "message")} across ${plural(result.perFolder.length, "folder")}${destination ? ` (destination: ${destination})` : ""}:`,
-  ];
-  for (const p of result.perFolder) {
-    const notFoundStr = p.notFound.length > 0 ? `, ${p.notFound.length} not found` : "";
-    const failedStr = p.failed?.length ? `, ${p.failed.length} refused (UIDs ${p.failed.slice(0, 20).join(", ")})` : "";
-    const notAppliedStr = p.notApplied?.length
-      ? `, change didn't stick on ${p.notApplied.length} (UIDs ${p.notApplied.slice(0, 20).join(", ")}; Bridge may still be syncing, so retry in a minute)`
-      : "";
-    const errStr = p.error ? `, error: ${p.error}` : "";
-    lines.push(`  ${p.folder}: ${p.affected} affected${notFoundStr}${failedStr}${notAppliedStr}${errStr}`);
-  }
-  if (result.alsoAffected.length > 0) {
-    lines.push(
-      `Also shown in, and changing with them: ${formatCopies(result.alsoAffected)} (Bridge can take a minute or two to show it).`,
-    );
-  }
-  if (partial) lines.push("Some messages were not changed; see the counts above. Nothing else was rolled back.");
-  return lines.join("\n");
-}
-
-/** Whether any folder in a thread operation failed or refused messages (QA 2026-11-26). */
-function threadResultIsPartial(result: ThreadOpResult): boolean {
-  return result.perFolder.some((p) => !!p.error || (p.failed?.length ?? 0) > 0 || (p.notApplied?.length ?? 0) > 0);
-}
-
 /** A thread operation's tool result, an error when it only partly succeeded. */
-function threadResult(result: ThreadOpResult, verb: string, destination?: string) {
+function threadResult(result: ThreadOpResult, verb: string, destination?: string, newUidsIn?: string) {
   return {
-    content: [{ type: "text" as const, text: formatThreadResult(result, verb, destination) }],
+    content: [{ type: "text" as const, text: formatThreadResult(result, verb, destination, newUidsIn) }],
     ...(threadResultIsPartial(result) ? { isError: true } : {}),
   };
 }
@@ -4449,7 +4427,8 @@ function registerTools(server: McpServer): void {
             return { content: [{ type: "text" as const, text }] };
           }
           const result = await imapService.deleteThread(messageId, permanent, acrossFolders);
-          return threadResult(result, permanent ? "Permanently deleted" : "Moved to Trash");
+          const trashName = permanent ? undefined : ((await imapService.getSpecialFolders()).trash ?? "Trash");
+          return threadResult(result, permanent ? "Permanently deleted" : "Moved to Trash", undefined, trashName);
         } catch (error) {
           console.error(`[Error] delete_thread failed: ${error instanceof Error ? error.message : String(error)}`);
           return {

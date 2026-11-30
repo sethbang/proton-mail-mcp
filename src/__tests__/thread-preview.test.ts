@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatThreadPreview, threadMoveSkip } from "../thread-preview.js";
+import { formatThreadPreview, formatThreadResult, threadMoveSkip } from "../thread-preview.js";
 import type { ThreadMember } from "../imap-service.js";
 
 const row = (folder: string, uid: number): ThreadMember =>
@@ -27,5 +27,41 @@ describe("thread dry runs promise only what the live run does", () => {
 
   it("counts every row when nothing is skipped (flag_thread)", () => {
     expect(formatThreadPreview([row("All Mail", 1), row("INBOX", 2)], count, true)).toContain("Would act on 2:");
+  });
+});
+
+describe("formatThreadResult (QA 2026-11-30)", () => {
+  it("formatThreadResult: skipped and gone folders", () => {
+    const text = formatThreadResult(
+      {
+        total: 2,
+        alsoAffected: [],
+        perFolder: [
+          { folder: "INBOX", affected: 2, notFound: [], newUids: [51, 52] },
+          { folder: "Archive", affected: 0, notFound: [], skipped: "already in Archive" },
+          { folder: "Sent", affected: 0, notFound: [], gone: true },
+        ],
+      },
+      "Moved",
+      "Archive",
+    );
+    expect(text.split("\n")).toEqual([
+      "Moved 2 messages across 3 folders (destination: Archive):",
+      "  INBOX: 2 affected; now UIDs 51, 52 in Archive",
+      "  Archive: skipped (already in Archive)",
+      "  Sent: nothing left to act on (Bridge may still be catching up after an earlier step; check with get_thread in a minute)",
+      "Counts can lag while Bridge syncs: Proton applies a change to the message, so a copy changed through another folder may show 0 here.",
+    ]);
+  });
+
+  it("names where new UIDs are when there is no destination", () => {
+    const text = formatThreadResult(
+      { total: 1, alsoAffected: [], perFolder: [{ folder: "INBOX", affected: 1, notFound: [], newUids: [7] }] },
+      "Moved to Trash",
+      undefined,
+      "Trash",
+    );
+    expect(text).toContain("  INBOX: 1 affected; now UID 7 in Trash");
+    expect(text).not.toContain("Counts can lag");
   });
 });

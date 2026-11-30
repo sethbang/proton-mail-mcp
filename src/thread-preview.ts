@@ -1,5 +1,6 @@
 /** Dry-run previews for the thread tools (move_thread, delete_thread, flag_thread). */
-import type { MailboxCopy, ThreadMember } from "./imap-service.js";
+import type { MailboxCopy, ThreadMember, ThreadOpResult } from "./imap-service.js";
+import { plural } from "./text.js";
 
 /**
  * Build the dry-run preview line for a thread operation. When `acrossFolders`
@@ -62,4 +63,61 @@ export function threadMoveSkip(destination: string | undefined): (m: ThreadMembe
     if (destination && m.folder.toLowerCase() === destination.toLowerCase()) return `already in ${m.folder}`;
     return undefined;
   };
+}
+
+/** Whether any folder in a thread operation failed or refused messages (QA 2026-11-26). */
+export function threadResultIsPartial(result: ThreadOpResult): boolean {
+  return result.perFolder.some((p) => !!p.error || (p.failed?.length ?? 0) > 0 || (p.notApplied?.length ?? 0) > 0);
+}
+
+/**
+ * A live thread operation's result, one line per folder acted on. Moves name
+ * the messages' new UIDs (in `newUidsIn`, default the destination); a folder
+ * left alone says why; a folder whose members were gone at action time says
+ * Bridge may be catching up instead of reading "0 affected" (QA 2026-11-30).
+ */
+export function formatThreadResult(
+  result: ThreadOpResult,
+  verb: string,
+  destination?: string,
+  newUidsIn: string | undefined = destination,
+): string {
+  const partial = threadResultIsPartial(result);
+  const lines = [
+    `${partial ? "[partial] " : ""}${verb} ${plural(result.total, "message")} across ${plural(result.perFolder.length, "folder")}${destination ? ` (destination: ${destination})` : ""}:`,
+  ];
+  for (const p of result.perFolder) {
+    if (p.skipped && !p.error) {
+      lines.push(`  ${p.folder}: skipped (${p.skipped})`);
+      continue;
+    }
+    if (p.gone && !p.error) {
+      lines.push(
+        `  ${p.folder}: nothing left to act on (Bridge may still be catching up after an earlier step; check with get_thread in a minute)`,
+      );
+      continue;
+    }
+    const newUidsStr = p.newUids?.length
+      ? `; now ${p.newUids.length === 1 ? "UID" : "UIDs"} ${p.newUids.join(", ")}${newUidsIn ? ` in ${newUidsIn}` : ""}`
+      : "";
+    const notFoundStr = p.notFound.length > 0 ? `, ${p.notFound.length} not found` : "";
+    const failedStr = p.failed?.length ? `, ${p.failed.length} refused (UIDs ${p.failed.slice(0, 20).join(", ")})` : "";
+    const notAppliedStr = p.notApplied?.length
+      ? `, change didn't stick on ${p.notApplied.length} (UIDs ${p.notApplied.slice(0, 20).join(", ")}; Bridge may still be syncing, so retry in a minute)`
+      : "";
+    const errStr = p.error ? `, error: ${p.error}` : "";
+    lines.push(`  ${p.folder}: ${p.affected} affected${notFoundStr}${failedStr}${notAppliedStr}${errStr}${newUidsStr}`);
+  }
+  if (result.alsoAffected.length > 0) {
+    lines.push(
+      `Also shown in, and changing with them: ${formatCopies(result.alsoAffected)} (Bridge can take a minute or two to show it).`,
+    );
+  }
+  if (result.perFolder.some((p) => p.gone && !p.error)) {
+    lines.push(
+      "Counts can lag while Bridge syncs: Proton applies a change to the message, so a copy changed through another folder may show 0 here.",
+    );
+  }
+  if (partial) lines.push("Some messages were not changed; see the counts above. Nothing else was rolled back.");
+  return lines.join("\n");
 }
