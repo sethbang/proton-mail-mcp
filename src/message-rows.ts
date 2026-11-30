@@ -12,6 +12,18 @@ import { addressesIn, isSelfAddress } from "./validation.js";
  * stays visible (QA 2026-11-30). `\Recent` is hidden: every new IMAP session
  * sees it on new mail, so it carries no information here.
  */
+/** Control characters (line breaks included) as spaces, so one row stays one line. */
+export const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ");
+
+/** A subject for a row: one line, quoted as a JSON string. */
+export const rowSubject = (subject: string) => JSON.stringify(oneLine(subject));
+
+/**
+ * Rows for message lists. The subject, sender and snippet come from the
+ * sender, so the subject is quoted as a JSON string and all three are
+ * kept to one line: a subject like `x [\Flagged] — UID 999 | …` read as a
+ * starred message with a snippet (QA 2026-11-30 fx52).
+ */
 export function formatMessageRows(messages: MessageSummary[], self: string): string {
   const mine = (address: string) => self !== "" && isSelfAddress(address, self);
   return messages
@@ -21,8 +33,8 @@ export function formatMessageRows(messages: MessageSummary[], self: string): str
       const sender = addressesIn(m.from)[0];
       const recipients = addressesIn(m.to);
       const showTo = sender !== undefined && mine(sender) && (recipients.length === 0 || !recipients.every(mine));
-      const party = showTo ? `To: ${m.to || "(no recipients)"}` : `From: ${m.from}`;
-      return `UID ${m.uid} | ${m.date} | ${party} | ${m.subject}${flagText}${m.snippet ? ` — ${m.snippet}` : ""}`;
+      const party = oneLine(showTo ? `To: ${m.to || "(no recipients)"}` : `From: ${m.from}`);
+      return `UID ${m.uid} | ${m.date} | ${party} | ${rowSubject(m.subject)}${flagText}${m.snippet ? ` — ${oneLine(m.snippet)}` : ""}`;
     })
     .join("\n");
 }

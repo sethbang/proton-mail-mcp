@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { ImapService, uidSet } from "../imap-service.js";
 import { assertMoveDestination } from "../validation.js";
 import type { ThreadMember } from "../imap-service.js";
@@ -3634,6 +3634,14 @@ describe("ImapService", () => {
   });
 
   describe("renameFolder", () => {
+    it("says a rename to the same name has nothing to do (QA 2026-11-30 fx52)", async () => {
+      await expect(makeService().renameFolder("Folders/Same", "Folders/Same")).rejects.toThrow(
+        /already named "Folders\/Same"/,
+      );
+      await expect(makeService().renameFolder("Folders/Same", "Same")).rejects.toThrow(/already named/);
+      expect(mockMailboxRename).not.toHaveBeenCalled();
+    });
+
     it("renames a folder under Folders/", async () => {
       mockMailboxRename.mockResolvedValue({ newPath: "Folders/Renamed" });
       const service = makeService();
@@ -3806,7 +3814,7 @@ describe("ImapService", () => {
     });
 
     it("moves the subtree's mail before deleting when moveContentsTo is given", async () => {
-      mockList.mockResolvedValueOnce([{ path: "Folders/QA" }, { path: "Folders/QA/Child" }]);
+      mockList.mockResolvedValueOnce([{ path: "Folders/QA" }, { path: "Folders/QA/Child" }, { path: "Archive" }]);
       mockStatus.mockResolvedValueOnce({ messages: 2 }).mockResolvedValueOnce({ messages: 1 });
       mockSearch.mockResolvedValueOnce([1, 2]).mockResolvedValueOnce([5]);
       mockMessageMove.mockResolvedValueOnce({ uidMap: new Map() }).mockResolvedValueOnce({ uidMap: new Map() });
@@ -3818,8 +3826,32 @@ describe("ImapService", () => {
       expect(mockMailboxDelete).toHaveBeenCalledWith("Folders/QA");
     });
 
+    it("moveContentsTo: a missing destination fails before anything moves, dry run or live (QA 2026-11-30 fx52)", async () => {
+      for (const dryRun of [true, false]) {
+        mockList.mockResolvedValueOnce([{ path: "Folders/QA" }, { path: "Archive" }]);
+        await expect(makeService().deleteFolder("Folders/QA", { moveContentsTo: "Nowhere", dryRun })).rejects.toThrow(
+          /Destination folder not found: Nowhere\. Nothing was deleted/,
+        );
+      }
+      expect(mockMessageMove).not.toHaveBeenCalled();
+      expect(mockMailboxDelete).not.toHaveBeenCalled();
+    });
+
+    it("moveContentsTo: resolves a name in another case and refuses a container", async () => {
+      mockList.mockResolvedValueOnce([{ path: "Folders/QA" }, { path: "Archive" }]);
+      mockStatus.mockResolvedValueOnce({ messages: 1 });
+      mockSearch.mockResolvedValueOnce([4]);
+      mockMessageMove.mockResolvedValueOnce({ uidMap: new Map() });
+      mockMailboxDelete.mockResolvedValueOnce(undefined);
+      await makeService().deleteFolder("Folders/QA", { moveContentsTo: "archive" });
+      expect(mockMessageMove).toHaveBeenCalledWith("4", "Archive", { uid: true });
+      await expect(makeService().deleteFolder("Folders/QA", { moveContentsTo: "Folders" })).rejects.toThrow(
+        /namespace container/,
+      );
+    });
+
     it("deletes nothing when moving the mail out fails", async () => {
-      mockList.mockResolvedValueOnce([]);
+      mockList.mockResolvedValueOnce([{ path: "Nope" }]);
       mockStatus.mockResolvedValueOnce({ messages: 2 });
       mockSearch.mockResolvedValueOnce([1, 2]);
       mockMessageMove.mockResolvedValueOnce(false);
@@ -4521,6 +4553,14 @@ describe("ImapService", () => {
   });
 
   describe("moveThread", () => {
+    // Destination resolution has its own tests; these cover the thread walk.
+    beforeEach(() => {
+      vi.spyOn(ImapService.prototype, "resolveDestination").mockImplementation(async (d: string) => d);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
     it("acrossFolders=false acts only in the seed message's folder", async () => {
       // findByMessageId seed: returns UID 42 in INBOX
       // Thread walk: returns the seed (single-folder mode caps the folder list to [INBOX])
@@ -5266,6 +5306,7 @@ describe("ImapService thread copies", () => {
     mockSearch.mockResolvedValueOnce([20]);
     mockFetch.mockImplementation(() => uidIter([20]));
     mockMessageMove.mockResolvedValueOnce({ uidMap: new Map([[20, 5]]) });
+    vi.spyOn(service, "resolveDestination").mockImplementation(async (d: string) => d);
     const result = await service.moveThread("<m@x>", "Archive", false);
     expect(result.alsoAffected).toEqual([{ folder: "Sent", uid: 19 }]);
   });
@@ -5543,6 +5584,29 @@ describe("ImapService acting on All Mail UIDs", () => {
     expect(await makeService().resolveDestination("Work")).toBe("Folders/Work");
     expect(await makeService().resolveDestination("archive")).toBe("Archive");
     await expect(makeService().resolveDestination("Labels/X")).rejects.toThrow(/is a label/);
+  });
+
+  it("checkLabels: a missing label fails, another case resolves (bulk_update_labels dry run, QA 2026-11-30 fx52)", async () => {
+    mockList.mockResolvedValueOnce([{ path: "Labels/Work" }]).mockResolvedValueOnce([{ path: "Labels/Work" }]);
+    const missing = Object.assign(new Error("nope"), { mailboxMissing: true });
+    mockStatus.mockRejectedValueOnce(missing).mockRejectedValueOnce(missing);
+    expect(await makeService().checkLabels(["work"])).toEqual(["Labels/Work"]);
+    await expect(makeService().checkLabels(["Nope"])).rejects.toThrow(/Label not found: Labels\/Nope/);
+  });
+
+  it("moveThread: resolves the destination before touching any folder (QA 2026-11-30 fx52)", async () => {
+    const s = makeService();
+    const resolve = vi.spyOn(s, "resolveDestination").mockRejectedValue(new Error("Destination folder not found: X."));
+    const preview = vi.spyOn(s, "previewThread");
+    await expect(s.moveThread("<a@b>", "X", false)).rejects.toThrow(/Destination folder not found/);
+    expect(resolve).toHaveBeenCalledWith("X");
+    expect(preview).not.toHaveBeenCalled();
+  });
+
+  it("resolveDestination: refuses a listed namespace container and a missing folder (QA 2026-11-30 fx52)", async () => {
+    mockList.mockResolvedValue([{ path: "Folders", flags: new Set(["\\Noselect"]) }, { path: "Folders/Work" }]);
+    await expect(makeService().resolveDestination("Folders")).rejects.toThrow(/namespace container/);
+    await expect(makeService().resolveDestination("Nowhere")).rejects.toThrow(/Destination folder not found: Nowhere/);
   });
 
   it("plans: real copy, already in the destination, or in no folder", async () => {

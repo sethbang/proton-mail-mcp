@@ -28,6 +28,8 @@ import {
   validateSizeBound,
   validateListId,
   resolveAllowlistedPath,
+  writeSavedFile,
+  replyRecipient,
   validateSubject,
   sanitizeEmailHtml,
   sanitizeEmailHtmlWithReport,
@@ -1000,6 +1002,11 @@ describe("move guards (QA 2026-11-25 B6, B7, pain 6)", () => {
     expect(() => assertMoveDestination("Folders/A", "Folders/A")).toThrow(/UID is unchanged/);
   });
 
+  it("refuses the Folders and Labels containers as destinations (QA 2026-11-30 fx52)", () => {
+    expect(() => assertMoveDestination("INBOX", "Folders")).toThrow(/namespace container/);
+    expect(() => assertMoveDestination("INBOX", "labels/")).toThrow(/namespace container/);
+  });
+
   it("allows an ordinary move", () => {
     expect(() => assertMoveDestination("INBOX", "Archive")).not.toThrow();
     expect(() => assertMoveDestination("Labels/Work", "Archive")).not.toThrow();
@@ -1221,12 +1228,12 @@ describe("sanitizeEmailHtmlWithReport says everything it stripped (QA 2026-11-30
     expect(sanitizeEmailHtmlWithReport("<xmp>secret</xmp>after").notes).toEqual(["1 <xmp> element removed"]);
   });
 
-  it("content-dropping tags match sanitize-html's nonTextTags", () => {
+  it("content-dropping tags are sanitize-html's nonTextTags plus noscript", () => {
     const src = fsSync.readFileSync(path.join(process.cwd(), "node_modules/sanitize-html/index.js"), "utf8");
     const list = /const nonTextTagsArray = options\.nonTextTags \|\| \[([^\]]*)\]/.exec(src)?.[1] ?? "";
     const lib = [...list.matchAll(/'([a-z]+)'/g)].map((m) => m[1]).sort();
     expect(lib.length).toBeGreaterThan(0);
-    expect([...CONTENT_DROPPING_TAGS].sort()).toEqual(lib);
+    expect([...CONTENT_DROPPING_TAGS].sort()).toEqual([...lib, "noscript"].sort());
   });
 
   it("counts other dropped attributes and tags", () => {
@@ -1309,5 +1316,63 @@ describe("dedupeRecipients across To/CC/BCC (QA 2026-11-30)", () => {
   it("empties a list whose addresses were all duplicates", () => {
     const r = dedupeRecipients("a@x.com", "A@x.com", undefined);
     expect(r.cc).toBeUndefined();
+  });
+});
+
+describe("writeSavedFile (saveTo, QA 2026-11-30 fx52)", () => {
+  const fsx = fsSync;
+  const pathx = path;
+  const dir = () => fsx.mkdtempSync(pathx.join(os.tmpdir(), "pmcp-save-"));
+
+  it("refuses to replace an existing file unless overwrite is set", async () => {
+    const d = dir();
+    const f = pathx.join(d, "a.csv");
+    fsx.writeFileSync(f, "old");
+    await expect(writeSavedFile(f, Buffer.from("new"), false)).rejects.toThrow(/already exists.*overwrite: true/);
+    expect(fsx.readFileSync(f, "utf8")).toBe("old");
+    await writeSavedFile(f, Buffer.from("new"), true);
+    expect(fsx.readFileSync(f, "utf8")).toBe("new");
+  });
+
+  it("never writes through a symlink, even with overwrite", async () => {
+    const d = dir();
+    const outside = pathx.join(dir(), "target.txt");
+    fsx.writeFileSync(outside, "keep");
+    const link = pathx.join(d, "link.txt");
+    fsx.symlinkSync(outside, link);
+    await expect(writeSavedFile(link, Buffer.from("x"), false)).rejects.toThrow(/already exists/);
+    await expect(writeSavedFile(link, Buffer.from("x"), true)).rejects.toThrow(/symbolic link/);
+    expect(fsx.readFileSync(outside, "utf8")).toBe("keep");
+  });
+
+  it("writes a new file", async () => {
+    const f = pathx.join(dir(), "n.txt");
+    await writeSavedFile(f, Buffer.from("hi"), false);
+    expect(fsx.readFileSync(f, "utf8")).toBe("hi");
+  });
+});
+
+describe("sanitizer: hidden content (QA 2026-11-30 fx52)", () => {
+  it("drops hidden elements and noscript with their text, and says so", () => {
+    const { html, notes } = sanitizeEmailHtmlWithReport(
+      '<p>shown</p><div hidden>secret one</div><noscript>secret two</noscript><p hidden="">secret three</p>',
+    );
+    expect(html).toContain("shown");
+    expect(html).not.toMatch(/secret/);
+    expect(notes).toContain("2 hidden elements removed with their text");
+    expect(notes).toContain("1 <noscript> element removed");
+  });
+});
+
+describe("replyRecipient (reply_email, QA 2026-11-30 fx52)", () => {
+  const me = "me@proton.me";
+  it("replies to the sender of received mail", () => {
+    expect(replyRecipient("Ann <a@x.com>", me, me)).toBe("Ann <a@x.com>");
+  });
+  it("replies to the people you wrote to when the original is yours", () => {
+    expect(replyRecipient(me, "Bob <b@x.com>, me+cc@proton.me", me)).toBe("Bob <b@x.com>");
+  });
+  it("replies to yourself when you only wrote to yourself", () => {
+    expect(replyRecipient(`Me <${me}>`, "me+x@proton.me", me)).toBe(`Me <${me}>`);
   });
 });

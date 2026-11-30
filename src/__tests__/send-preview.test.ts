@@ -52,6 +52,12 @@ describe("sendDryRunText (QA 2026-11-30)", () => {
     );
     expect(lines({ attachmentList: [{ filename: "a.txt", bytes: 3 }] }).join("\n")).not.toContain("Attachments: none");
   });
+
+  it("shows attachment names as the send will (QA 2026-11-30 fx52)", () => {
+    expect(lines({ attachmentList: [{ filename: "../../evil.txt", bytes: 3 }] }).join("\n")).toContain(
+      "  Attachments: evil.txt (3 bytes)",
+    );
+  });
 });
 
 describe("textPreview", () => {

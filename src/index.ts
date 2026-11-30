@@ -6,6 +6,7 @@
  * This MCP server provides email sending and reading functionality
  * using Proton Mail's SMTP service and Proton Mail Bridge IMAP.
  */
+import { textToHtml } from "./html-text.js";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -37,7 +38,10 @@ import {
   validateSizeBound,
   validateListId,
   sanitizeFilename,
+  assertMoveDestination,
   resolveAllowlistedPath,
+  writeSavedFile,
+  replyRecipient,
   validateSubject,
   sanitizeEmailHtmlWithReport,
   detectActiveHtml,
@@ -57,7 +61,7 @@ import {
   isTextContentType,
 } from "./validation.js";
 import { wellFormedDeep, fenceToken, plural } from "./text.js";
-import { formatMessageRows, listHeading, pageCountText } from "./message-rows.js";
+import { formatMessageRows, listHeading, oneLine, pageCountText, rowSubject } from "./message-rows.js";
 import { recipientsText, sendDryRunText, sendResultTokens, type SendDryRunOptions } from "./send-preview.js";
 import { formatMessageActionPreview, messageActionRefused, newUidsSentence } from "./message-preview.js";
 import {
@@ -751,7 +755,7 @@ function buildQuotedBody(
   // would strip the style attribute and lose the visual indent.
   const escape = (s: string) =>
     s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const quotedHtml = escape(originalBody).replace(/\n/g, "<br>\n");
+  const quotedHtml = textToHtml(originalBody);
   return `${replyBody}<br><br>On ${escape(mailDate(originalDate))}, ${escape(originalFrom)} wrote:<br><blockquote style="margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex">${quotedHtml}</blockquote>`;
 }
 
@@ -1281,7 +1285,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Reply to email",
         description:
-          "Reply to an email message. Reads the original message and sends a reply with proper threading headers (In-Reply-To, References). Response leads with a `[sent-copy:verified|pending|unverified]` token; the `[reply-to:*]` family of tokens does NOT apply here because this tool doesn't accept a `replyTo` parameter — there's no requested Reply-To to verify against. If you need Reply-To control or rewriting detection, use `send_email`. Note: for reply-to-all behavior, prefer the dedicated `reply_all_email` tool over passing `replyAll: true` here — both work, but the dedicated tool is more discoverable.",
+          "Reply to an email message. Reads the original message and sends a reply with proper threading headers (In-Reply-To, References). The reply goes to the sender; on a message you sent, it goes to the people you sent it to. Response leads with a `[sent-copy:verified|pending|unverified]` token; the `[reply-to:*]` family of tokens does NOT apply here because this tool doesn't accept a `replyTo` parameter — there's no requested Reply-To to verify against. If you need Reply-To control or rewriting detection, use `send_email`. Note: for reply-to-all behavior, prefer the dedicated `reply_all_email` tool over passing `replyAll: true` here — both work, but the dedicated tool is more discoverable.",
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("UID of the message to reply to"),
@@ -1414,7 +1418,8 @@ function registerTools(server: McpServer): void {
             }
             ({ to, cc: replyCC } = recipients);
           } else {
-            to = original.from;
+            // On your own sent message: the people you wrote to (QA 2026-11-30 fx52).
+            to = replyRecipient(original.from, original.to, emailConfig.auth.user);
             replyCC = dedupedCc;
           }
           // Across To/CC/BCC too, case-insensitively (QA 2026-11-30).
@@ -2321,7 +2326,7 @@ function registerTools(server: McpServer): void {
     {
       title: "Download attachment",
       description:
-        "Download an email attachment by part number. Use read_message or list_attachments first to see available attachments and their part numbers. By default returns base64-encoded content inline (read-only). When `saveTo` is provided AND the ALLOW_FILE_DOWNLOAD_DIR env var is set, this tool WRITES the decoded bytes to that path inside the allowlist root and returns the file path + size instead of base64 (avoids blowing the token budget on large attachments) — that write is the only side effect, and it is why this tool is not marked read-only. Inline (no `saveTo`) calls do not touch the filesystem. Re-running with the same arguments is idempotent (overwrites the same file with identical bytes).",
+        "Download an email attachment by part number. Use read_message or list_attachments first to see available attachments and their part numbers. By default returns base64-encoded content inline (read-only). When `saveTo` is provided AND the ALLOW_FILE_DOWNLOAD_DIR env var is set, this tool WRITES the decoded bytes to that path inside the allowlist root and returns the file path + size instead of base64 (avoids blowing the token budget on large attachments) — that write is the only side effect, and it is why this tool is not marked read-only. Inline (no `saveTo`) calls do not touch the filesystem. An existing file at the saveTo path is left alone (the call fails) unless `overwrite: true`.",
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema: z.object({
         uid: z.number().int().min(1).describe("Message UID"),
@@ -2337,8 +2342,13 @@ function registerTools(server: McpServer): void {
           .max(500)
           .optional()
           .describe(
-            "Optional relative path inside ALLOW_FILE_DOWNLOAD_DIR to write the decoded attachment to. Rejects absolute paths, `..` traversal, and symlink escapes. Requires ALLOW_FILE_DOWNLOAD_DIR to be set in the environment.",
+            "Optional relative path inside ALLOW_FILE_DOWNLOAD_DIR to write the decoded attachment to. Rejects absolute paths and any path (`..`, symbolic links) that leads outside that folder. Requires ALLOW_FILE_DOWNLOAD_DIR to be set in the environment. An existing file is not replaced unless `overwrite: true`.",
           ),
+        overwrite: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("With saveTo: replace a file that already exists at that path (never a symbolic link)."),
         asText: z
           .boolean()
           .optional()
@@ -2348,7 +2358,7 @@ function registerTools(server: McpServer): void {
           ),
       }),
     },
-    async ({ uid, folder, partNumber, saveTo, asText }) => {
+    async ({ uid, folder, partNumber, saveTo, asText, overwrite }) => {
       debugLog(`[Tool] Executing tool: download_attachment (uid=${uid}, folder=${folder}, part=${partNumber})`);
 
       try {
@@ -2373,7 +2383,7 @@ function registerTools(server: McpServer): void {
           // the caller has chosen where it should land.
           const finalPath = await resolveAllowlistedPath(saveTo, ALLOW_FILE_DOWNLOAD_DIR);
           const bytes = Buffer.from(attachment.content, "base64");
-          await fs.writeFile(finalPath, bytes);
+          await writeSavedFile(finalPath, bytes, overwrite);
           return {
             content: [
               {
@@ -2933,7 +2943,7 @@ function registerTools(server: McpServer): void {
             const flags = shownFlags.length > 0 ? ` [${shownFlags.join(", ")}]` : "";
             const folderTag = rowFolder ? ` @${rowFolder}` : "";
             const copies = extra.copies?.length ? ` (also in: ${formatCopies(extra.copies)})` : "";
-            return `UID ${m.uid}${folderTag} | ${m.date} | From: ${m.from} | ${m.subject}${flags}${copies}`;
+            return `UID ${m.uid}${folderTag} | ${m.date} | From: ${oneLine(m.from)} | ${rowSubject(m.subject)}${flags}${copies}`;
           })
           .join("\n");
 
@@ -3067,7 +3077,7 @@ function registerTools(server: McpServer): void {
             .superRefine(addressCheck("replyTo"))
             .optional()
             .describe(
-              "Reply-To address. Only addresses that belong to this Proton account survive: Proton rewrites any other Reply-To, which the result reports as `[reply-to:rewritten]`.",
+              "Reply-To address for the draft. The saved draft is checked: if the server didn't keep it, the result says `[reply-to:dropped]`, and send_draft would send without one. For a Reply-To that must hold, use send_email.",
             ),
           fromName: z
             .string()
@@ -3247,13 +3257,30 @@ function registerTools(server: McpServer): void {
             }
           }
 
+          // Bridge can drop a draft's Reply-To on save, as it drops threading
+          // headers; check rather than imply it was kept (QA 2026-11-30 fx52).
+          let replyToInfo = "";
+          if (replyTo && result.uid) {
+            try {
+              const saved = await imapService.readMessage(draftsFolder, result.uid, {
+                maxBodyLength: 100,
+                showHeaders: true,
+              });
+              if (!saved.extraHeaders?.["reply-to"]) {
+                replyToInfo =
+                  " [reply-to:dropped] The saved draft has no Reply-To: the server didn't keep it, so send_draft would send without one. To set a Reply-To, use send_email.";
+              }
+            } catch {
+              // Advisory only.
+            }
+          }
           const sanitizedInfo = sanitizedText(resolved, "HTML body");
           const auditPrefix = fromNameAudit ? "[fromName:audit] " : "";
           return {
             content: [
               {
                 type: "text" as const,
-                text: `${auditPrefix}Draft saved to ${draftsFolder}.${uidInfo}${replaceInfo}${sanitizedInfo}`,
+                text: `${auditPrefix}Draft saved to ${draftsFolder}.${uidInfo}${replaceInfo}${replyToInfo}${sanitizedInfo}`,
               },
             ],
           };
@@ -3328,8 +3355,18 @@ function registerTools(server: McpServer): void {
             );
           }
           if (dryRun) {
+            // What the live send reads: the message threadWith names, and the
+            // draft's attachments (QA 2026-11-30 fx52: a missing threadWith
+            // UID passed, and attachments showed as none).
+            if (threadWith) {
+              await imapService.readMessage(threadWith.folder, threadWith.uid, { maxBodyLength: 100 });
+            }
+            const files = (await imapService.readMessage(draftsFolder, uid, { maxBodyLength: 100 })).attachments.filter(
+              (a) => !a.inline,
+            );
             return buildSendDryRun({
               label: "Draft",
+              attachmentList: files.map((a) => ({ filename: sanitizeFilename(a.filename), bytes: a.size })),
               from: draft.from || emailConfig.auth.user,
               to: draft.to,
               cc: draft.cc || undefined,
@@ -3460,6 +3497,10 @@ function registerTools(server: McpServer): void {
         try {
           validateBulkInput({ uids, match });
           if (dryRun) {
+            // The live move's destination checks, so the preview fails where
+            // it would (QA 2026-11-30 fx52: labels and missing folders passed).
+            const target = await imapService.resolveDestination(destination);
+            assertMoveDestination(folder, target);
             const { existing, notFound } = uids
               ? await imapService.filterExistingUids(folder, uids)
               : {
@@ -3471,7 +3512,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `[Dry-run] Would move ${existing.length} message(s) from ${folder} to ${destination}.${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                  text: `[Dry-run] Would move ${existing.length} message(s) from ${folder} to ${target}.${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
                 },
               ],
             };
@@ -4021,6 +4062,8 @@ function registerTools(server: McpServer): void {
         try {
           validateBulkInput({ uids, match });
           if (dryRun) {
+            // A label to add must exist, as for the live call (QA 2026-11-30 fx52).
+            const addPaths = labelsToAdd.length ? await imapService.checkLabels(labelsToAdd) : [];
             const { existing, notFound } = uids
               ? await imapService.filterExistingUids(folder, uids)
               : {
@@ -4032,7 +4075,7 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `[Dry-run] Would update labels on ${existing.length} message(s) in ${folder}. Add: [${labelsToAdd.join(", ")}], Remove: [${labelsToRemove.join(", ")}].${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                  text: `[Dry-run] Would update labels on ${existing.length} message(s) in ${folder}. Add: [${addPaths.join(", ")}], Remove: [${labelsToRemove.join(", ")}].${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
                 },
               ],
             };
@@ -4371,12 +4414,14 @@ function registerTools(server: McpServer): void {
         try {
           if (dryRun) {
             // Preview against the same folder scope the live op would use so dryRun ≡ real run.
+            // Resolved like the live move, so a label or missing folder fails here too (QA 2026-11-30 fx52).
+            const target = await imapService.resolveDestination(destination);
             const members = await imapService.previewThread(messageId, acrossFolders);
             const text = formatThreadPreview(
               members,
-              (n) => `Would move ${plural(n, "message")} to ${destination}:`,
+              (n) => `Would move ${plural(n, "message")} to ${target}:`,
               acrossFolders,
-              threadMoveSkip(destination),
+              threadMoveSkip(target),
             );
             return { content: [{ type: "text" as const, text }] };
           }

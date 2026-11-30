@@ -322,4 +322,11 @@ describe("EmailService.buildRawMessage", () => {
     const raw = (await new EmailService(baseConfig).buildRawMessage(message, { keepBcc: true })).toString();
     expect(raw).toMatch(/^Bcc: hidden@example\.com/m);
   });
+
+  it("puts Reply-To in a saved draft (QA 2026-11-30 fx52: the draft read back had none)", async () => {
+    const raw = (
+      await new EmailService(baseConfig).buildRawMessage({ ...message, replyTo: "ops@example.com" }, { keepBcc: true })
+    ).toString();
+    expect(raw).toMatch(/^Reply-To: ops@example\.com/m);
+  });
 });

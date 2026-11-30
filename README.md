@@ -289,7 +289,7 @@ List attachment metadata (part numbers, filenames, types, sizes) for a message w
 
 Download an attachment by MIME part number. Use `list_attachments` or `read_message` first to see available parts. By default returns base64-encoded content inline. Bad part numbers produce an actionable error listing known parts.
 
-When the `ALLOW_FILE_DOWNLOAD_DIR` env var is set, the optional `saveTo` parameter writes the decoded bytes to disk inside that allowlist root and returns the file path + size instead of base64 — avoids blowing the token budget on large attachments. Path safety: rejects absolute paths, `..` traversal, and symlink escapes. If the configured directory doesn't exist, you get an actionable "create it first" error rather than a raw `ENOENT`.
+When the `ALLOW_FILE_DOWNLOAD_DIR` env var is set, the optional `saveTo` parameter writes the decoded bytes to disk inside that allowlist root and returns the file path + size instead of base64 — avoids blowing the token budget on large attachments. Path safety: rejects absolute paths and any path (`..`, symbolic links) that leads outside that folder. An existing file is not replaced unless you pass `overwrite: true`, and a symbolic link is never written through. If the configured directory doesn't exist, you get an actionable "create it first" error rather than a raw `ENOENT`.
 
 > ⓘ **Pre-flight size guard.** When called without `saveTo`, the guard compares the attachment's **base64-encoded** size (what the inline response actually costs) against a ~40 KB cap — roughly a 29 KB decoded file. Larger attachments throw upfront, since the inline base64 would overflow most MCP framework response caps; the error reports both the decoded and encoded sizes so they line up with the threshold. To download larger files, set `ALLOW_FILE_DOWNLOAD_DIR` in your client config and pass `saveTo`. For Claude Desktop, add to `claude_desktop_config.json`:
 >
@@ -317,6 +317,7 @@ When the `ALLOW_FILE_DOWNLOAD_DIR` env var is set, the optional `saveTo` paramet
 | `partNumber` | Yes | MIME part number (from `read_message` / `list_attachments`) |
 | `folder` | No | Folder containing the message (default: `INBOX`) |
 | `saveTo` | No | Relative path inside `ALLOW_FILE_DOWNLOAD_DIR` to write the decoded attachment to. Requires the env var to be set |
+| `overwrite` | No | With `saveTo`: replace a file that already exists at that path (default `false`) |
 | `asText` | No | Return a text, JSON, XML or CSV attachment as text (fenced as untrusted) instead of base64 (default: `false`) |
 
 #### `search_messages`

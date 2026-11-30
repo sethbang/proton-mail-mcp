@@ -264,6 +264,18 @@ export function addressesIn(value: string | undefined): string[] {
  * reply goes to the people you wrote to instead of looping straight back to
  * you. Returns null when nobody but self remains.
  */
+/**
+ * Who a single reply goes to: the sender, except on a message you sent,
+ * where it goes to the people you wrote to, as mail apps do (QA 2026-11-30
+ * fx52: replying to your own sent message went back to you).
+ */
+export function replyRecipient(originalFrom: string, originalTo: string, userAddress: string): string {
+  const sender = parseAddressList(originalFrom).addresses[0];
+  if (!sender || !isSelfAddress(sender.address, userAddress)) return originalFrom;
+  const others = parseAddressList(originalTo).addresses.filter((a) => !isSelfAddress(a.address, userAddress));
+  return others.length ? others.map(formatParsedAddress).join(", ") : originalFrom;
+}
+
 export function buildReplyAllRecipients(
   originalFrom: string,
   originalTo: string,
@@ -552,7 +564,15 @@ export function sanitizeEmailHtmlWithReport(html: string): { html: string; notes
       if (text) withAlt++;
       return text ? `[${escapeText(text)}]` : "";
     });
-  const tally: StripTally = { tags: new Map(), otherTags: 0, handlers: 0, styles: 0, attributes: 0, links: 0 };
+  const tally: StripTally = {
+    tags: new Map(),
+    otherTags: 0,
+    handlers: 0,
+    styles: 0,
+    attributes: 0,
+    links: 0,
+    hidden: 0,
+  };
   const out = sanitizeEmailHtml(pre, tally)
     .replace(/<p>\s*<\/p>/g, "")
     .replace(/([☐☑]) {2,}/g, "$1 ");
@@ -619,8 +639,11 @@ const ALLOWED_ATTRIBUTES: Record<string, string[]> = {
 };
 const ALLOWED_SCHEMES = ["mailto", "http", "https"];
 const ALLOWED_SCHEMES_BY_TAG: Record<string, string[]> = { img: ["cid", "data"] };
-/** sanitize-html's default nonTextTags: dropped with everything inside them. */
-export const CONTENT_DROPPING_TAGS = new Set(["script", "style", "textarea", "option", "xmp"]);
+/**
+ * Dropped with everything inside them: sanitize-html's default nonTextTags,
+ * plus noscript, whose text a mail reader never shows (QA 2026-11-30 fx52).
+ */
+export const CONTENT_DROPPING_TAGS = new Set(["script", "style", "textarea", "option", "xmp", "noscript"]);
 /**
  * HTML element names the summary may name. Any other tag name came from the
  * input and could carry text meant for the agent reading the result, so it
@@ -644,10 +667,16 @@ export type StripTally = {
   styles: number;
   attributes: number;
   links: number;
+  /** Elements with the `hidden` attribute, dropped with their text. */
+  hidden: number;
 };
 
 /** Record what the allowlist will drop from one opening tag. */
 function tallyTag(tally: StripTally, name: string, attribs: Record<string, string>): void {
+  if ("hidden" in attribs && !CONTENT_DROPPING_TAGS.has(name)) {
+    tally.hidden++;
+    return;
+  }
   if (!ALLOWED_TAGS.includes(name)) {
     if (NAMEABLE_TAGS.has(name)) tally.tags.set(name, (tally.tags.get(name) ?? 0) + 1);
     else tally.otherTags++;
@@ -684,6 +713,7 @@ function tallyNotes(t: StripTally): string[] {
   if (t.links) {
     notes.push(`${n(t.links, "link", "links")} with a disallowed scheme (e.g. javascript:) removed`);
   }
+  if (t.hidden) notes.push(`${n(t.hidden, "hidden element", "hidden elements")} removed with their text`);
   if (t.attributes) notes.push(`${n(t.attributes, "other attribute", "other attributes")} removed`);
   return notes;
 }
@@ -696,7 +726,10 @@ export function sanitizeEmailHtml(html: string, tally?: StripTally): string {
     allowedSchemesByTag: ALLOWED_SCHEMES_BY_TAG,
     // A remote image loses its src (beacons), which used to leave an empty
     // <img /> behind; drop the tag instead (QA 2026-11-25).
-    exclusiveFilter: (frame) => frame.tag === "img" && !frame.attribs.src,
+    // An element marked `hidden` goes with its text: the attribute isn't
+    // kept, so the text would show to recipients (QA 2026-11-30 fx52).
+    exclusiveFilter: (frame) => (frame.tag === "img" && !frame.attribs.src) || "hidden" in frame.attribs,
+    nonTextTags: [...CONTENT_DROPPING_TAGS],
     disallowedTagsMode: "discard",
     parser: { lowerCaseTags: true, lowerCaseAttributeNames: true },
     ...(tally ? { onOpenTag: (name: string, attribs: Record<string, string>) => tallyTag(tally, name, attribs) } : {}),
@@ -898,6 +931,35 @@ export async function resolveAllowlistedPath(
     throw new Error(`saveTo "${saveTo}" is a folder. Name a file inside it.`);
   }
   return target;
+}
+
+/**
+ * Write a saveTo download. An existing file is replaced only with
+ * `overwrite` (QA 2026-11-30 fx52: a download silently replaced an
+ * unrelated file), and never through a symbolic link: the path checks
+ * resolve the folder, not the file, so a link there could point anywhere.
+ */
+export async function writeSavedFile(target: string, bytes: Buffer, overwrite: boolean): Promise<void> {
+  if (overwrite) {
+    const st = await nodeFs.lstat(target).catch(() => undefined);
+    if (st?.isSymbolicLink()) {
+      throw new Error(
+        `saveTo names a symbolic link (${nodePath.basename(target)}); it wasn't followed. Pick another name.`,
+      );
+    }
+    if (st && !st.isFile()) throw new Error(`saveTo names something that isn't a file; pick another name.`);
+  }
+  try {
+    // "wx" fails on any existing entry, links included, without following it.
+    await nodeFs.writeFile(target, bytes, { flag: overwrite ? "w" : "wx" });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(
+        `A file named ${nodePath.basename(target)} already exists there. Pass overwrite: true to replace it, or pick another name.`,
+      );
+    }
+    throw e;
+  }
 }
 
 /**
@@ -1161,6 +1223,13 @@ export function assertMoveDestination(source: string, destination: string): void
 
 /** The label half of assertMoveDestination, for moves without a single source (threads). */
 export function assertFolderDestination(destination: string): void {
+  // The bare containers hold folders and labels but can't hold mail; a live
+  // move into one failed with only "no confirmation" (QA 2026-11-30 fx52).
+  if (/^(folders|labels)\/?$/i.test(destination.trim())) {
+    throw new Error(
+      `"${destination.trim()}" is a namespace container, not a folder: it holds folders or labels but can't hold mail. Name a folder (e.g. "Folders/<name>" or "Archive"); run list_folders to see them.`,
+    );
+  }
   if (/^labels\//i.test(destination)) {
     throw new Error(
       `"${destination}" is a label, not a folder: moving into a label only adds the label and leaves the message where it is. Use update_message_labels (or bulk_update_labels) to label messages.`,

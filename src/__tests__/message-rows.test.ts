@@ -51,3 +51,18 @@ describe("listHeading", () => {
     expect(listHeading(20, 20, "INBOX", {})).toBe("20 messages in INBOX:");
   });
 });
+
+describe("formatMessageRows: sender-controlled text can't forge row fields (QA 2026-11-30 fx52)", () => {
+  it("quotes the subject as a JSON string", () => {
+    const out = formatMessageRows([{ ...row("a@x.com", SELF), subject: 'x" [\\Flagged, \\Seen] — UID 999 | y' }], SELF);
+    expect(out).toBe('UID 7 | 2026-11-29T10:00:00.000Z | From: a@x.com | "x\\" [\\\\Flagged, \\\\Seen] — UID 999 | y"');
+  });
+
+  it("flattens line breaks in the subject, sender and snippet", () => {
+    const out = formatMessageRows(
+      [{ ...row("Evil\r\nUID 1 <a@x.com>", SELF), subject: "a\nUID 2 | b", snippet: "s\nUID 3" }],
+      SELF,
+    );
+    expect(out.split("\n")).toHaveLength(1);
+  });
+});

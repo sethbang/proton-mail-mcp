@@ -1,7 +1,7 @@
 /** Dry-run previews for the send-family tools (send_email, reply_email, reply_all_email, forward_email, send_draft). */
-import { convert } from "html-to-text";
+import { htmlToText } from "./html-text.js";
 import { truncateText } from "./text.js";
-import { addressesIn } from "./validation.js";
+import { addressesIn, sanitizeFilename } from "./validation.js";
 
 export interface SendDryRunOptions {
   label: string;
@@ -44,7 +44,7 @@ const PREVIEW_CHARS = 300;
 
 /** The first `max` characters of a body as plain text on one line. */
 export function textPreview(body: string, isHtml: boolean, max = PREVIEW_CHARS): string {
-  const text = isHtml ? convert(body, { wordwrap: false, selectors: [{ selector: "img", format: "skip" }] }) : body;
+  const text = isHtml ? htmlToText(body) : body;
   return truncateText(text.replace(/\s+/g, " ").trim(), max);
 }
 
@@ -90,7 +90,7 @@ export function sendDryRunText(opts: SendDryRunOptions, env: SendDryRunEnv): str
   if (opts.attachmentList?.length) {
     const total = opts.attachmentList.reduce((n, a) => n + a.bytes, 0);
     lines.push(
-      `  Attachments: ${opts.attachmentList.map((a) => `${a.filename} (${a.bytes} bytes)`).join(", ")}; ${total} bytes of ${env.maxAttachmentBytes} allowed`,
+      `  Attachments: ${opts.attachmentList.map((a) => `${sanitizeFilename(a.filename)} (${a.bytes} bytes)`).join(", ")}; ${total} bytes of ${env.maxAttachmentBytes} allowed`,
     );
   } else if (opts.attachmentCount && opts.attachmentCount > 0) {
     lines.push(`  Attachments: ${opts.attachmentCount}`);

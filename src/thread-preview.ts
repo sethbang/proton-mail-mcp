@@ -1,6 +1,7 @@
 /** Dry-run previews for the thread tools (move_thread, delete_thread, flag_thread). */
 import type { MailboxCopy, ThreadMember, ThreadOpResult } from "./imap-service.js";
 import { plural } from "./text.js";
+import { rowSubject } from "./message-rows.js";
 
 /**
  * Build the dry-run preview line for a thread operation. When `acrossFolders`
@@ -47,7 +48,9 @@ export function formatThreadPreview(
     const others = (m.copies ?? []).filter((c) => !/^all mail$/i.test(c.folder));
     const also = others.length ? ` (also in ${formatCopies(others)})` : "";
     const skipped = reasons[i] ? ` [skipped: ${reasons[i]}]` : "";
-    lines.push(`  ${m.folder} UID ${m.uid} | ${m.date} | ${m.subject || "(no subject)"}${also}${skipped}`);
+    lines.push(
+      `  ${m.folder} UID ${m.uid} | ${m.date} | ${m.subject ? rowSubject(m.subject) : "(no subject)"}${also}${skipped}`,
+    );
   });
   if (members.length > shown.length) lines.push(`  …and ${members.length - shown.length} more`);
   if (members.some((m) => (m.copies ?? []).some((c) => !/^all mail$/i.test(c.folder)))) {

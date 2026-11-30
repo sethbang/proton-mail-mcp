@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { htmlToText } from "./html-text.js";
 import nodemailer from "nodemailer";
 import type { ConnectionOptions } from "node:tls";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
@@ -54,17 +55,9 @@ export interface EmailMessage {
  * Strip HTML tags and decode common entities to produce a plaintext fallback.
  */
 function stripHtml(html: string): string {
-  return html
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  // The text/plain part recipients get: the same conversion read_message
+  // uses, so tables, lists and indentation survive (QA 2026-11-30 fx52).
+  return htmlToText(html);
 }
 
 /**

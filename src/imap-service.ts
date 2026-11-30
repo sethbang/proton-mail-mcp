@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { ImapFlow } from "imapflow";
 import type { ConnectionOptions } from "node:tls";
 import type { FetchMessageObject, MessageAddressObject, MessageStructureObject, SearchObject } from "imapflow";
-import { convert } from "html-to-text";
+import { htmlToText } from "./html-text.js";
 import {
   validateFolderPath,
   validatePartNumber,
@@ -496,19 +496,7 @@ function findPartNumber(structure: MessageStructureObject, targetType: string): 
  * tracking URLs.
  */
 function stripHtml(html: string, stripUrls = false): string {
-  const anchorOptions = stripUrls ? { ignoreHref: true } : { hideLinkHrefIfSameAsText: true };
-  // Newsletter layouts are nested tables of spacer cells, which convert to
-  // long runs of blank lines; collapse them (QA 2026-11-25).
-  return convert(html, {
-    wordwrap: false,
-    selectors: [
-      { selector: "a", options: anchorOptions },
-      { selector: "img", format: "skip" },
-    ],
-  })
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return htmlToText(html, { stripUrls });
 }
 
 /**
@@ -696,6 +684,23 @@ export class ImapService {
       }
     }
     return paths;
+  }
+
+  /**
+   * The real paths of labels to add, or the error the live add would give
+   * for a missing one. For dry runs (QA 2026-11-30 fx52: bulk_update_labels
+   * previewed adding a label that doesn't exist).
+   */
+  async checkLabels(labels: string[]): Promise<string[]> {
+    const paths = labels.map(toLabelPath);
+    for (const l of paths) validateFolderPath(l);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      return await this.existingLabels(client, paths);
+    } finally {
+      await client.logout().catch(() => {});
+    }
   }
 
   /**
@@ -1900,7 +1905,7 @@ export class ImapService {
     try {
       await client.connect();
       const entries = await ImapService.listEntries(client);
-      if (entries.some((m) => m.path === destination)) return destination;
+      if (entries.some((m) => m.path === destination && !m.noSelect)) return destination;
       const resolved = await this.resolveOrThrow(client, destination, "folder", "Destination folder");
       assertFolderDestination(resolved);
       return resolved;
@@ -3365,6 +3370,10 @@ export class ImapService {
         `Labels can't be nested on Proton Mail, so "${to}" isn't a valid label name. Use a single name under Labels/ (e.g. "Labels/${to.split("/").slice(1).join(" ")}").`,
       );
     }
+    // Bridge answers this with a bare failure (QA 2026-11-30 fx52).
+    if (from === to) {
+      throw new Error(`"${from}" is already named "${to}"; nothing to rename.`);
+    }
     this.log(`[IMAP] Renaming folder ${from} → ${to}`);
     const client = this.createClient();
     try {
@@ -3430,7 +3439,8 @@ export class ImapService {
         `delete_folder is restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes (got: "${path}").`,
       );
     }
-    const { dryRun = false, moveContentsTo } = options;
+    const { dryRun = false } = options;
+    let { moveContentsTo } = options;
     if (moveContentsTo !== undefined) {
       if (isLabel) {
         throw new Error(
@@ -3461,9 +3471,15 @@ export class ImapService {
       // that they actually deleted N nested folders too.
       const children: string[] = [];
       let listed: string[] | undefined;
+      let entries: MailboxEntry[] | undefined;
       try {
         const all = await client.list();
         listed = all.map((mb) => mb.path.toLowerCase());
+        entries = all.map((mb) => ({
+          path: mb.path,
+          specialUse: mb.specialUse,
+          noSelect: mb.flags instanceof Set && (mb.flags.has("\\Noselect") || mb.flags.has("\\NonExistent")),
+        }));
         for (const mb of all) {
           if (mb.path !== path && mb.path.startsWith(path + "/")) {
             children.push(mb.path);
@@ -3472,6 +3488,22 @@ export class ImapService {
       } catch {
         // Non-fatal — if LIST fails we'll still attempt the delete; we just
         // can't enumerate the cascade in the response.
+      }
+      // The destination as the server spells it, checked before anything
+      // moves, dry run or live: a missing one used to fail only once there
+      // was mail to move, and a dry run never (QA 2026-11-30 fx52).
+      if (moveContentsTo !== undefined && entries !== undefined) {
+        const res = resolveMailboxName(moveContentsTo, entries, "folder");
+        if (!res.path) {
+          throw new Error(
+            `Destination folder not found: ${moveContentsTo}. Nothing was deleted.${didYouMean(res.suggestions)}`,
+          );
+        }
+        assertFolderDestination(res.path);
+        if (res.path === path || res.path.startsWith(path + "/")) {
+          throw new Error(`moveContentsTo can't be "${res.path}": it's being deleted along with "${path}".`);
+        }
+        moveContentsTo = res.path;
       }
       // Count every mailbox in the subtree, not just the parent: QA
       // (2026-11-25, pain point 5) saw "3 messages relocated" when a child
@@ -3938,7 +3970,9 @@ export class ImapService {
   }
 
   async moveThread(messageId: string, destination: string, acrossFolders: boolean): Promise<ThreadOpResult> {
-    assertFolderDestination(destination);
+    // Resolved once, before any folder is touched, so a missing destination
+    // fails up front and "archive" matches the Archive skip below (QA 2026-11-30 fx52).
+    destination = await this.resolveDestination(destination);
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       if (folder === destination) {
         // Skip self-move to avoid IMAP errors when one of the walked folders == destination.
