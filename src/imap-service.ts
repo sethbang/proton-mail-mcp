@@ -1724,8 +1724,10 @@ export class ImapService {
         const fullBuffer = Buffer.concat(chunks);
         return {
           content: fullBuffer.toString("base64"),
-          contentType: meta.contentType || "application/octet-stream",
-          filename: meta.filename || "unnamed",
+          // The part's own headers, decoded: sanitized like extractAttachments'
+          // names, since tool output prints them (release review 2026-11-30).
+          contentType: /^[\w.+-]+\/[\w.+-]+/.exec(meta.contentType ?? "")?.[0] ?? "application/octet-stream",
+          filename: meta.filename ? sanitizeFilename(meta.filename) : "unnamed",
         };
       } finally {
         lock.release();

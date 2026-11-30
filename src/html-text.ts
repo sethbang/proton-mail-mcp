@@ -56,14 +56,23 @@ const BLOCKS = new Set([
   "hr",
 ]);
 
-/** Whether a cell's visible content starts with a block, which starts its own line anyway. */
+/** How deep startsWithBlock looks for a leading block; real cells need one or two levels. */
+const BLOCK_SEARCH_DEPTH = 10;
+
+/**
+ * Whether a cell's visible content starts with a block, which starts its own
+ * line anyway. Each level checks its children for text, so the search stops
+ * after a few levels: unbounded, a cell of N nested spans cost N².
+ */
 function startsWithBlock(cell: Node): boolean {
-  for (let cur: Node = cell; ;) {
+  let cur: Node = cell;
+  for (let level = 0; level < BLOCK_SEARCH_DEPTH; level++) {
     const first = (cur.children ?? []).find((c) => hasText(c) || c.name === "br");
     if (!first || first.type !== "tag") return false;
     if (BLOCKS.has(first.name ?? "")) return true;
     cur = first;
   }
+  return false;
 }
 
 /**

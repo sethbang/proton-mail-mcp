@@ -54,7 +54,6 @@
         {
           "name": "PROTONMAIL_PORT",
           "description": "SMTP port. When unset: 1025 (Bridge) for a host on this machine, 587 for any other host such as smtp.protonmail.ch",
-          "default": "1025",
           "format": "number",
           "isRequired": false,
           "isSecret": false
