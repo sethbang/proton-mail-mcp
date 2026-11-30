@@ -29,6 +29,8 @@ import {
   validateListId,
   resolveAllowlistedPath,
   writeSavedFile,
+  assertRecipientLimit,
+  MAX_RECIPIENTS,
   attachPathHint,
   replyRecipient,
   validateSubject,
@@ -1410,5 +1412,24 @@ describe("sanitizer: display:none (QA 2026-11-30 fx52)", () => {
     );
     expect(html).not.toMatch(/x1|x2/);
     expect(notes).toContain("2 hidden elements removed with their text");
+  });
+});
+
+describe("assertRecipientLimit (release review 2026-11-30)", () => {
+  const list = (n: number, start = 0) => Array.from({ length: n }, (_, i) => `u${i + start}@x.com`).join(", ");
+
+  it("allows up to 50 unique recipients across To, Cc and Bcc", () => {
+    expect(MAX_RECIPIENTS).toBe(50);
+    expect(() => assertRecipientLimit([list(20), list(20, 20), list(10, 40)])).not.toThrow();
+  });
+
+  it("counts an address once, however often and in whatever case it appears", () => {
+    expect(() => assertRecipientLimit([list(50), list(50).toUpperCase(), list(50)])).not.toThrow();
+  });
+
+  it("refuses the 51st, and says how to proceed", () => {
+    expect(() => assertRecipientLimit([list(30), undefined, list(21, 30)])).toThrow(
+      /51 recipients.*at most 50.*split/i,
+    );
   });
 });

@@ -327,6 +327,23 @@ export function buildReplyAllRecipients(
  * lowercased literal so a malformed entry is treated as external (fail-closed),
  * never silently dropped from the guard's view.
  */
+/** Most unique recipients (To, Cc and Bcc together) one message may have. */
+export const MAX_RECIPIENTS = 50;
+
+/**
+ * Refuse a message to more than MAX_RECIPIENTS unique addresses. The send
+ * rate limit counts calls, so without this one call could Bcc thousands
+ * (release review 2026-11-30). Applies to every send tool and its dry run.
+ */
+export function assertRecipientLimit(recipientLists: (string | undefined)[], max = MAX_RECIPIENTS): void {
+  const unique = new Set(recipientLists.flatMap((l) => addressesIn(l)));
+  if (unique.size > max) {
+    throw new Error(
+      `${unique.size} recipients (To, Cc and Bcc together); at most ${max} per message. Split the send into smaller groups. For a reply-all on a large thread, reply_email with a shorter cc list reaches the people who need it.`,
+    );
+  }
+}
+
 export function externalRecipientAddresses(recipientLists: (string | undefined)[], selfAddress: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];

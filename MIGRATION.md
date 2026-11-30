@@ -67,6 +67,7 @@ Every tool still exists under the same name, and existing arguments keep their n
 |---|---|---|
 | `delete_message` / `delete_thread` with `permanent: true` | Refused without confirmation. With it, the message is moved to Trash and removed there, which is the only way Proton deletes for good (1.x only removed the folder's label and left the message in All Mail). | Add `confirm: true` (after checking with the user). `bulk_delete` already required it. |
 | A move or delete given an All Mail or Starred UID | Acted on the same message in its real folder (and says so), or refused with a reason. Bridge refuses moves out of those views. | Nothing to do. |
+| A send, reply, reply-all, forward or `send_draft` to more than 50 unique addresses (To, Cc and Bcc together) | Refused, in the dry run too. | Split it into smaller sends. For a reply-all on a large thread, use `reply_email` with a shorter `cc` list. |
 | `list_messages` / `search_messages` with a cursor from another folder or search | Refused. | Use the cursor with the listing it came from. |
 | `since` later than `before` | Refused ("swap them"). | Swap them. |
 | `reply_all_email` with extra `cc` | The extra Cc always stays in Cc; To is chosen only from the original's participants (an extra Cc used to become To on a self-addressed original). | Nothing to do. |

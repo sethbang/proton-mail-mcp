@@ -33,7 +33,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that gi
 - **Diagnostics** -- `check_connection` / `proton-mail-mcp doctor` say which port, TLS setting or password is wrong
 - **Honest accounting** -- post-STORE FETCH verify on flags/labels surfaces silently-dropped operations as `notApplied`; sent-copy lookup confirms the send without holding the call (`pending` when Proton hasn't filed the copy yet); Reply-To rewrites are surfaced in the send response
 - **Safety first** -- delete moves to Trash by default (via special-use resolver), read-only mode via `READONLY=true`, `dryRun` on all bulk ops, MCP tool annotations for client-side confirmation prompts, path-traversal defense on filesystem-touching tools
-- **Security hardened** -- input validation, credential sanitization, rate limiting, attachment size limits
+- **Security hardened** -- input validation, credential sanitization, rate limiting (10 sends a minute, at most 50 recipients a message), attachment size limits
 - Works with any MCP-compatible client (Claude Desktop, Claude Code, Cursor, etc.)
 
 ## Prerequisites
@@ -221,7 +221,7 @@ Drafts keep their BCC recipients.
 
 #### `send_draft`
 
-Send a draft from the Drafts folder, then remove it from Drafts. It goes to the draft's To, CC and BCC exactly as saved; BCC recipients aren't shown to the others. Works for drafts from `save_draft`, from `saveAsDraft` on a reply or forward, or written in Proton's apps. The same safeguards as `send_email` apply: the rate limit, `RESTRICT_OUTBOUND_TO_SELF`, and Sent-copy verification. Refuses a draft that isn't from this account.
+Send a draft from the Drafts folder, then remove it from Drafts. It goes to the draft's To, CC and BCC exactly as saved; BCC recipients aren't shown to the others. Works for drafts from `save_draft`, from `saveAsDraft` on a reply or forward, or written in Proton's apps. The same safeguards as `send_email` apply: the rate limit, the 50-recipient limit, `RESTRICT_OUTBOUND_TO_SELF`, and Sent-copy verification. Refuses a draft that isn't from this account.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|

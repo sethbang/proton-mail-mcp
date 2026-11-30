@@ -41,6 +41,7 @@ import {
   assertMoveDestination,
   resolveAllowlistedPath,
   writeSavedFile,
+  assertRecipientLimit,
   attachPathHint,
   replyRecipient,
   validateSubject,
@@ -981,6 +982,7 @@ async function verifySentCopy(input: { messageId?: string; replyTo?: string; wai
  * (reports without sending), so both see exactly the same recipient resolution.
  */
 function evaluateOutbound(lists: (string | undefined)[]): { external: string[]; blocked: boolean } {
+  assertRecipientLimit(lists);
   const external = externalRecipientAddresses(lists, emailConfig.auth.user);
   return { external, blocked: RESTRICT_OUTBOUND_TO_SELF && external.length > 0 };
 }

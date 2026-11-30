@@ -21,6 +21,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **`create_folder("Receipts")` creates `Folders/Receipts`**; label tools accept `Work` as well as `Labels/Work`.
 - **`save_draft` refuses to replace an unrelated draft** unless `replaceUnrelated: true`.
 - **`reply_email` on a message you sent goes to the people you sent it to**, as mail apps do, instead of back to you. A reply that used to loop back to you can now reach other people; check with `dryRun: true`.
+- **At most 50 recipients per message.** The five send tools and their dry runs refuse a message whose To, Cc and Bcc hold more than 50 unique addresses, so one call can't mass-mail (the rate limit counts sends, not recipients). A reply-all on a thread with more than 50 people is refused too; reply with a shorter `cc` list.
 - **`download_attachment` `saveTo` no longer replaces an existing file** unless `overwrite: true`, and never writes through a symbolic link.
 - **Message rows quote the subject** as a JSON string (`| "Re: Q3 plan" [\Seen]`) and keep the subject, sender and snippet on one line, so a subject can't pass for flags, a snippet or another row. `read_message` keeps Subject, From, To, CC and BCC to one line each.
 - **Output formats**: IMAP refusals carry the server's reason instead of "Command failed"; bulk dry runs list one message per line; list headers read "Showing N of M messages"; mail the account sent shows `To:`; `\Recent` is hidden.
