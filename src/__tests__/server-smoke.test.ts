@@ -625,6 +625,7 @@ describe("MCP server surface (stdio, end-to-end)", () => {
         expect(r.isError).toBeFalsy();
         expect(r.text).toContain("  CC: b@example.com\n");
         expect(r.text).toContain("  BCC: smoke+bcc@example.com (hidden");
+        expect(r.text).toContain("Note: 2 duplicate addresses already in an earlier header are left out");
       },
       SPAWN_TIMEOUT_MS * 2,
     );

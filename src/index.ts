@@ -974,6 +974,15 @@ function enforceOutbound(outbound: { external: string[]; blocked: boolean }): vo
   );
 }
 
+/** Dry-run note for addresses dedupeRecipients dropped, so the preview explains shorter CC/BCC lines. */
+function duplicatesNote(dropped: number): string[] {
+  return dropped
+    ? [
+        `${dropped} duplicate address${dropped === 1 ? "" : "es"} already in an earlier header ${dropped === 1 ? "is" : "are"} left out (To wins over CC, CC over BCC), so each is sent once.`,
+      ]
+    : [];
+}
+
 /** A send-family dry run's tool result (see sendDryRunText). */
 function buildSendDryRun(opts: SendDryRunOptions): { content: { type: "text"; text: string }[]; isError?: boolean } {
   const text = sendDryRunText(opts, {
@@ -1194,6 +1203,7 @@ function registerTools(server: McpServer): void {
               ownText: resolved.body,
               sanitized: resolved.sanitized,
               outbound,
+              notes: duplicatesNote(duplicatesDropped),
             });
           }
           enforceOutbound(outbound);
@@ -1855,7 +1865,12 @@ function registerTools(server: McpServer): void {
           }
 
           // Within and across To/CC/BCC, case-insensitively (QA 2026-11-30).
-          const { to: dedupedTo, cc: dedupedCc, bcc: dedupedBcc } = dedupeRecipients(to, cc, bcc);
+          const {
+            to: dedupedTo,
+            cc: dedupedCc,
+            bcc: dedupedBcc,
+            dropped: duplicatesDropped,
+          } = dedupeRecipients(to, cc, bcc);
 
           const outbound = evaluateOutbound([dedupedTo, dedupedCc, dedupedBcc]);
           if (dryRun) {
@@ -1873,7 +1888,10 @@ function registerTools(server: McpServer): void {
               ownText: resolved.body,
               sanitized: resolved.sanitized,
               outbound,
-              notes: originalNotes(original, { forward: true, inlineIncluded: !!attachmentParts?.length }),
+              notes: [
+                ...originalNotes(original, { forward: true, inlineIncluded: !!attachmentParts?.length }),
+                ...duplicatesNote(duplicatesDropped),
+              ],
             });
           }
           // A draft isn't sent; the outbound guard applies when it is (send_draft).
