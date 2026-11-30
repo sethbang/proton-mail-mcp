@@ -4740,6 +4740,58 @@ describe("ImapService", () => {
       expect(result[0].uid).toBe(42);
     });
 
+    for (const [acrossFolders, expected] of [
+      [false, [["Folders/Queue", 1]]],
+      [
+        true,
+        [
+          ["Folders/Queue", 1],
+          ["Folders/Done", 1],
+        ],
+      ],
+    ] as const) {
+      it(`a thread split over two folders: acrossFolders=${acrossFolders} targets ${expected.length} (QA 2026-11-30)`, async () => {
+        const service = makeService();
+        // Narrow scope finds the seed only in All Mail (INBOX miss, Sent miss, All Mail hit).
+        if (!acrossFolders) mockSearch.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([300]);
+        vi.spyOn(service, "getThreadByMessageId").mockResolvedValue([
+          {
+            uid: 300,
+            folder: "All Mail",
+            messageId: "<seed@id>",
+            subject: "Original",
+            from: "x@y",
+            to: "",
+            date: "2026-11-30T00:00:00Z",
+            flags: [],
+            otherFolders: [],
+          },
+          {
+            uid: 301,
+            folder: "All Mail",
+            messageId: "<reply@id>",
+            subject: "Re: Original",
+            from: "x@y",
+            to: "",
+            date: "2026-11-30T00:00:00Z",
+            flags: [],
+            otherFolders: [],
+          },
+        ] as never);
+        mockList.mockResolvedValueOnce([
+          { path: "Folders/Queue", name: "Queue", specialUse: "" },
+          { path: "Folders/Done", name: "Done", specialUse: "" },
+          { path: "All Mail", name: "All Mail", specialUse: "\\All" },
+        ]);
+        // Seed: Queue hit. Reply: Queue miss, Done hit. Both UID 1 in their folders.
+        mockSearch.mockResolvedValueOnce([1]).mockResolvedValueOnce([]).mockResolvedValueOnce([1]);
+
+        const result = await service.previewThread("<seed@id>", acrossFolders);
+
+        expect(result.map((m) => [(m as { folder?: string }).folder, m.uid])).toEqual(expected);
+      });
+    }
+
     it("reroutes a member found only in Trash to Trash, tried last (QA 2026-11-30)", async () => {
       const service = makeService();
       vi.spyOn(service, "getThreadByMessageId").mockResolvedValue([

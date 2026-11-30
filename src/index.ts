@@ -3737,11 +3737,16 @@ function registerTools(server: McpServer): void {
                 ? ` The change didn't stick on ${plural(missed.length, "message")} (UIDs ${missed.slice(0, 50).join(", ")}); Bridge may still be syncing, so retry in a minute.`
                 : "";
           const tokenPrefix = result.notApplied.length > 0 || missed.length > 0 ? "[flags:partial] " : "";
+          // Every requested flag dropped: "Updated flags on 2 messages" read as
+          // success when nothing changed (QA 2026-11-30).
+          const requested = [...flagsToAdd, ...flagsToRemove];
+          const noneApplied =
+            requested.length > 0 && requested.every((f) => result.notApplied.includes(f)) && result.affected > 0;
           return {
             content: [
               {
                 type: "text" as const,
-                text: `${tokenPrefix}Updated flags on ${plural(result.affected, "message")} in ${folder}${result.uids?.length ? ` (UIDs ${result.uids.slice(0, 50).join(", ")}${result.uids.length > 50 ? ", …" : ""})` : ""}.${notFoundInfo}${notAppliedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                text: `${tokenPrefix}${noneApplied ? `No requested flag was applied: ${plural(result.affected, "message")} targeted` : `Updated flags on ${plural(result.affected, "message")}`} in ${folder}${result.uids?.length ? ` (UIDs ${result.uids.slice(0, 50).join(", ")}${result.uids.length > 50 ? ", …" : ""})` : ""}.${notFoundInfo}${notAppliedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
               },
             ],
           };

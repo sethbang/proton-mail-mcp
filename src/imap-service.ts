@@ -3704,7 +3704,16 @@ export class ImapService {
     // acrossFolders=true case the helper was originally added for. The
     // internal filter in rerouteAllMailOrphans (orphans only) is the actual
     // gate — calls with healthy INBOX/Sent rows short-circuit immediately.
-    return await this.rerouteAllMailOrphans(members);
+    const routed = await this.rerouteAllMailOrphans(members);
+    if (acrossFolders) return routed;
+    // The seed found only in All Mail means the walk ran in All Mail, which
+    // holds the whole thread; rerouting then spread it over every folder.
+    // Narrow scope means the seed's own folder (QA 2026-11-30: a reply in
+    // another folder was in the default delete_thread).
+    const want = messageId.replace(/^<|>$/g, "").toLowerCase();
+    const seed = routed.find((m) => (m.messageId ?? "").replace(/^<|>$/g, "").toLowerCase() === want);
+    const folder = (seed as { folder?: string } | undefined)?.folder;
+    return folder ? routed.filter((m) => (m as { folder?: string }).folder === folder) : routed;
   }
 
   /**
