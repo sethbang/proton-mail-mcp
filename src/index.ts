@@ -58,6 +58,7 @@ import {
 import { wellFormedDeep, fenceToken, plural } from "./text.js";
 import { formatMessageRows, listHeading, pageCountText } from "./message-rows.js";
 import { sendDryRunText, sendResultTokens, type SendDryRunOptions } from "./send-preview.js";
+import { formatMessageActionPreview } from "./message-preview.js";
 import { formatCopies, formatThreadPreview, threadMoveSkip } from "./thread-preview.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
@@ -2595,18 +2596,38 @@ function registerTools(server: McpServer): void {
       {
         title: "Move message",
         description:
-          "Move an email message to a different folder. Note: the message gets a new UID in the destination folder — the original UID is no longer valid after the move. The destination must be a folder, not a `Labels/…` path (use update_message_labels to label a message), and not the folder the message is already in. Moving *from* a label view moves the message out of its real folder and removes the label.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder, so UID 42 in INBOX and UID 42 in Sent identify different messages. Always carry the folder a UID came from; never reuse a UID across folders. For thread-level operations on messages you only know by Message-ID, prefer `get_thread` / `move_thread` which sidestep this footgun.",
+          "Move an email message to a different folder. Note: the message gets a new UID in the destination folder — the original UID is no longer valid after the move. The destination must be a folder, not a `Labels/…` path (use update_message_labels to label a message), and not the folder the message is already in. Moving *from* a label view moves the message out of its real folder and removes the label. Pass `dryRun: true` to preview the move.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder, so UID 42 in INBOX and UID 42 in Sent identify different messages. Always carry the folder a UID came from; never reuse a UID across folders. For thread-level operations on messages you only know by Message-ID, prefer `get_thread` / `move_thread` which sidestep this footgun.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("Message UID (use list_messages or search_messages to find UIDs)"),
           folder: z.string().optional().default("INBOX").describe("Source folder (default: INBOX)"),
           destination: z.string().min(1).describe("Destination folder path (e.g. Archive, Trash, Spam)"),
+          dryRun: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe(
+              "Preview what would happen, with the message's date, sender and subject, without changing anything.",
+            ),
         }),
       },
-      async ({ uid, folder, destination }) => {
-        debugLog(`[Tool] Executing tool: move_message (uid=${uid}, ${folder} → ${destination})`);
+      async ({ uid, folder, destination, dryRun }) => {
+        debugLog(
+          `[Tool] Executing tool: move_message (uid=${uid}, ${folder} → ${destination}${dryRun ? ", dryRun" : ""})`,
+        );
 
         try {
+          if (dryRun) {
+            const plan = await imapService.previewMessageAction(folder, uid, { kind: "move", destination });
+            const notes = [labelSourceMoveNote(folder), counterpartNote(plan.counterpart)].filter(
+              (n): n is string => !!n,
+            );
+            return {
+              content: [
+                { type: "text" as const, text: formatMessageActionPreview(plan, "move", folder, selfAddress(), notes) },
+              ],
+            };
+          }
           if (isAggregateView(folder)) {
             // Bridge refuses moves out of All Mail / Starred: act on the real
             // copy, or file a message that is in no folder (QA 2026-11-27).
@@ -2652,7 +2673,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Delete message",
         description:
-          "Delete an email message. By default moves to Trash for safety; set permanent=true together with confirm=true to permanently expunge. Note: moving to Trash assigns a new UID in the Trash folder — the original UID is no longer valid.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. Always pair a UID with the folder it came from; the same integer can refer to different messages in INBOX, Sent, Trash, and All Mail.",
+          "Delete an email message. By default moves to Trash for safety; set permanent=true together with confirm=true to permanently expunge. Pass `dryRun: true` to preview either (no `confirm` needed). Note: moving to Trash assigns a new UID in the Trash folder — the original UID is no longer valid.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. Always pair a UID with the folder it came from; the same integer can refer to different messages in INBOX, Sent, Trash, and All Mail.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("Message UID (use list_messages or search_messages to find UIDs)"),
@@ -2663,14 +2684,33 @@ function registerTools(server: McpServer): void {
             .default(false)
             .describe("If true, permanently expunge the message instead of moving to Trash. Requires `confirm: true`."),
           confirm: confirmPermanentSchema,
+          dryRun: z
+            .boolean()
+            .optional()
+            .default(false)
+            .describe(
+              "Preview what would happen, with the message's date, sender and subject, without changing anything.",
+            ),
         }),
       },
-      async ({ uid, folder, permanent, confirm }) => {
-        debugLog(`[Tool] Executing tool: delete_message (uid=${uid}, folder=${folder}, permanent=${permanent})`);
+      async ({ uid, folder, permanent, confirm, dryRun }) => {
+        debugLog(
+          `[Tool] Executing tool: delete_message (uid=${uid}, folder=${folder}, permanent=${permanent}${dryRun ? ", dryRun" : ""})`,
+        );
 
         try {
-          if (permanentDeleteNeedsConfirm({ permanent, confirm })) {
-            return permanentDeleteRefusal("delete_message", false);
+          if (permanentDeleteNeedsConfirm({ permanent, confirm, dryRun })) {
+            return permanentDeleteRefusal("delete_message");
+          }
+          if (dryRun) {
+            const action = permanent ? "permanent" : "trash";
+            const plan = await imapService.previewMessageAction(folder, uid, { kind: action });
+            const notes = [counterpartNote(plan.counterpart)].filter((n): n is string => !!n);
+            return {
+              content: [
+                { type: "text" as const, text: formatMessageActionPreview(plan, action, folder, selfAddress(), notes) },
+              ],
+            };
           }
           if (isAggregateView(folder)) {
             const r = await imapService.deleteFromView(folder, uid, permanent);

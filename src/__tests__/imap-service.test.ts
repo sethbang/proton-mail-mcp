@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ImapService, uidSet } from "../imap-service.js";
+import { assertMoveDestination } from "../validation.js";
 import type { ThreadMember } from "../imap-service.js";
 import type { ImapConfig } from "../imap-service.js";
 
@@ -5478,5 +5479,79 @@ describe("ImapService acting on All Mail UIDs", () => {
       copy: { folder: "Trash", uid: 30 },
     });
     expect(del).toHaveBeenCalledWith("Trash", [30]);
+  });
+});
+
+describe("previewMessageAction (move_message / delete_message dry runs, QA 2026-11-30)", () => {
+  const row = {
+    uid: 40,
+    subject: "Hello",
+    from: "a@x.com",
+    to: "me@pm.me",
+    date: "2026-11-29T00:00:00.000Z",
+    flags: [],
+  };
+  function service(rows: (typeof row)[] = [row]) {
+    const s = makeService();
+    vi.spyOn(s, "describeUids").mockResolvedValue(rows);
+    vi.spyOn(s, "getSpecialFolders").mockResolvedValue({ trash: "Trash", sent: "Sent" } as never);
+    vi.spyOn(s, "findCounterpartCopy").mockResolvedValue(undefined);
+    vi.spyOn(s, "resolveDestination").mockImplementation(async (d: string) => d);
+    return s;
+  }
+
+  it("previewMessageAction: missing UID throws like the live path", async () => {
+    await expect(
+      service([]).previewMessageAction("INBOX", 999, { kind: "move", destination: "Archive" }),
+    ).rejects.toThrow("Message UID 999 not found in INBOX");
+    mockFetchOne.mockResolvedValueOnce(undefined);
+    await expect(makeService().moveMessage("INBOX", 999, "Archive")).rejects.toThrow(
+      "Message UID 999 not found in INBOX",
+    );
+  });
+
+  it("previewMessageAction: move names source, target and the row", async () => {
+    const plan = await service().previewMessageAction("INBOX", 40, { kind: "move", destination: "Archive" });
+    expect(plan).toMatchObject({ from: "INBOX", target: "Archive", row: { subject: "Hello" } });
+    expect(plan.already).toBeFalsy();
+  });
+
+  it("previewMessageAction: permanent outside Trash goes via Trash", async () => {
+    const plan = await service().previewMessageAction("INBOX", 40, { kind: "permanent" });
+    expect(plan.viaTrash).toBe(true);
+    expect(plan.target).toBe("Trash");
+  });
+
+  it("previewMessageAction: soft delete in Trash is already", async () => {
+    expect((await service().previewMessageAction("Trash", 40, { kind: "trash" })).already).toBe(true);
+  });
+
+  it("previewMessageAction: from All Mail uses the real folder", async () => {
+    const s = service();
+    vi.spyOn(s, "planFromView").mockResolvedValue({ kind: "real", copy: { folder: "Archive", uid: 9 } });
+    const plan = await s.previewMessageAction("All Mail", 40, { kind: "trash" });
+    expect(plan.viewCopy?.folder).toBe("Archive");
+    expect(plan.from).toBe("Archive");
+  });
+
+  it("previewMessageAction: permanent from All Mail with the real copy in Trash isn't via Trash", async () => {
+    const s = service();
+    vi.spyOn(s, "planFromView").mockResolvedValue({ kind: "already", copy: { folder: "Trash", uid: 9 } });
+    const plan = await s.previewMessageAction("All Mail", 40, { kind: "permanent" });
+    expect(plan.viaTrash).toBe(false);
+    expect(plan.already).toBe(false);
+  });
+
+  it("previewMessageAction: label destination refused", async () => {
+    let expected = "";
+    try {
+      assertMoveDestination("INBOX", "Labels/x");
+    } catch (e) {
+      expected = (e as Error).message;
+    }
+    expect(expected).not.toBe("");
+    await expect(
+      service().previewMessageAction("INBOX", 40, { kind: "move", destination: "Labels/x" }),
+    ).rejects.toThrow(expected);
   });
 });

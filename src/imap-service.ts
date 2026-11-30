@@ -323,6 +323,26 @@ export interface TopSendersResult {
   excludedSelf: number;
 }
 
+/** What a move_message / delete_message dry run found (previewMessageAction). */
+export interface MessageActionPlan {
+  /** The message as listed in `folder`. */
+  row: MessageSummary;
+  /** The folder the action starts from: `folder`, or the real folder behind an All Mail / Starred UID. */
+  from: string;
+  /** Destination for a move; Trash for a delete (a permanent delete passes through Trash). */
+  target: string;
+  /** Nothing to do: a soft delete of a message in Trash, or a view UID whose real copy is already in the target. */
+  already?: boolean;
+  /** A permanent delete that first moves the message to Trash. */
+  viaTrash?: boolean;
+  /** The same message's copy in INBOX/Sent, which changes with it. */
+  counterpart?: MailboxCopy;
+  /** All Mail / Starred: the real copy the action uses. */
+  viewCopy?: MailboxCopy;
+  /** All Mail / Starred: the message is in no folder and would be filed into the target. */
+  folderless?: boolean;
+}
+
 export interface PerFolderResult {
   folder: string;
   affected: number;
@@ -1883,6 +1903,51 @@ export class ImapService {
     const real = await this.resolveRealCopy(folder, uid);
     if (!real) return { kind: "folderless" };
     return { kind: real.folder === destination ? "already" : "real", copy: real };
+  }
+
+  /**
+   * What move_message / delete_message would do, without doing it. Runs the
+   * live path's checks in the same order (folder, destination, existence;
+   * All Mail and Starred through planFromView), so a dry run fails where the
+   * live run would and otherwise predicts it (QA 2026-11-30).
+   */
+  async previewMessageAction(
+    folder: string,
+    uid: number,
+    action: { kind: "move"; destination: string } | { kind: "trash" } | { kind: "permanent" },
+  ): Promise<MessageActionPlan> {
+    validateFolderPath(folder);
+    const trash = (await this.getSpecialFolders()).trash ?? "Trash";
+    let target = trash;
+    if (action.kind === "move") {
+      validateFolderPath(action.destination);
+      if (!isAggregateView(folder)) assertMoveDestination(folder, action.destination);
+      target = await this.resolveDestination(action.destination);
+      if (!isAggregateView(folder)) assertMoveDestination(folder, target);
+    }
+    const [row] = await this.describeUids(folder, [uid], 1);
+    if (!row) throw new Error(`Message UID ${uid} not found in ${folder}`);
+    if (isAggregateView(folder)) {
+      const plan = await this.planFromView(folder, uid, target);
+      return {
+        row,
+        from: plan.copy?.folder ?? folder,
+        target,
+        already: plan.kind === "already" && action.kind !== "permanent",
+        viaTrash: action.kind === "permanent" && plan.kind !== "already",
+        viewCopy: plan.copy,
+        folderless: plan.kind === "folderless",
+      };
+    }
+    const inTrash = folder.toLowerCase() === trash.toLowerCase() || folder.toLowerCase() === "trash";
+    return {
+      row,
+      from: folder,
+      target,
+      already: action.kind === "trash" && inTrash,
+      viaTrash: action.kind === "permanent" && !inTrash,
+      counterpart: action.kind === "permanent" ? undefined : await this.findCounterpartCopy(folder, uid),
+    };
   }
 
   /**

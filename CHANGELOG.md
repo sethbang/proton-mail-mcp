@@ -25,6 +25,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 ### Added
 
+- **`dryRun` on `move_message` and `delete_message`.** The preview shows the message's date, sender and subject and where it would go, and runs the live path's checks: a UID that isn't there, a label destination or a move into its own folder fails the same way, and All Mail / Starred UIDs are resolved to their real folder. A permanent delete's dry run needs no `confirm` (pace and field QA 2026-11-30).
 - **`smtp:accepted` token on send results**, right after the `sent-copy` token (`[sent-copy:pending smtp:accepted]`), so "the message went out" and "its Sent copy is visible" are separate machine-readable facts. `sent-copy:*` stays first (field QA 2026-11-30).
 - **Send dry runs show more of what would go out:** the From line (with `fromName`), Reply-To, the first 300 characters of the text you wrote (never the quoted or forwarded original), and "Attachments: none" when there are none. A forward whose original has attachments also says how to include them (Gemini, pace and field QA 2026-11-30).
 - **`top_senders` says how many self-sent messages it left out** ("cap 10; 8 self-sent excluded"), so a small `scanLimit` spent mostly on your own mail is easy to spot (Gemini QA 2026-11-30).
