@@ -1905,6 +1905,8 @@ export class ImapService {
     try {
       await client.connect();
       const entries = await ImapService.listEntries(client);
+      // No LIST (it failed): leave the name to the move, which checks it.
+      if (entries.length === 0) return destination;
       if (entries.some((m) => m.path === destination && !m.noSelect)) return destination;
       const resolved = await this.resolveOrThrow(client, destination, "folder", "Destination folder");
       assertFolderDestination(resolved);

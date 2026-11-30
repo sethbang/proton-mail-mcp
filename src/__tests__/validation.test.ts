@@ -1376,3 +1376,13 @@ describe("replyRecipient (reply_email, QA 2026-11-30 fx52)", () => {
     expect(replyRecipient(`Me <${me}>`, "me+x@proton.me", me)).toBe(`Me <${me}>`);
   });
 });
+
+describe("sanitizer: display:none (QA 2026-11-30 fx52)", () => {
+  it("drops display:none elements with their text, any case or spacing", () => {
+    const { html, notes } = sanitizeEmailHtmlWithReport(
+      '<p>ok</p><div style="display:none">x1</div><span style="color:red; DISPLAY : None">x2</span>',
+    );
+    expect(html).not.toMatch(/x1|x2/);
+    expect(notes).toContain("2 hidden elements removed with their text");
+  });
+});

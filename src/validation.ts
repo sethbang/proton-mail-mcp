@@ -513,6 +513,7 @@ import addressparser from "nodemailer/lib/addressparser/index.js";
 import type { PathLike } from "node:fs";
 import * as nodePath from "node:path";
 import * as nodeFs from "node:fs/promises";
+import { constants as nodeFsConstants } from "node:fs";
 import { isIPv4 } from "node:net";
 import sanitizeHtmlLib from "sanitize-html";
 import { cutText, truncateText } from "./text.js";
@@ -672,8 +673,16 @@ export type StripTally = {
 };
 
 /** Record what the allowlist will drop from one opening tag. */
+/**
+ * Marked hidden: the `hidden` attribute, or `display: none` in the style.
+ * Neither survives the allowlist, so the text would show to recipients.
+ */
+function isHiddenElement(attribs: Record<string, string>): boolean {
+  return "hidden" in attribs || /(^|;)\s*display\s*:\s*none\b/i.test(attribs.style ?? "");
+}
+
 function tallyTag(tally: StripTally, name: string, attribs: Record<string, string>): void {
-  if ("hidden" in attribs && !CONTENT_DROPPING_TAGS.has(name)) {
+  if (isHiddenElement(attribs) && !CONTENT_DROPPING_TAGS.has(name)) {
     tally.hidden++;
     return;
   }
@@ -726,9 +735,9 @@ export function sanitizeEmailHtml(html: string, tally?: StripTally): string {
     allowedSchemesByTag: ALLOWED_SCHEMES_BY_TAG,
     // A remote image loses its src (beacons), which used to leave an empty
     // <img /> behind; drop the tag instead (QA 2026-11-25).
-    // An element marked `hidden` goes with its text: the attribute isn't
-    // kept, so the text would show to recipients (QA 2026-11-30 fx52).
-    exclusiveFilter: (frame) => (frame.tag === "img" && !frame.attribs.src) || "hidden" in frame.attribs,
+    // A hidden element goes with its text: neither `hidden` nor the style
+    // is kept, so the text would show to recipients (QA 2026-11-30 fx52).
+    exclusiveFilter: (frame) => (frame.tag === "img" && !frame.attribs.src) || isHiddenElement(frame.attribs),
     nonTextTags: [...CONTENT_DROPPING_TAGS],
     disallowedTagsMode: "discard",
     parser: { lowerCaseTags: true, lowerCaseAttributeNames: true },
@@ -950,8 +959,10 @@ export async function writeSavedFile(target: string, bytes: Buffer, overwrite: b
     if (st && !st.isFile()) throw new Error(`saveTo names something that isn't a file; pick another name.`);
   }
   try {
-    // "wx" fails on any existing entry, links included, without following it.
-    await nodeFs.writeFile(target, bytes, { flag: overwrite ? "w" : "wx" });
+    // "wx" fails on any existing entry, links included, without following
+    // it; with overwrite, O_NOFOLLOW refuses a link swapped in after lstat.
+    const { O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW } = nodeFsConstants;
+    await nodeFs.writeFile(target, bytes, { flag: overwrite ? O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW : "wx" });
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EEXIST") {
       throw new Error(

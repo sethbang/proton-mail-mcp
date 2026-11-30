@@ -2196,11 +2196,17 @@ function registerTools(server: McpServer): void {
 
       try {
         const msg = await imapService.readMessage(folder, uid, { preferHtml, maxBodyLength, showHeaders, stripUrls });
-        const parts: string[] = [`Subject: ${msg.subject}`, `From: ${msg.from}`, `To: ${msg.to}`];
+        // Sender-controlled and outside the fence: one line each, so a decoded
+        // line break can't add a header line of its own (QA 2026-11-30 fx52).
+        const parts: string[] = [
+          `Subject: ${oneLine(msg.subject)}`,
+          `From: ${oneLine(msg.from)}`,
+          `To: ${oneLine(msg.to)}`,
+        ];
         // No blank line where there's no CC (QA cosmetic).
-        if (msg.cc) parts.push(`CC: ${msg.cc}`);
+        if (msg.cc) parts.push(`CC: ${oneLine(msg.cc)}`);
         // Drafts keep their Bcc; show it (QA 2026-11-26: only send_draft's dry run did).
-        if (msg.bcc) parts.push(`BCC: ${msg.bcc}`);
+        if (msg.bcc) parts.push(`BCC: ${oneLine(msg.bcc)}`);
         const shownFlags = msg.flags.filter((f) => f !== "\\Recent");
         parts.push(`Date: ${msg.date}`, `Message-ID: ${msg.messageId}`, `Flags: ${shownFlags.join(", ") || "none"}`);
         if (showLabels) {

@@ -51,3 +51,12 @@ describe("textToHtml (HTML reply quotes, QA 2026-11-30 fx52)", () => {
     expect(textToHtml('a "b" & c')).toBe("a &quot;b&quot; &amp; c");
   });
 });
+
+describe("htmlToText: block content in cells", () => {
+  it("separates a two-column layout of paragraphs without a stray bar", () => {
+    const out = htmlToText("<table><tr><td><p>Left</p></td><td><p>Right</p></td></tr></table>");
+    expect(out).toContain("Left");
+    expect(out).toContain("Right");
+    expect(out).not.toMatch(/^\s*\|\s*$|\|\s*$|^\s*\|/m);
+  });
+});

@@ -17,6 +17,31 @@ function hasText(n: Node | null | undefined): boolean {
   return (n.children ?? []).some((c) => c.name !== "img" && hasText(c));
 }
 
+const BLOCKS = new Set([
+  "p",
+  "div",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "ul",
+  "ol",
+  "table",
+  "blockquote",
+  "pre",
+  "br",
+  "hr",
+]);
+
+/** Whether a cell's visible content starts with a block, which starts its own line anyway. */
+function startsWithBlock(n: Node): boolean {
+  const first = (n.children ?? []).find((c) => hasText(c) || c.name === "br");
+  if (!first || first.type !== "tag") return false;
+  return BLOCKS.has(first.name ?? "") || startsWithBlock(first);
+}
+
 /**
  * A table cell, " | " before it when an earlier cell in its row had text. A
  * data table reads "A | B"; a newsletter's layout table, one cell with text
@@ -31,7 +56,7 @@ const cell: FormatCallback = (elem, walk, builder) => {
       break;
     }
   }
-  if (earlier && hasText(node)) builder.addInline(" | ");
+  if (earlier && hasText(node) && !startsWithBlock(node)) builder.addInline(" | ");
   walk(elem.children, builder);
 };
 

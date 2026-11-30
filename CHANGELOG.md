@@ -20,8 +20,9 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **`hasAttachment` counts attached files, not images embedded in the body**, and no longer skips messages under 5 KB; `attachmentName` / `attachmentType` match embedded images too. `forward_email` leaves embedded images out unless listed in `attachmentParts`.
 - **`create_folder("Receipts")` creates `Folders/Receipts`**; label tools accept `Work` as well as `Labels/Work`.
 - **`save_draft` refuses to replace an unrelated draft** unless `replaceUnrelated: true`.
+- **`reply_email` on a message you sent goes to the people you sent it to**, as mail apps do, instead of back to you. A reply that used to loop back to you can now reach other people; check with `dryRun: true`.
 - **`download_attachment` `saveTo` no longer replaces an existing file** unless `overwrite: true`, and never writes through a symbolic link.
-- **Message rows quote the subject** as a JSON string (`| "Re: Q3 plan" [\Seen]`) and keep the subject, sender and snippet on one line, so a subject can't pass for flags, a snippet or another row.
+- **Message rows quote the subject** as a JSON string (`| "Re: Q3 plan" [\Seen]`) and keep the subject, sender and snippet on one line, so a subject can't pass for flags, a snippet or another row. `read_message` keeps Subject, From, To, CC and BCC to one line each.
 - **Output formats**: IMAP refusals carry the server's reason instead of "Command failed"; bulk dry runs list one message per line; list headers read "Showing N of M messages"; mail the account sent shows `To:`; `\Recent` is hidden.
 - **The untrusted-content markers carry a token**: `[BEGIN UNTRUSTED EMAIL BODY 9f3c2a1b]` … `[END UNTRUSTED EMAIL BODY 9f3c2a1b]`, a new random token per call, and the same for `UNTRUSTED ATTACHMENT TEXT`. A template matching the literal `[END UNTRUSTED EMAIL BODY]` should match `\[END UNTRUSTED EMAIL BODY [0-9a-f]{8}\]` and take the END whose token matches BEGIN's.
 
@@ -73,10 +74,9 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
   - Three validation errors gained the usual "Failed to …" prefix.
 - **Dry runs check the destination like the live call** (fx52 QA 2026-11-30): `bulk_move` and `move_thread` refuse a label or a missing folder, `bulk_update_labels` a label that doesn't exist, `delete_folder` a `moveContentsTo` that doesn't exist (the live delete now checks it before moving anything, and accepts a name in any case), and `send_draft` a `threadWith` message that doesn't exist. `send_draft`'s dry run lists the draft's attachments instead of "none".
 - **Moving into `Folders` or `Labels`** says they're containers instead of "the server returned no confirmation".
-- **HTML to text** is one conversion everywhere, including the text part of mail this server sends: table cells are separated (`A | B`), headings keep their case, list nesting and code indentation survive, and text a reader wouldn't see (`hidden`, `<noscript>`, `display:none`) is left out. Before, a 2×2 table read `AB12`.
-- **Sending HTML drops `hidden` elements and `<noscript>` with their text**, and says so; the `hidden` attribute was removed but the text kept, so recipients saw it.
+- **HTML to text** is one conversion everywhere, including the text part of mail this server sends: table cells are separated (`A | B`), headings keep their case, list nesting and code indentation survive, and text a reader wouldn't see (`hidden`, `<noscript>`, `display:none`) is left out. Before, a 2×2 table read `AB12`. Two-column layouts of paragraphs read as paragraphs.
+- **Sending HTML drops hidden elements (`hidden`, `display:none`) and `<noscript>` with their text**, and says so; the attribute or style was removed but the text kept, so recipients saw it.
 - **HTML reply quotes keep indentation and column spacing.**
-- **`reply_email` on a message you sent** replies to the people you sent it to, not to yourself.
 - **`save_draft` checks that the draft kept its Reply-To** and says `[reply-to:dropped]` when the server didn't keep it.
 - **Send dry runs show attachment names as sent** (`../../a.txt` as `a.txt`), and `rename_folder` to the same name says so instead of returning the server's bare error.
 - **Search size bounds.** `larger`/`smaller` must be positive in the schema, and a range with nothing in it (`larger` ≥ `smaller`) is an error instead of an empty result, in `search_messages`, `count_messages` and the bulk tools' `match` alike.

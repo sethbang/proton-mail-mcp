@@ -210,7 +210,7 @@ Save an email as a draft without sending it. The draft is placed in the user's `
 | `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true`**. No-op on plain-text |
 | `cc` | No | CC recipient(s), comma-separated |
 | `bcc` | No | BCC recipient(s), comma-separated |
-| `replyTo` | No | Reply-To address (Proton SMTP may rewrite unauthenticated values) |
+| `replyTo` | No | Reply-To address. The saved draft is checked; if the server didn't keep it, the result says `[reply-to:dropped]` and `send_draft` would send without one. For a Reply-To that must hold, use `send_email` |
 | `fromName` | No | Display name for the From field. Rejects values containing `@` by default (display-name-as-address spoofing defense — see warning above). Pass `allowAddressLikeFromName: true` to override for legitimate cases (product names with `@`) |
 | `allowAddressLikeFromName` | No | Opt-in escape valve for `fromName` containing `@`. Default `false` |
 | `attachments` | No | Same as `send_email` |

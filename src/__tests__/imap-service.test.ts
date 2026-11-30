@@ -5603,6 +5603,11 @@ describe("ImapService acting on All Mail UIDs", () => {
     expect(preview).not.toHaveBeenCalled();
   });
 
+  it("resolveDestination: when LIST fails, the name passes through for the move itself to check", async () => {
+    mockList.mockRejectedValueOnce(new Error("LIST failed"));
+    expect(await makeService().resolveDestination("Archive")).toBe("Archive");
+  });
+
   it("resolveDestination: refuses a listed namespace container and a missing folder (QA 2026-11-30 fx52)", async () => {
     mockList.mockResolvedValue([{ path: "Folders", flags: new Set(["\\Noselect"]) }, { path: "Folders/Work" }]);
     await expect(makeService().resolveDestination("Folders")).rejects.toThrow(/namespace container/);
