@@ -28,6 +28,7 @@ import type { MailboxCopy, SearchCriteria, ThreadMember, ThreadOpResult } from "
 import { isAggregateView } from "./imap-service.js";
 import {
   validateImapFlag,
+  sanitizeFromName,
   sanitizeErrorMessage,
   isValidDateString,
   validateBulkInput,
@@ -56,6 +57,7 @@ import {
 } from "./validation.js";
 import { wellFormedDeep, fenceToken, plural } from "./text.js";
 import { formatMessageRows, listHeading, pageCountText } from "./message-rows.js";
+import { sendDryRunText, type SendDryRunOptions } from "./send-preview.js";
 import { formatCopies, formatThreadPreview, threadMoveSkip } from "./thread-preview.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
@@ -961,80 +963,14 @@ function enforceOutbound(outbound: { external: string[]; blocked: boolean }): vo
   );
 }
 
-/**
- * Build the dry-run preview result shared by all four send-family tools. Runs
- * AFTER full validation + recipient/body resolution, so the preview reflects
- * exactly what a live call would put on the wire — minus the send, the
- * Sent-copy verification, and (for forward) the attachment byte download.
- *
- * To/Cc/Bcc are all shown: the preview goes only to the caller, who supplied
- * them. (It used to mask Bcc as a count and then list the same addresses as
- * external recipients — QA 2026-11-25 pain point 12.) The
- * `[outbound:*]` token reports the guard outcome so an agent can branch:
- * `would-block` (live send refused), `self-only-ok` (restricted, all-self), or
- * `external:N` (unrestricted, N external recipients). External addresses are
- * always listed when present — that's the whole point of the preview.
- */
-function buildSendDryRun(opts: {
-  label: string;
-  to: string;
-  cc?: string;
-  bcc?: string;
-  subject: string;
-  bodyChars: number;
-  isHtml: boolean;
-  /** For a saved draft: its size as stored, shown instead of body length and format. */
-  messageBytes?: number;
-  attachmentCount?: number;
-  /** Names and sizes, when known, listed instead of just the count. */
-  attachmentList?: { filename: string; bytes: number }[];
-  sanitized?: boolean;
-  outbound: { external: string[]; blocked: boolean };
-  /** Things the message leaves out or shortens, said up front. */
-  notes?: string[];
-}): { content: { type: "text"; text: string }[]; isError?: boolean } {
-  const { external, blocked } = opts.outbound;
-  const bccSet = parseAddrSet(opts.bcc);
-  const tokens = ["dry-run"];
-  if (blocked) tokens.push("outbound:would-block");
-  else if (RESTRICT_OUTBOUND_TO_SELF) tokens.push("outbound:self-only-ok");
-  else if (external.length > 0) tokens.push(`outbound:external:${external.length}`);
-  else tokens.push("outbound:self-only");
-
-  const lines = [`[${tokens.join(" ")}] DRY RUN — ${opts.label} was NOT sent. Resolved outbound:`, `  To: ${opts.to}`];
-  if (opts.cc) lines.push(`  CC: ${opts.cc}`);
-  // The dry-run goes only to the caller, who supplied these addresses, so
-  // they're shown; the live send keeps them out of the headers others see.
-  if (bccSet.size > 0) lines.push(`  BCC: ${[...bccSet].join(", ")} (hidden from the other recipients)`);
-  lines.push(`  Subject: ${opts.subject}`);
-  lines.push(
-    opts.messageBytes !== undefined
-      ? `  Message: ${opts.messageBytes} bytes as saved in Drafts (headers, body and attachments)`
-      : `  Body: ${opts.bodyChars} char(s)${opts.isHtml ? ", HTML" : ", plain text"}${opts.sanitized ? " (sanitized)" : ""}`,
-  );
-  if (opts.attachmentList?.length) {
-    const total = opts.attachmentList.reduce((n, a) => n + a.bytes, 0);
-    lines.push(
-      `  Attachments: ${opts.attachmentList.map((a) => `${a.filename} (${a.bytes} bytes)`).join(", ")}; ${total} bytes of ${MAX_ATTACHMENT_BYTES} allowed`,
-    );
-  } else if (opts.attachmentCount && opts.attachmentCount > 0) {
-    lines.push(`  Attachments: ${opts.attachmentCount}`);
-  }
-  if (external.length > 0) {
-    lines.push(`  External (non-self) recipients: ${external.join(", ")}`);
-    lines.push(
-      blocked
-        ? `  ⚠ A live send is REFUSED — RESTRICT_OUTBOUND_TO_SELF is set and these are outside ${emailConfig.auth.user}.`
-        : `  ⚠ A live call WILL send real mail to the above external address(es). Verify before sending.`,
-    );
-  } else {
-    lines.push(`  All recipients are the authenticated account itself — a live send loops back to you.`);
-  }
-  for (const note of opts.notes ?? []) lines.push(`  Note: ${note}`);
-  lines.push(
-    "  Not checked: whether the SMTP server is reachable and accepts the login. Run check_connection for that.",
-  );
-  return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+/** A send-family dry run's tool result (see sendDryRunText). */
+function buildSendDryRun(opts: SendDryRunOptions): { content: { type: "text"; text: string }[]; isError?: boolean } {
+  const text = sendDryRunText(opts, {
+    restricted: RESTRICT_OUTBOUND_TO_SELF,
+    account: emailConfig.auth.user,
+    maxAttachmentBytes: MAX_ATTACHMENT_BYTES,
+  });
+  return { content: [{ type: "text" as const, text }] };
 }
 
 function formatThreadResult(result: ThreadOpResult, verb: string, destination?: string): string {
@@ -1256,6 +1192,7 @@ function registerTools(server: McpServer): void {
           if (dryRun) {
             return buildSendDryRun({
               label: "Email",
+              from: fromName ? `${sanitizeFromName(fromName)} <${emailConfig.auth.user}>` : emailConfig.auth.user,
               to: dedupedTo,
               cc: dedupedCc,
               bcc: dedupedBcc,
@@ -1266,6 +1203,8 @@ function registerTools(server: McpServer): void {
               // Same checks as a live send (sandbox, existence, 25 MB), without
               // reading the files (QA 2026-11-27: the dry run skipped them).
               attachmentList: await inspectAttachments(attachments),
+              replyTo,
+              ownText: body,
               sanitized: resolved.sanitized,
               outbound,
             });
@@ -1503,12 +1442,14 @@ function registerTools(server: McpServer): void {
           if (dryRun) {
             return buildSendDryRun({
               label: replyAll ? "Reply-all" : "Reply",
+              from: emailConfig.auth.user,
               to,
               cc: replyCC,
               bcc: dedupedBcc,
               subject,
               bodyChars: fullBody.length,
               isHtml: resolved.isHtml,
+              ownText: body,
               sanitized: resolved.sanitized,
               outbound,
               notes: [...originalNotes(original), ...noReplyNotes([to, replyCC])],
@@ -1690,12 +1631,14 @@ function registerTools(server: McpServer): void {
           if (dryRun) {
             return buildSendDryRun({
               label: "Reply-all",
+              from: emailConfig.auth.user,
               to,
               cc: replyCC,
               bcc: dedupedBcc,
               subject,
               bodyChars: fullBody.length,
               isHtml: resolved.isHtml,
+              ownText: body,
               sanitized: resolved.sanitized,
               outbound,
               notes: [...originalNotes(original), ...noReplyNotes([to, replyCC])],
@@ -1939,6 +1882,7 @@ function registerTools(server: McpServer): void {
           if (dryRun) {
             return buildSendDryRun({
               label: "Forward",
+              from: emailConfig.auth.user,
               to: dedupedTo,
               cc: dedupedCc,
               bcc: dedupedBcc,
@@ -1946,6 +1890,8 @@ function registerTools(server: McpServer): void {
               bodyChars: fullBody.length,
               isHtml: resolved.isHtml,
               attachmentCount: selectedAttachments.length,
+              originalAttachments: original.attachments.filter((a) => !a.inline).length,
+              ownText: body,
               sanitized: resolved.sanitized,
               outbound,
               notes: originalNotes(original, { forward: true, inlineIncluded: !!attachmentParts?.length }),
@@ -3342,6 +3288,7 @@ function registerTools(server: McpServer): void {
           if (dryRun) {
             return buildSendDryRun({
               label: "Draft",
+              from: draft.from || emailConfig.auth.user,
               to: draft.to,
               cc: draft.cc || undefined,
               bcc: draft.bcc || undefined,

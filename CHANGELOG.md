@@ -25,6 +25,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 ### Added
 
+- **Send dry runs show more of what would go out:** the From line (with `fromName`), Reply-To, the first 300 characters of the text you wrote (never the quoted or forwarded original), and "Attachments: none" when there are none. A forward whose original has attachments also says how to include them (Gemini, pace and field QA 2026-11-30).
 - **`top_senders` says how many self-sent messages it left out** ("cap 10; 8 self-sent excluded"), so a small `scanLimit` spent mostly on your own mail is easy to spot (Gemini QA 2026-11-30).
 - **`send_draft`** sends a saved draft (Bcc stripped from the headers, fresh Message-ID) and removes it from Drafts; **`saveAsDraft`** on `reply_email`, `reply_all_email` and `forward_email` saves for review instead of sending. Drafts now keep their Bcc.
 - **Attachments by path** from a folder the user allows with `ALLOW_FILE_ATTACH_DIR`; `save_draft` takes attachments.

@@ -573,6 +573,27 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       SPAWN_TIMEOUT_MS,
     );
 
+    // QA 2026-11-30: the dry run showed neither From (fromName) nor Reply-To.
+    it(
+      "send_email dryRun shows From and Reply-To",
+      async () => {
+        const r = await callTool("send_email", {}, undefined, {
+          to: "smoke@example.com",
+          subject: "s",
+          body: "Hello there",
+          fromName: "Alert Ops",
+          replyTo: "ops@example.com",
+          dryRun: true,
+        });
+        expect(r.isError).toBeFalsy();
+        expect(r.text).toContain("From: Alert Ops <");
+        expect(r.text).toContain("Reply-To: ops@example.com");
+        expect(r.text).toContain("Your text (first 300 chars): Hello there");
+        expect(r.text).toContain("Attachments: none");
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
     // QA 2026-11-30: backslash-quoted attributes slipped a remote image past the sanitizer.
     it(
       "send_email refuses HTML whose attribute quotes are JSON-double-encoded",

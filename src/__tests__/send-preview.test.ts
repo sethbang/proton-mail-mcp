@@ -1,0 +1,62 @@
+import { describe, it, expect } from "vitest";
+import { sendDryRunText, textPreview, type SendDryRunOptions } from "../send-preview.js";
+
+const env = { restricted: false, account: "me@proton.me", maxAttachmentBytes: 25 * 1024 * 1024 };
+const base: SendDryRunOptions = {
+  label: "Email",
+  from: "me@proton.me",
+  to: "a@x.com",
+  subject: "Hi",
+  bodyChars: 10,
+  isHtml: false,
+  outbound: { external: ["a@x.com"], blocked: false },
+};
+const lines = (o: Partial<SendDryRunOptions>) => sendDryRunText({ ...base, ...o }, env).split("\n");
+
+describe("sendDryRunText (QA 2026-11-30)", () => {
+  it("sendDryRunText: from, reply-to, your text", () => {
+    const out = lines({
+      from: "Alert Ops <me@proton.me>",
+      replyTo: "ops@x.com",
+      ownText: "<p>Hello   there</p>",
+      isHtml: true,
+    });
+    const from = out.indexOf("  From: Alert Ops <me@proton.me>");
+    const to = out.indexOf("  To: a@x.com");
+    const replyTo = out.indexOf("  Reply-To: ops@x.com");
+    const subject = out.indexOf("  Subject: Hi");
+    const body = out.findIndex((l) => l.startsWith("  Body: "));
+    const own = out.indexOf("  Your text (first 300 chars): Hello there");
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBe(from + 1);
+    expect(replyTo).toBeGreaterThan(subject);
+    expect(own).toBe(body + 1);
+  });
+
+  it("omits Reply-To and your text when not given", () => {
+    const out = lines({}).join("\n");
+    expect(out).not.toContain("Reply-To:");
+    expect(out).not.toContain("Your text");
+  });
+
+  it("sendDryRunText: attachments none", () => {
+    expect(lines({})).toContain("  Attachments: none");
+    expect(lines({ originalAttachments: 2 })).toContain(
+      "  Attachments: none (the original has 2; name them in attachmentParts to include them)",
+    );
+    expect(lines({ attachmentList: [{ filename: "a.txt", bytes: 3 }] }).join("\n")).not.toContain("Attachments: none");
+  });
+});
+
+describe("textPreview", () => {
+  it("cuts at 300 chars and collapses whitespace", () => {
+    const long = textPreview("a".repeat(400), false);
+    expect(long.length).toBeLessThanOrEqual(301);
+    expect(long.endsWith("…")).toBe(true);
+    expect(textPreview("one\n\ntwo", false)).toBe("one two");
+  });
+
+  it("strips HTML", () => {
+    expect(textPreview("<p>Hello <b>you</b></p>", true)).toBe("Hello you");
+  });
+});
