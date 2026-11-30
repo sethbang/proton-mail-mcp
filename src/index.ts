@@ -500,7 +500,7 @@ async function bulkCounterpartNote(folder: string, uids: number[], dryRun: boole
       .join(", ") + (copies.length > 20 ? ", …" : "");
   const partial = checked < uids.length ? ` (checked the first ${checked} of ${uids.length})` : "";
   return noteLine(
-    `Note: ${copies.length} of these messages ${one ? "is" : "are"} also shown in ${copies[0].folder} (UID${one ? "" : "s"} ${list})${partial}, the same message${one ? "" : "s"}, so ${one ? "it" : "they"} ${dryRun ? "would leave" : "leave"} there too.${dryRun ? "" : " Bridge can take a minute or two to show that."}`,
+    `Note: ${copies.length} of these messages ${one ? "is" : "are"} also shown in ${copies[0].folder} (UID${one ? "" : "s"} ${list})${partial}, the same message${one ? "" : "s"}, so ${one ? "it" : "they"} ${dryRun ? "would leave" : one ? "leaves" : "leave"} there too.${dryRun ? "" : " Bridge can take a minute or two to show that."}`,
   );
 }
 
