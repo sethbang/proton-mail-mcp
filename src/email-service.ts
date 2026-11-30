@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { htmlToText } from "./html-text.js";
-import nodemailer from "nodemailer";
+import nodemailer, { type Transporter } from "nodemailer";
 import type { ConnectionOptions } from "node:tls";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import type SMTPTransport from "nodemailer/lib/smtp-transport/index.js";
@@ -64,7 +64,7 @@ function stripHtml(html: string): string {
  * Email service for sending emails via SMTP
  */
 export class EmailService {
-  private transporter: nodemailer.Transporter;
+  private transporter: Transporter<SMTPTransport.SentMessageInfo>;
   private fromEmail: string;
   private debug: boolean;
   private context: MailErrorContext;
