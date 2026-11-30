@@ -57,7 +57,7 @@ import {
 } from "./validation.js";
 import { wellFormedDeep, fenceToken, plural } from "./text.js";
 import { formatMessageRows, listHeading, pageCountText } from "./message-rows.js";
-import { sendDryRunText, type SendDryRunOptions } from "./send-preview.js";
+import { sendDryRunText, sendResultTokens, type SendDryRunOptions } from "./send-preview.js";
 import { formatCopies, formatThreadPreview, threadMoveSkip } from "./thread-preview.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
@@ -868,7 +868,8 @@ const verifySentSchema = z
  * delivered Reply-To so callers can detect Proton's header rewriting.
  *
  * Tokens: `sent-copy:verified` (found), `sent-copy:pending` (not found within
- * the quick budget), `sent-copy:unverified` (not found within the full wait);
+ * the quick budget), `sent-copy:unverified` (not found within the full wait),
+ * then `smtp:accepted`;
  * plus `reply-to:preserved|rewritten|stripped|pending|unverified` when
  * `replyTo` was requested. Failures are non-fatal.
  */
@@ -928,13 +929,13 @@ async function verifySentCopy(input: { messageId?: string; replyTo?: string; wai
       ? ` The message WAS accepted by the SMTP server; \`unverified\` only means the Sent-folder copy didn't appear within the lookup window (gave up after ${seconds()}; Proton indexing lag, common under load). Do NOT resend.${confirm}`
       : ` The message WAS accepted by the SMTP server; \`pending\` only means its Sent copy hadn't appeared after ${seconds()} (Proton can take 30 s or more to file it). Do NOT resend.${confirm}`;
   }
-  tokens.unshift(`sent-copy:${sentVerified ? "verified" : state}`);
+  const allTokens = sendResultTokens(sentVerified ? "verified" : state, tokens);
   const sentLabel = sentVerified
     ? "Sent-copy verified"
     : input.wait
       ? "Sent-copy unverified within the lookup window"
       : "Sent copy pending";
-  return { tokens, sentVerified, sentLabel, sentUidInfo, replyToInfo };
+  return { tokens: allTokens, sentVerified, sentLabel, sentUidInfo, replyToInfo };
 }
 
 /**

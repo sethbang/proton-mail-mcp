@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { sendDryRunText, textPreview, type SendDryRunOptions } from "../send-preview.js";
+import { sendDryRunText, sendResultTokens, textPreview, type SendDryRunOptions } from "../send-preview.js";
 
 const env = { restricted: false, account: "me@proton.me", maxAttachmentBytes: 25 * 1024 * 1024 };
 const base: SendDryRunOptions = {
@@ -58,5 +58,16 @@ describe("textPreview", () => {
 
   it("strips HTML", () => {
     expect(textPreview("<p>Hello <b>you</b></p>", true)).toBe("Hello you");
+  });
+});
+
+describe("sendResultTokens (QA 2026-11-30 field test)", () => {
+  it("puts smtp:accepted right after the Sent-copy state", () => {
+    expect(sendResultTokens("pending", ["reply-to:pending"])).toEqual([
+      "sent-copy:pending",
+      "smtp:accepted",
+      "reply-to:pending",
+    ]);
+    expect(sendResultTokens("verified", [])).toEqual(["sent-copy:verified", "smtp:accepted"]);
   });
 });

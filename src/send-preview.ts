@@ -117,3 +117,12 @@ export function sendDryRunText(opts: SendDryRunOptions, env: SendDryRunEnv): str
   );
   return lines.join("\n");
 }
+
+/**
+ * The tokens that lead a successful send's result. `sent-copy:*` stays
+ * first; `smtp:accepted` says separately that the message went out, which
+ * every non-error send result means (QA 2026-11-30).
+ */
+export function sendResultTokens(sent: "verified" | "pending" | "unverified", extra: string[]): string[] {
+  return [`sent-copy:${sent}`, "smtp:accepted", ...extra];
+}
