@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatMessageActionPreview, messageActionRefused } from "../message-preview.js";
+import { formatMessageActionPreview, messageActionRefused, newUidsSentence } from "../message-preview.js";
 import type { MessageActionPlan } from "../imap-service.js";
 
 const SELF = "me@pm.me";
@@ -83,5 +83,18 @@ describe("messageActionRefused", () => {
     expect(out).toBe(
       "[Dry-run] Nothing to do: UID 999 is already in Trash. To remove it for good, use permanent: true with confirm: true; that can't be undone.",
     );
+  });
+});
+
+describe("newUidsSentence (bulk_move, bulk_delete)", () => {
+  it("lists up to 50 UIDs in the destination", () => {
+    expect(newUidsSentence("Trash", [2, 3])).toBe(" New UIDs in Trash: 2, 3.");
+    expect(newUidsSentence("Trash", [])).toBe("");
+    expect(
+      newUidsSentence(
+        "Archive",
+        Array.from({ length: 51 }, (_, i) => i + 1),
+      ),
+    ).toMatch(/: 1, 2, .*, 50, …\.$/);
   });
 });

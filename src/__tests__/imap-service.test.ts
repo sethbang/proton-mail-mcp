@@ -3728,6 +3728,32 @@ describe("ImapService", () => {
       expect(mockMailboxDelete).not.toHaveBeenCalled();
     });
 
+    it("dry run on a missing folder fails like the live run (QA 2026-11-30)", async () => {
+      mockList.mockResolvedValue([{ path: "Folders/Real", name: "Real", specialUse: "", flags: new Set() }]);
+      mockStatus.mockRejectedValue(Object.assign(new Error("nope"), { mailboxMissing: true }));
+      await expect(makeService().deleteFolder("Folders/Missing999", { dryRun: true })).rejects.toThrow(
+        "Folder not found: Folders/Missing999",
+      );
+      mockStatus.mockRejectedValue(new Error("Command failed"));
+      await expect(makeService().deleteFolder("Labels/Missing999", { dryRun: true })).rejects.toThrow(
+        "Folder not found: Labels/Missing999",
+      );
+    });
+
+    it("dry run on a listed folder whose count fails still previews", async () => {
+      mockList.mockResolvedValue([{ path: "Folders/Real", name: "Real", specialUse: "", flags: new Set() }]);
+      mockStatus.mockRejectedValue(new Error("Command failed"));
+      const r = await makeService().deleteFolder("folders/real", { dryRun: true });
+      expect(r.dryRun).toBe(true);
+      expect(r.counts).toEqual([]);
+    });
+
+    it("explains that Folders and Labels are namespace containers", async () => {
+      mockList.mockResolvedValue([{ path: "Folders/Real", name: "Real", specialUse: "", flags: new Set() }]);
+      await expect(makeService().deleteFolder("Folders")).rejects.toThrow(/namespace container/);
+      await expect(makeService().deleteFolder("labels")).rejects.toThrow(/namespace container/);
+    });
+
     it("translates annotated missing-folder errors into 'Folder not found'", async () => {
       mockMailboxDelete.mockRejectedValue(Object.assign(new Error("Mailbox doesn't exist"), { mailboxMissing: true }));
       const service = makeService();
@@ -4332,6 +4358,31 @@ describe("ImapService", () => {
       const service = makeService();
       const result = await service.topSenders("INBOX", {}, 10, 5000);
       expect(result.truncated).toBe(true);
+    });
+
+    it("rejects a namespace container instead of reporting no senders (QA 2026-11-30)", async () => {
+      mockSearch.mockResolvedValue([]);
+      mockList.mockResolvedValueOnce([
+        {
+          path: "Folders",
+          name: "Folders",
+          specialUse: "",
+          flags: new Set(["\\Noselect", "\\HasChildren"]),
+          status: { messages: 0, unseen: 0 },
+        },
+      ]);
+      await expect(makeService().topSenders("Folders", {}, 10, 5000)).rejects.toThrow(
+        /namespace container, not a selectable mailbox/,
+      );
+    });
+
+    it("an empty date range on a real folder still succeeds", async () => {
+      mockSearch.mockResolvedValue([]);
+      mockList.mockResolvedValueOnce([
+        { path: "INBOX", name: "INBOX", specialUse: "", flags: new Set(), status: { messages: 3, unseen: 0 } },
+      ]);
+      const r = await makeService().topSenders("INBOX", { since: "2030-01-01" }, 10, 5000);
+      expect(r.rows).toEqual([]);
     });
 
     it("excludes the authenticated user's address from rows when excludeSelf=true", async () => {
@@ -5000,6 +5051,29 @@ describe("ImapService date-order paging", () => {
       /different folder or search/,
     );
     await expect(service.listMessagePage("INBOX", 2, undefined, { cursor: nextCursor })).resolves.toBeTruthy();
+  });
+
+  it("refuses cursor together with sortByUid (QA 2026-11-30)", async () => {
+    const messages = scrambled(7);
+    mockSearch.mockResolvedValue(messages.map((m) => m.uid));
+    mockFetch.mockImplementation(fetchFrom(messages));
+    const service = makeService();
+    const { nextCursor } = await service.listMessagePage("INBOX", 2);
+    await expect(
+      service.listMessagePage("INBOX", 2, undefined, { cursor: nextCursor, sortByUid: true }),
+    ).rejects.toThrow(/cursor.*sortByUid/);
+  });
+
+  it("binds beforeUid into the cursor (QA 2026-11-30)", async () => {
+    const messages = scrambled(7);
+    mockSearch.mockResolvedValue(messages.map((m) => m.uid));
+    mockFetch.mockImplementation(fetchFrom(messages));
+    const service = makeService();
+    const { nextCursor } = await service.listMessagePage("INBOX", 2, 6);
+    await expect(service.listMessagePage("INBOX", 2, undefined, { cursor: nextCursor })).rejects.toThrow(
+      /different folder or search/,
+    );
+    await expect(service.listMessagePage("INBOX", 2, 6, { cursor: nextCursor })).resolves.toBeTruthy();
   });
 
   it("rejects a malformed cursor instead of guessing", async () => {

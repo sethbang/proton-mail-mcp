@@ -610,6 +610,25 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       SPAWN_TIMEOUT_MS * 2,
     );
 
+    // QA 2026-11-30: a case-variant address in To and CC was delivered twice.
+    it(
+      "send_email dryRun dedupes recipients across To/CC/BCC",
+      async () => {
+        const r = await callTool("send_email", {}, undefined, {
+          to: "smoke@example.com",
+          cc: "SMOKE@example.com, b@example.com",
+          bcc: "B@example.com, smoke+bcc@example.com",
+          subject: "s",
+          body: "x",
+          dryRun: true,
+        });
+        expect(r.isError).toBeFalsy();
+        expect(r.text).toContain("  CC: b@example.com\n");
+        expect(r.text).toContain("  BCC: smoke+bcc@example.com (hidden");
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
     // QA 2026-11-30: backslash-quoted attributes slipped a remote image past the sanitizer.
     it(
       "send_email refuses HTML whose attribute quotes are JSON-double-encoded",

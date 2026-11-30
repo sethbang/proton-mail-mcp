@@ -6,6 +6,7 @@ import {
   validateFolderPath,
   validatePartNumber,
   assertSizeRange,
+  dedupeRecipients,
   CONTENT_DROPPING_TAGS,
   sanitizeFilename,
   sanitizeFromName,
@@ -215,9 +216,12 @@ describe("validateImapFlag", () => {
   });
 
   it("corrects system flags written without the backslash or in another case", () => {
-    expect(() => validateImapFlag("Seen")).toThrow("Did you mean \\Seen?");
-    expect(() => validateImapFlag("\\seen")).toThrow("Did you mean \\Seen?");
-    expect(() => validateImapFlag("flagged")).toThrow("Did you mean \\Flagged?");
+    // Flags in backticks so a Markdown-rendering host keeps the backslash (QA 2026-11-30).
+    expect(() => validateImapFlag("Seen")).toThrow("Did you mean `\\Seen`?");
+    expect(() => validateImapFlag("\\seen")).toThrow("Did you mean `\\Seen`?");
+    expect(() => validateImapFlag("flagged")).toThrow("Did you mean `\\Flagged`?");
+    expect(() => validateImapFlag("\\Recent")).toThrow("`\\Recent` can't be set or cleared");
+    expect(() => validateImapFlag("\\Deleted")).toThrow("`\\Deleted` only marks a message");
   });
 });
 
@@ -1004,6 +1008,10 @@ describe("move guards (QA 2026-11-25 B6, B7, pain 6)", () => {
   it("warns when moving out of a label view", () => {
     expect(labelSourceMoveNote("Labels/Work")).toMatch(/removed the label/);
     expect(labelSourceMoveNote("INBOX")).toBeUndefined();
+    // A dry run says what would happen, not what happened (QA 2026-11-30).
+    const dry = labelSourceMoveNote("Labels/Work", true);
+    expect(dry).toMatch(/would move the message itself out of its real folder and remove the label/);
+    expect(dry).not.toMatch(/moved|removed/);
   });
 });
 
@@ -1276,5 +1284,30 @@ describe("sanitizeErrorMessage never splits an emoji when truncating", () => {
     const out = sanitizeErrorMessage(e);
     expect(out.isWellFormed()).toBe(true);
     expect(out).toContain("x".repeat(299) + "…");
+  });
+});
+
+describe("dedupeRecipients across To/CC/BCC (QA 2026-11-30)", () => {
+  it("drops a case-variant CC already in To, keeping the To spelling", () => {
+    const r = dedupeRecipients("me@proton.me, ME@proton.me", "THEMCP@x.com, me@PROTON.me, Ann <a@x.com>", undefined);
+    expect(r.to).toBe("me@proton.me");
+    expect(r.cc).toBe("THEMCP@x.com, Ann <a@x.com>");
+    expect(r.dropped).toBe(1);
+  });
+
+  it("drops BCC addresses already in To or CC", () => {
+    const r = dedupeRecipients("a@x.com", "b@x.com", "B@X.com, c@x.com, A@x.com");
+    expect(r.bcc).toBe("c@x.com");
+    expect(r.dropped).toBe(2);
+  });
+
+  it("keeps +tag addresses: they are separate deliveries", () => {
+    const r = dedupeRecipients("me@proton.me", "me+cc@proton.me", "me+bcc@proton.me");
+    expect(r).toEqual({ to: "me@proton.me", cc: "me+cc@proton.me", bcc: "me+bcc@proton.me", dropped: 0 });
+  });
+
+  it("empties a list whose addresses were all duplicates", () => {
+    const r = dedupeRecipients("a@x.com", "A@x.com", undefined);
+    expect(r.cc).toBeUndefined();
   });
 });

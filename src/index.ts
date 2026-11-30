@@ -29,6 +29,7 @@ import { isAggregateView } from "./imap-service.js";
 import {
   validateImapFlag,
   sanitizeFromName,
+  dedupeRecipients,
   sanitizeErrorMessage,
   isValidDateString,
   validateBulkInput,
@@ -57,8 +58,8 @@ import {
 } from "./validation.js";
 import { wellFormedDeep, fenceToken, plural } from "./text.js";
 import { formatMessageRows, listHeading, pageCountText } from "./message-rows.js";
-import { sendDryRunText, sendResultTokens, type SendDryRunOptions } from "./send-preview.js";
-import { formatMessageActionPreview, messageActionRefused } from "./message-preview.js";
+import { recipientsText, sendDryRunText, sendResultTokens, type SendDryRunOptions } from "./send-preview.js";
+import { formatMessageActionPreview, messageActionRefused, newUidsSentence } from "./message-preview.js";
 import {
   formatCopies,
   formatThreadPreview,
@@ -228,9 +229,11 @@ function attachmentCountText(atts: { inline: boolean }[]): string {
  * together. A self-sent message's received and Sent copies are two
  * messages, so they don't produce this note.
  */
-function counterpartNote(copy: MailboxCopy | undefined): string | undefined {
+function counterpartNote(copy: MailboxCopy | undefined, dryRun = false): string | undefined {
   if (!copy) return undefined;
-  return `Note: the same message is also shown in ${copy.folder} (UID ${copy.uid}), so it leaves there too. Bridge can take a minute or two to show that.`;
+  return dryRun
+    ? `Note: the same message is also shown in ${copy.folder} (UID ${copy.uid}), so it would leave there too.`
+    : `Note: the same message is also shown in ${copy.folder} (UID ${copy.uid}), so it leaves there too. Bridge can take a minute or two to show that.`;
 }
 
 /** The result of acting on an All Mail / Starred UID through its real folder (or filing it). */
@@ -930,7 +933,7 @@ async function verifySentCopy(input: { messageId?: string; replyTo?: string; wai
     // Anti-duplicate guard: agents read a missing confirmation as a failed
     // send and resend, producing duplicate mail. Say plainly that it went out.
     const confirm = input.messageId
-      ? ` To confirm later, wait a minute (Proton can take up to ~30 s to file it), then call get_thread with messageId "${input.messageId}" (it searches Sent too); "not found" right after a send means not filed yet, not lost.`
+      ? ` To confirm later, wait a minute, then call get_thread with messageId "${input.messageId}" (it searches Sent too); "not found" right after a send means not filed yet, not lost.`
       : "";
     sentUidInfo = input.wait
       ? ` The message WAS accepted by the SMTP server; \`unverified\` only means the Sent-folder copy didn't appear within the lookup window (gave up after ${seconds()}; Proton indexing lag, common under load). Do NOT resend.${confirm}`
@@ -1164,9 +1167,13 @@ function registerTools(server: McpServer): void {
           if (!resolved.body) {
             throw new Error("Provide either `body` or `markdownBody`.");
           }
-          const dedupedTo = dedupeAddressList(to) ?? to;
-          const dedupedCc = dedupeAddressList(cc);
-          const dedupedBcc = dedupeAddressList(bcc);
+          // Within and across To/CC/BCC, case-insensitively (QA 2026-11-30).
+          const {
+            to: dedupedTo,
+            cc: dedupedCc,
+            bcc: dedupedBcc,
+            dropped: duplicatesDropped,
+          } = dedupeRecipients(to, cc, bcc);
 
           const outbound = evaluateOutbound([dedupedTo, dedupedCc, dedupedBcc]);
           if (dryRun) {
@@ -1215,23 +1222,14 @@ function registerTools(server: McpServer): void {
           });
 
           // BCC count is shown but not the addresses — protects against logs leaking
-          // the BCC list while still signaling "yes, BCC was included". Dedupe
-          // against the already-deduped To/CC so the count reflects deliveries
-          // actually sent (Proton collapses overlaps).
-          const toSet = parseAddrSet(dedupedTo);
-          const ccSet = parseAddrSet(dedupedCc);
-          const bccSet = parseAddrSet(dedupedBcc);
-          let bccCount = 0;
-          for (const addr of bccSet) if (!toSet.has(addr) && !ccSet.has(addr)) bccCount++;
-          // A BCC already in To/CC used to vanish from the line, so it read as
-          // if BCC was dropped (QA 2026-11-30).
-          const overlap = bccSet.size - bccCount;
-          const bccInfo =
-            bccCount > 0
-              ? ` and BCC to ${bccCount} recipient${bccCount === 1 ? "" : "s"}${overlap ? ` (${overlap} more already in To/CC)` : ""}`
-              : overlap
-                ? ` (BCC: ${overlap} address${overlap === 1 ? " was" : "es were"} already in To/CC, so sent once)`
-                : "";
+          // the BCC list while still signaling "yes, BCC was included". To/CC/BCC
+          // are already deduped against each other, so this counts deliveries.
+          const bccCount = parseAddrSet(dedupedBcc).size;
+          const bccInfo = bccCount > 0 ? ` and BCC to ${bccCount} recipient${bccCount === 1 ? "" : "s"}` : "";
+          // A duplicate used to vanish from the line silently (QA 2026-11-30).
+          const duplicatesInfo = duplicatesDropped
+            ? ` (${duplicatesDropped} duplicate address${duplicatesDropped === 1 ? " was" : "es were"} already in an earlier header, so sent once)`
+            : "";
           const sanitizedInfo = sanitizedText(resolved, "HTML body");
           const leadingVerb = sentVerified
             ? "Email sent successfully (Sent-copy verified)"
@@ -1247,7 +1245,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${tokenPrefix}${leadingVerb} to ${dedupedTo}${dedupedCc ? ` with CC to ${dedupedCc}` : ""}${bccInfo}. (Message-ID: ${info.messageId})${sentUidInfo}${replyToInfo}${sanitizedInfo}`,
+                text: `${tokenPrefix}${leadingVerb} to ${dedupedTo}${dedupedCc ? ` with CC to ${dedupedCc}` : ""}${bccInfo}${duplicatesInfo}. (Message-ID: ${info.messageId})${sentUidInfo}${replyToInfo}${sanitizedInfo}`,
               },
             ],
           };
@@ -1385,7 +1383,7 @@ function registerTools(server: McpServer): void {
           // Build recipients (dedupe caller-supplied lists so the wire headers
           // don't show the same address twice — see dedupeAddressList comment)
           const dedupedCc = dedupeAddressList(cc);
-          const dedupedBcc = dedupeAddressList(bcc);
+          let dedupedBcc = dedupeAddressList(bcc);
           let to: string;
           let replyCC: string | undefined;
           if (replyAll) {
@@ -1409,6 +1407,8 @@ function registerTools(server: McpServer): void {
             to = original.from;
             replyCC = dedupedCc;
           }
+          // Across To/CC/BCC too, case-insensitively (QA 2026-11-30).
+          ({ to, cc: replyCC, bcc: dedupedBcc } = dedupeRecipients(to, replyCC, dedupedBcc));
 
           // Build body with optional quoted original. The quote formatter respects
           // isHtml so HTML-mode replies wrap the quote in <blockquote> instead of
@@ -1586,7 +1586,7 @@ function registerTools(server: McpServer): void {
           const { references } = threadingFor(original);
           const subject = /^re:/i.test(original.subject) ? original.subject : `Re: ${original.subject}`;
           const dedupedCc = dedupeAddressList(cc);
-          const dedupedBcc = dedupeAddressList(bcc);
+          const bccInput = dedupeAddressList(bcc);
           const recipients = buildReplyAllRecipients(
             original.from,
             original.to,
@@ -1599,8 +1599,8 @@ function registerTools(server: McpServer): void {
               "Reply-all has no recipients other than yourself (e.g. replying-all to a message you sent only to yourself). Use reply_email to reply to the sender instead.",
             );
           }
-          const to = recipients.to;
-          const replyCC = recipients.cc;
+          // Across To/CC/BCC too, case-insensitively (QA 2026-11-30).
+          const { to, cc: replyCC, bcc: dedupedBcc } = dedupeRecipients(recipients.to, recipients.cc, bccInput);
 
           const fullBody =
             includeQuote && original.body
@@ -1792,7 +1792,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: "`attachmentParts` cannot be combined with `includeAttachments: false`. Pass one or the other.",
+                text: "Failed to forward: `attachmentParts` cannot be combined with `includeAttachments: false`. Pass one or the other.",
               },
             ],
             isError: true,
@@ -1854,9 +1854,8 @@ function registerTools(server: McpServer): void {
             }
           }
 
-          const dedupedTo = dedupeAddressList(to) ?? to;
-          const dedupedCc = dedupeAddressList(cc);
-          const dedupedBcc = dedupeAddressList(bcc);
+          // Within and across To/CC/BCC, case-insensitively (QA 2026-11-30).
+          const { to: dedupedTo, cc: dedupedCc, bcc: dedupedBcc } = dedupeRecipients(to, cc, bcc);
 
           const outbound = evaluateOutbound([dedupedTo, dedupedCc, dedupedBcc]);
           if (dryRun) {
@@ -2098,7 +2097,7 @@ function registerTools(server: McpServer): void {
 
         let paginationHint = "";
         if (page.nextCursor) {
-          paginationHint = `\n\nMore messages: pass cursor="${page.nextCursor}" to list_messages for the next page.`;
+          paginationHint = `\n\nMore messages: pass cursor="${page.nextCursor}"${beforeUid !== undefined ? ` with beforeUid=${beforeUid}` : ""} to list_messages for the next page.`;
         } else if (page.nextBeforeUid) {
           paginationHint = `\n\nMore messages: pass beforeUid=${page.nextBeforeUid} with sortByUid=true for the next page.`;
         }
@@ -2597,7 +2596,7 @@ function registerTools(server: McpServer): void {
         try {
           if (dryRun) {
             const plan = await imapService.previewMessageAction(folder, uid, { kind: "move", destination });
-            const notes = [labelSourceMoveNote(folder), counterpartNote(plan.counterpart)].filter(
+            const notes = [labelSourceMoveNote(folder, true), counterpartNote(plan.counterpart, true)].filter(
               (n): n is string => !!n,
             );
             return {
@@ -2683,7 +2682,7 @@ function registerTools(server: McpServer): void {
           if (dryRun) {
             const action = permanent ? "permanent" : "trash";
             const plan = await imapService.previewMessageAction(folder, uid, { kind: action });
-            const notes = [counterpartNote(plan.counterpart)].filter((n): n is string => !!n);
+            const notes = [counterpartNote(plan.counterpart, true)].filter((n): n is string => !!n);
             return {
               content: [
                 { type: "text" as const, text: formatMessageActionPreview(plan, action, folder, selfAddress(), notes) },
@@ -2887,7 +2886,9 @@ function registerTools(server: McpServer): void {
 
       if (!messageId && !uid) {
         return {
-          content: [{ type: "text" as const, text: "Provide either `messageId` (preferred) or `uid`." }],
+          content: [
+            { type: "text" as const, text: "Failed to get thread: provide either `messageId` (preferred) or `uid`." },
+          ],
           isError: true,
         };
       }
@@ -3129,14 +3130,16 @@ function registerTools(server: McpServer): void {
           const special = await imapService.getSpecialFolders();
           const draftsFolder = special.drafts ?? "Drafts";
 
+          // Within and across To/CC/BCC, case-insensitively (QA 2026-11-30).
+          const draftRecipients = dedupeRecipients(to, cc, bcc);
           const rawMessage = await emailService.buildRawMessage(
             {
-              to: dedupeAddressList(to) ?? to,
+              to: draftRecipients.to,
+              cc: draftRecipients.cc,
+              bcc: draftRecipients.bcc,
               subject,
               body: resolved.body,
               isHtml: resolved.isHtml,
-              cc: dedupeAddressList(cc),
-              bcc: dedupeAddressList(bcc),
               replyTo,
               fromName,
               attachments: await loadAttachments(attachments),
@@ -3319,6 +3322,7 @@ function registerTools(server: McpServer): void {
               messageBytes: draft.source.length,
               outbound,
               notes: [
+                `to review its text, call read_message with uid ${uid} and folder "${draftsFolder}" (shown fenced, since a draft can quote others' mail).`,
                 ...(draft.subject.trim() ? [] : ["the draft has no subject."]),
                 ...(/^re:/i.test(draft.subject.trim()) && !threadWith
                   ? [
@@ -3379,7 +3383,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `[${tokens.join(" ")}] ${verb} to ${recipients.join(", ")}. (Message-ID: ${messageId})${sentUidInfo}${cleanup}`,
+                text: `[${tokens.join(" ")}] ${verb} ${recipientsText(draft.to, draft.cc || undefined, draft.bcc || undefined)}. (Message-ID: ${messageId})${sentUidInfo}${cleanup}`,
               },
             ],
           };
@@ -3461,7 +3465,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Moved ${plural(result.moved, "message")} from ${folder} to ${result.destination}.${notFoundInfo}${result.newUids.length ? ` New UIDs in ${result.destination}: ${result.newUids.slice(0, 50).join(", ")}${result.newUids.length > 50 ? ", …" : ""}.` : ""}${result.failed?.length ? `\n[partial] ${plural(result.failed.length, "message")} could not be moved: UIDs ${result.failed.slice(0, 50).join(", ")}.` : ""}${bulkContentMatchWarning(match as SearchCriteria | undefined)}${noteLine(labelSourceMoveNote(folder))}`,
+                text: `Moved ${plural(result.moved, "message")} from ${folder} to ${result.destination}.${notFoundInfo}${newUidsSentence(result.destination, result.newUids)}${result.failed?.length ? `\n[partial] ${plural(result.failed.length, "message")} could not be moved: UIDs ${result.failed.slice(0, 50).join(", ")}.` : ""}${bulkContentMatchWarning(match as SearchCriteria | undefined)}${noteLine(labelSourceMoveNote(folder))}`,
               },
             ],
           };
@@ -3570,7 +3574,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${plural(result.deleted, "message")} ${dest}.${notFoundInfo}${failedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                text: `${plural(result.deleted, "message")} ${dest}.${permanent ? "" : newUidsSentence(result.destination ?? "Trash", result.newUids ?? [])}${notFoundInfo}${failedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
               },
             ],
             ...(failed.length ? { isError: true } : {}),
@@ -3990,7 +3994,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: "At least one of labelsToAdd or labelsToRemove must be non-empty.",
+                text: "Failed to bulk update labels: at least one of labelsToAdd or labelsToRemove must be non-empty.",
               },
             ],
             isError: true,

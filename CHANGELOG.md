@@ -58,6 +58,17 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **`list_messages` headings say what they count.** With `beforeUid` the heading names the bound ("Showing 3 of 30 messages with UID < 105 in INBOX"), so newer UIDs left out of the total don't look like lost mail, and with `sortByUid` it says the order is not date order.
 - **Thread results say why a folder shows 0.** A folder left alone reads "skipped (already in Archive)", and one whose messages were already gone when it was reached (Bridge's views lag after a move) reads "nothing left to act on" with a note that counts can lag, instead of a bare "0 affected" (live probe 2026-11-30).
 - **Hints are prose, not JSON.** The `saveAsDraft` hint names `threadWith` as `folder "INBOX", uid 116` instead of an object literal, which some MCP hosts lifted out of the text as structured data and dropped the rest (Gemini QA 2026-11-30).
+- **Duplicate recipients across To, CC and BCC** are dropped case-insensitively (To wins, then CC); before, `a@x` in To and `A@x` in CC were delivered twice. `+tag` addresses stay: Proton delivers each separately. The send result says how many duplicates were dropped (Neon QA 2026-11-30).
+- **`delete_folder` dry run fails on a folder or label that doesn't exist**, as the live delete does, instead of previewing it with "(message counts unavailable)". `delete_folder`/`rename_folder` on `Folders` or `Labels` explain that these are namespace containers.
+- **`top_senders` refuses `Folders`/`Labels`** like the other scanning tools, instead of reporting no senders.
+- **`list_messages` paging:** `cursor` with `sortByUid: true` is an error instead of being ignored, and a cursor from a `beforeUid` listing only works with the same `beforeUid` (the hint repeats it).
+- **Wording:**
+  - The `move_message`/`delete_message` dry runs say "would move … and remove" rather than "moved … and removed".
+  - `send_draft` reports To, CC and a BCC count like `send_email` instead of one flat list, and its dry run says how to review the draft's text.
+  - A soft `bulk_delete` lists the new Trash UIDs.
+  - The `pending` hint gives the 30 s figure once.
+  - Flag corrections put the flag in backticks (`` `\Seen` ``), so hosts that render Markdown keep the backslash.
+  - Three validation errors gained the usual "Failed to …" prefix.
 - **Search size bounds.** `larger`/`smaller` must be positive in the schema, and a range with nothing in it (`larger` ≥ `smaller`) is an error instead of an empty result, in `search_messages`, `count_messages` and the bulk tools' `match` alike.
 - **Date filters missed evening mail west of UTC.** Bridge compares `since` in local time and `before` in UTC, so a message at 03:22Z on Nov 30 (Nov 29 evening in MST) matched neither `since: 2026-11-30` nor `before: 2026-11-30`. `since`/`before` (search, count, bulk `match`, `top_senders`) and `mark_all_read.olderThan` are now UTC dates, the zone every timestamp is printed in: the server asks Bridge for a day more on each side and applies the exact range itself.
 - **HTML with backslash-quoted attributes is refused.** `href=\"…\"` (JSON-double-encoded quotes) made the sanitizer read a relative URL, so a remote image survived and every link broke. Like literal `\n` in `markdownBody`, it's now an error that says what went wrong.

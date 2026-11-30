@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { sendDryRunText, sendResultTokens, textPreview, type SendDryRunOptions } from "../send-preview.js";
+import {
+  recipientsText,
+  sendDryRunText,
+  sendResultTokens,
+  textPreview,
+  type SendDryRunOptions,
+} from "../send-preview.js";
 
 const env = { restricted: false, account: "me@proton.me", maxAttachmentBytes: 25 * 1024 * 1024 };
 const base: SendDryRunOptions = {
@@ -69,5 +75,15 @@ describe("sendResultTokens (QA 2026-11-30 field test)", () => {
       "reply-to:pending",
     ]);
     expect(sendResultTokens("verified", [])).toEqual(["sent-copy:verified", "smtp:accepted"]);
+  });
+});
+
+describe("recipientsText (send_draft, QA 2026-11-30)", () => {
+  it("separates CC and counts BCC like send_email", () => {
+    expect(recipientsText("a@x.com", "b@x.com", "c@x.com, d@x.com")).toBe(
+      "to a@x.com with CC to b@x.com and BCC to 2 recipients",
+    );
+    expect(recipientsText("a@x.com", undefined, "c@x.com")).toBe("to a@x.com and BCC to 1 recipient");
+    expect(recipientsText("a@x.com", "", undefined)).toBe("to a@x.com");
   });
 });

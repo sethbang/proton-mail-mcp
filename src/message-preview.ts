@@ -46,3 +46,9 @@ export function formatMessageActionPreview(
 export function messageActionRefused(plan: MessageActionPlan): boolean {
   return !!plan.already && !plan.viewCopy;
 }
+
+/** " New UIDs in Trash: 2, 3." (up to 50), or "" when the server returned none. */
+export function newUidsSentence(destination: string, uids: number[]): string {
+  if (uids.length === 0) return "";
+  return ` New UIDs in ${destination}: ${uids.slice(0, 50).join(", ")}${uids.length > 50 ? ", …" : ""}.`;
+}

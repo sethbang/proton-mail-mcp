@@ -206,6 +206,42 @@ export function isSelfAddress(address: string, self: string): boolean {
   return !!domain && domain === myDomain && local.replace(/\+.*$/, "") === myLocal;
 }
 
+/**
+ * Dedupe recipients within and across To, CC and BCC, case-insensitively on
+ * the exact address: To wins over CC, CC over BCC, and the first spelling
+ * is kept. SMTP envelopes (nodemailer) dedupe case-sensitively only, so "a@x"
+ * in To and "A@x" in CC went out twice (QA 2026-11-30). `+tag` addresses are
+ * different addresses and Proton delivers each one separately, so they stay.
+ * `dropped` counts addresses removed because an earlier header already had them.
+ */
+export function dedupeRecipients(
+  to: string,
+  cc: string | undefined,
+  bcc: string | undefined,
+): { to: string; cc: string | undefined; bcc: string | undefined; dropped: number } {
+  const seen = new Set<string>();
+  let dropped = 0;
+  const pass = (value: string | undefined, countDrops: boolean): string | undefined => {
+    if (!value) return undefined;
+    const inThisList = new Set<string>();
+    const out: string[] = [];
+    for (const parsed of parseAddressList(value).addresses) {
+      const addr = parsed.address.toLowerCase();
+      if (seen.has(addr)) {
+        if (countDrops && !inThisList.has(addr)) dropped++;
+        continue;
+      }
+      seen.add(addr);
+      inThisList.add(addr);
+      out.push(formatParsedAddress(parsed));
+    }
+    return out.length > 0 ? out.join(", ") : undefined;
+  };
+  const dedupedTo = pass(to, false) ?? to;
+  // Lists checked against every earlier header; repeats inside one list aren't counted as drops.
+  return { to: dedupedTo, cc: pass(cc, true), bcc: pass(bcc, true), dropped };
+}
+
 /** Bare lowercased addresses in a list, in order; unparseable entries kept as typed (fail closed). */
 export function addressesIn(value: string | undefined): string[] {
   if (!value) return [];
@@ -311,15 +347,15 @@ export function validateImapFlag(flag: string): string {
   }
   const system = ALL_SYSTEM_FLAGS.find((f) => f.slice(1).toLowerCase() === flag.replace(/^\\/, "").toLowerCase());
   if (system === "\\Recent") {
-    throw new Error("\\Recent can't be set or cleared: the server manages it. Use \\Seen for read/unread.");
+    throw new Error("`\\Recent` can't be set or cleared: the server manages it. Use `\\Seen` for read/unread.");
   }
   if (system === "\\Deleted") {
     throw new Error(
-      "\\Deleted only marks a message; Proton never removes it that way. Use delete_message (or bulk_delete) to delete.",
+      "`\\Deleted` only marks a message; Proton never removes it that way. Use delete_message (or bulk_delete) to delete.",
     );
   }
   if (system && system !== flag) {
-    throw new Error(`Invalid IMAP flag: ${flag}. Did you mean ${system}? System flags start with a backslash.`);
+    throw new Error(`Invalid IMAP flag: ${flag}. Did you mean \`${system}\`? System flags start with a backslash.`);
   }
   // Reject any other backslash-prefixed value — IMAP would silently drop it.
   if (flag.startsWith("\\")) {
@@ -1136,9 +1172,12 @@ export function assertFolderDestination(destination: string): void {
  * Note for a move whose source is a label view (pain point 6): Proton moves
  * the message itself out of its real folder and drops the label.
  */
-export function labelSourceMoveNote(source: string): string | undefined {
+export function labelSourceMoveNote(source: string, dryRun = false): string | undefined {
   if (!/^labels\//i.test(source)) return undefined;
-  return `Note: "${source}" is a label view. Moving from it moved the message itself out of its real folder and removed the label. To only remove the label, use update_message_labels.`;
+  const what = dryRun
+    ? "Moving from it would move the message itself out of its real folder and remove the label."
+    : "Moving from it moved the message itself out of its real folder and removed the label.";
+  return `Note: "${source}" is a label view. ${what} To only remove the label, use update_message_labels.`;
 }
 
 /**

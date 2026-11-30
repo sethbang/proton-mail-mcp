@@ -126,3 +126,13 @@ export function sendDryRunText(opts: SendDryRunOptions, env: SendDryRunEnv): str
 export function sendResultTokens(sent: "verified" | "pending" | "unverified", extra: string[]): string[] {
   return [`sent-copy:${sent}`, "smtp:accepted", ...extra];
 }
+
+/**
+ * "to A with CC to B and BCC to 2 recipients": who a sent message went to,
+ * BCC as a count only (QA 2026-11-30: send_draft listed all three as one
+ * flat list, so CC and BCC read as To).
+ */
+export function recipientsText(to: string, cc: string | undefined, bcc: string | undefined): string {
+  const bccCount = new Set(addressesIn(bcc)).size;
+  return `to ${to}${cc ? ` with CC to ${cc}` : ""}${bccCount ? ` and BCC to ${bccCount} recipient${bccCount === 1 ? "" : "s"}` : ""}`;
+}

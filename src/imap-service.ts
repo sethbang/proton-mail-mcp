@@ -706,6 +706,11 @@ export class ImapService {
    */
   private async namespacedPath(path: string): Promise<string> {
     if (/^(Folders|Labels)\//i.test(path)) return path;
+    if (/^(folders|labels)\/?$/i.test(path.trim())) {
+      throw new Error(
+        `"${path.trim()}" is a namespace container, not a folder or label: it holds them and can't itself be renamed or deleted. Name one under it (e.g. "${path.trim().replace(/\/$/, "")}/<name>"); run list_folders to see them.`,
+      );
+    }
     const client = this.createClient();
     try {
       await client.connect();
@@ -1024,7 +1029,13 @@ export class ImapService {
     options?: { includeSnippet?: boolean; sortByUid?: boolean; cursor?: string },
   ): Promise<MessagePage> {
     validateFolderPath(folder);
-    const scope = `list:${folder}`;
+    if (options?.cursor !== undefined && options.sortByUid) {
+      throw new Error(
+        "cursor pages date order and can't be combined with sortByUid: true. To page by UID, pass beforeUid with sortByUid; to page by date, drop sortByUid.",
+      );
+    }
+    // beforeUid narrows the set being paged, so a cursor is only valid with the same one (QA 2026-11-30).
+    const scope = `list:${folder}${beforeUid !== undefined ? `:uid<${beforeUid}` : ""}`;
     const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor, scope) : undefined;
     this.log(`[IMAP] Listing messages from ${folder}, limit ${limit}${beforeUid ? `, beforeUid ${beforeUid}` : ""}`);
     const client = this.createClient();
@@ -3449,8 +3460,10 @@ export class ImapService {
       // Callers expecting "I'll delete the top-level one only" deserve to see
       // that they actually deleted N nested folders too.
       const children: string[] = [];
+      let listed: string[] | undefined;
       try {
         const all = await client.list();
+        listed = all.map((mb) => mb.path.toLowerCase());
         for (const mb of all) {
           if (mb.path !== path && mb.path.startsWith(path + "/")) {
             children.push(mb.path);
@@ -3464,13 +3477,23 @@ export class ImapService {
       // (2026-11-25, pain point 5) saw "3 messages relocated" when a child
       // held a 4th. STATUS is read-only and doesn't select the mailbox.
       const counts: Array<{ path: string; messages: number }> = [];
+      let missing = false;
       for (const mb of [path, ...children]) {
         try {
           const st = await client.status(mb, { messages: true });
           if (st.messages !== undefined) counts.push({ path: mb, messages: st.messages });
-        } catch {
+        } catch (err) {
           // Non-fatal: omit this mailbox's count. A missing folder is
-          // reported by the delete itself.
+          // reported by the delete itself, or below for a dry run.
+          if (mb === path && isMailboxMissingError(err)) missing = true;
+        }
+      }
+      // A dry run fails where the live delete would (QA 2026-11-30: it
+      // previewed deleting folders that don't exist). Proton's STATUS can
+      // fail without saying the mailbox is missing, so LIST decides too.
+      if (dryRun && !counts.some((c) => c.path === path)) {
+        if (missing || (listed !== undefined && !listed.includes(path.toLowerCase()))) {
+          throw new Error(`Folder not found: ${path}`);
         }
       }
       const messageCount = counts.length ? counts.reduce((n, c) => n + c.messages, 0) : undefined;
@@ -3705,6 +3728,8 @@ export class ImapService {
       const lock = await this.lockFolder(client, folder);
       try {
         const allUids = await this.searchByCriteria(client, { ...criteria, hasAttachment: undefined });
+        // Same guard as countMessages: "Folders"/"Labels" hold no mail (QA 2026-11-30).
+        if (allUids.length === 0) await this.assertSelectableFolder(folder);
         const truncated = allUids.length > scanLimit;
         // Newest by date, not highest UID: on Bridge the two are unrelated.
         const scanUids = truncated
