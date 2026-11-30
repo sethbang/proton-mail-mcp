@@ -15,7 +15,7 @@ export function formatMessageActionPreview(
   self: string,
   notes: string[] = [],
 ): string {
-  const uid = plan.row.uid;
+  const uid = plan.uid;
   const where = plan.viewCopy ? `UID ${uid} in ${folder}` : `UID ${uid}`;
   let head: string;
   if (plan.already && plan.viewCopy) {
@@ -34,6 +34,15 @@ export function formatMessageActionPreview(
         ? `[Dry-run] Would permanently delete ${source} (${plan.viaTrash ? `moved to ${plan.target}, then removed there; ` : ""}can't be undone):`
         : `[Dry-run] Would move ${source} to ${plan.target}:`;
   }
-  const lines = [head, `  ${formatMessageRows([plan.row], self)}`, ...notes];
+  const lines = [head, ...(plan.row ? [`  ${formatMessageRows([plan.row], self)}`] : []), ...notes];
   return lines.join("\n");
+}
+
+/**
+ * Whether the dry run is a refusal the live run returns as an error: a soft
+ * delete of a message already in Trash. An All Mail / Starred UID already in
+ * place is not one; the live run reports it as done.
+ */
+export function messageActionRefused(plan: MessageActionPlan): boolean {
+  return !!plan.already && !plan.viewCopy;
 }

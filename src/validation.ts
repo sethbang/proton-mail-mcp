@@ -516,7 +516,7 @@ export function sanitizeEmailHtmlWithReport(html: string): { html: string; notes
       if (text) withAlt++;
       return text ? `[${escapeText(text)}]` : "";
     });
-  const tally: StripTally = { tags: {}, handlers: 0, styles: 0, attributes: 0, links: 0 };
+  const tally: StripTally = { tags: new Map(), otherTags: 0, handlers: 0, styles: 0, attributes: 0, links: 0 };
   const out = sanitizeEmailHtml(pre, tally)
     .replace(/<p>\s*<\/p>/g, "")
     .replace(/([☐☑]) {2,}/g, "$1 ");
@@ -584,12 +584,26 @@ const ALLOWED_ATTRIBUTES: Record<string, string[]> = {
 const ALLOWED_SCHEMES = ["mailto", "http", "https"];
 const ALLOWED_SCHEMES_BY_TAG: Record<string, string[]> = { img: ["cid", "data"] };
 /** sanitize-html's default nonTextTags: dropped with everything inside them. */
-const CONTENT_DROPPING_TAGS = new Set(["script", "style", "textarea", "option"]);
+export const CONTENT_DROPPING_TAGS = new Set(["script", "style", "textarea", "option", "xmp"]);
+/**
+ * HTML element names the summary may name. Any other tag name came from the
+ * input and could carry text meant for the agent reading the result, so it
+ * is only counted ("N other tags removed").
+ */
+const NAMEABLE_TAGS = new Set([
+  ...CONTENT_DROPPING_TAGS,
+  ..."html head body title meta link base iframe frame frameset noframes object embed applet param form input button select optgroup label fieldset legend datalist output svg math canvas video audio source track picture map area noscript template slot dialog details summary font center marquee blink big small sup sub mark abbr cite q kbd samp var time dfn ins bdi bdo ruby rt rp data progress meter nav header footer section article aside main figure figcaption address caption col colgroup tfoot dl dt dd wbr plaintext listing menu".split(
+    " ",
+  ),
+]);
 const URL_ATTRIBUTES = new Set(["href", "src"]);
 
-/** What the allowlist dropped, by kind. Counts only: never names or values from the input. */
+/** What the allowlist dropped, by kind. Counts, plus names from NAMEABLE_TAGS only: never other names or any values from the input. */
 export type StripTally = {
-  tags: Record<string, number>;
+  /** Named tags (a Map, so names like "constructor" can't collide with Object.prototype). */
+  tags: Map<string, number>;
+  /** Dropped tags whose names aren't in NAMEABLE_TAGS. */
+  otherTags: number;
   handlers: number;
   styles: number;
   attributes: number;
@@ -599,7 +613,8 @@ export type StripTally = {
 /** Record what the allowlist will drop from one opening tag. */
 function tallyTag(tally: StripTally, name: string, attribs: Record<string, string>): void {
   if (!ALLOWED_TAGS.includes(name)) {
-    tally.tags[name] = (tally.tags[name] ?? 0) + 1;
+    if (NAMEABLE_TAGS.has(name)) tally.tags.set(name, (tally.tags.get(name) ?? 0) + 1);
+    else tally.otherTags++;
     return;
   }
   const allowed = ALLOWED_ATTRIBUTES[name] ?? [];
@@ -620,13 +635,14 @@ function tallyTag(tally: StripTally, name: string, attribs: Record<string, strin
 function tallyNotes(t: StripTally): string[] {
   const n = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
   const notes: string[] = [];
-  const names = Object.keys(t.tags).sort();
+  const names = [...t.tags.keys()].sort();
   for (const name of names.filter((x) => CONTENT_DROPPING_TAGS.has(x))) {
-    notes.push(`${n(t.tags[name], `<${name}> element`, `<${name}> elements`)} removed`);
+    notes.push(`${n(t.tags.get(name)!, `<${name}> element`, `<${name}> elements`)} removed`);
   }
   for (const name of names.filter((x) => !CONTENT_DROPPING_TAGS.has(x))) {
-    notes.push(`${n(t.tags[name], `<${name}> tag`, `<${name}> tags`)} removed (any text inside kept)`);
+    notes.push(`${n(t.tags.get(name)!, `<${name}> tag`, `<${name}> tags`)} removed (any text inside kept)`);
   }
+  if (t.otherTags) notes.push(`${n(t.otherTags, "other tag", "other tags")} removed (any text inside kept)`);
   if (t.handlers) notes.push(`${n(t.handlers, "event-handler attribute", "event-handler attributes")} removed`);
   if (t.styles) notes.push(`${n(t.styles, "inline style", "inline styles")} removed`);
   if (t.links) {

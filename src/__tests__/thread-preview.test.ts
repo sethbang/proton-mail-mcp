@@ -65,3 +65,18 @@ describe("formatThreadResult (QA 2026-11-30)", () => {
     expect(text).not.toContain("Counts can lag");
   });
 });
+
+describe("formatThreadResult uses each folder's resolved destination", () => {
+  it("prefers the per-folder name over the caller's", () => {
+    const text = formatThreadResult(
+      {
+        total: 1,
+        alsoAffected: [],
+        perFolder: [{ folder: "INBOX", affected: 1, notFound: [], newUids: [8], newUidsIn: "Folders/Work" }],
+      },
+      "Moved",
+      "Work",
+    );
+    expect(text).toContain("  INBOX: 1 affected; now UID 8 in Folders/Work");
+  });
+});

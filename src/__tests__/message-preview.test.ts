@@ -1,10 +1,16 @@
 import { describe, it, expect } from "vitest";
-import { formatMessageActionPreview } from "../message-preview.js";
+import { formatMessageActionPreview, messageActionRefused } from "../message-preview.js";
 import type { MessageActionPlan } from "../imap-service.js";
 
 const SELF = "me@pm.me";
 const row = { uid: 40, subject: "Hello", from: "a@x.com", to: SELF, date: "2026-11-29T00:00:00.000Z", flags: [] };
-const plan = (p: Partial<MessageActionPlan>): MessageActionPlan => ({ row, from: "INBOX", target: "Archive", ...p });
+const plan = (p: Partial<MessageActionPlan>): MessageActionPlan => ({
+  uid: 40,
+  row,
+  from: "INBOX",
+  target: "Archive",
+  ...p,
+});
 const first = (s: string) => s.split("\n")[0];
 
 describe("formatMessageActionPreview", () => {
@@ -55,6 +61,27 @@ describe("formatMessageActionPreview", () => {
     const none = plan({ from: "All Mail", folderless: true });
     expect(first(formatMessageActionPreview(none, "move", "All Mail", SELF))).toBe(
       "[Dry-run] UID 40 in All Mail is in no folder; it would be filed into Archive:",
+    );
+  });
+});
+
+describe("messageActionRefused", () => {
+  it("a soft delete already in Trash is an error, as the live run is", () => {
+    expect(messageActionRefused(plan({ from: "Trash", target: "Trash", already: true }))).toBe(true);
+  });
+  it("an All Mail UID already in place is not an error (the live run reports it as done)", () => {
+    expect(messageActionRefused(plan({ already: true, viewCopy: { folder: "Archive", uid: 9 } }))).toBe(false);
+    expect(messageActionRefused(plan({}))).toBe(false);
+  });
+  it("formats without a row", () => {
+    const out = formatMessageActionPreview(
+      { from: "Trash", target: "Trash", already: true, uid: 999 },
+      "trash",
+      "Trash",
+      SELF,
+    );
+    expect(out).toBe(
+      "[Dry-run] Nothing to do: UID 999 is already in Trash. To remove it for good, use permanent: true with confirm: true; that can't be undone.",
     );
   });
 });

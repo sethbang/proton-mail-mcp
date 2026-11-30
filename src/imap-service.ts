@@ -325,8 +325,9 @@ export interface TopSendersResult {
 
 /** What a move_message / delete_message dry run found (previewMessageAction). */
 export interface MessageActionPlan {
-  /** The message as listed in `folder`. */
-  row: MessageSummary;
+  uid: number;
+  /** The message as listed in `folder`; absent when the action is refused before it is looked up. */
+  row?: MessageSummary;
   /** The folder the action starts from: `folder`, or the real folder behind an All Mail / Starred UID. */
   from: string;
   /** Destination for a move; Trash for a delete (a permanent delete passes through Trash). */
@@ -353,6 +354,8 @@ export interface PerFolderResult {
   notApplied?: number[];
   /** The moved messages' UIDs in the destination (move_thread, soft delete_thread). */
   newUids?: number[];
+  /** Where newUids are, as the server names it (a destination like "Work" may resolve to "Folders/Work"). */
+  newUidsIn?: string;
   /** None of this folder's members were there at action time (Bridge may be catching up). */
   gone?: true;
   /** Why this folder was left alone, e.g. "already in Archive". */
@@ -1931,11 +1934,17 @@ export class ImapService {
       target = await this.resolveDestination(action.destination);
       if (!isAggregateView(folder)) assertMoveDestination(folder, target);
     }
+    const inTrash = folder.toLowerCase() === trash.toLowerCase() || folder.toLowerCase() === "trash";
+    // The live soft delete refuses a Trash source before looking the UID up.
+    if (action.kind === "trash" && inTrash && !isAggregateView(folder)) {
+      return { uid, from: folder, target: trash, already: true };
+    }
     const [row] = await this.describeUids(folder, [uid], 1);
     if (!row) throw new Error(`Message UID ${uid} not found in ${folder}`);
     if (isAggregateView(folder)) {
       const plan = await this.planFromView(folder, uid, target);
       return {
+        uid,
         row,
         from: plan.copy?.folder ?? folder,
         target,
@@ -1945,12 +1954,11 @@ export class ImapService {
         folderless: plan.kind === "folderless",
       };
     }
-    const inTrash = folder.toLowerCase() === trash.toLowerCase() || folder.toLowerCase() === "trash";
     return {
+      uid,
       row,
       from: folder,
       target,
-      already: action.kind === "trash" && inTrash,
       viaTrash: action.kind === "permanent" && !inTrash,
       counterpart: action.kind === "permanent" ? undefined : await this.findCounterpartCopy(folder, uid),
     };
@@ -3917,7 +3925,7 @@ export class ImapService {
         affected: r.moved,
         notFound: r.notFound,
         failed: r.failed,
-        ...(r.newUids.length ? { newUids: r.newUids } : {}),
+        ...(r.newUids.length ? { newUids: r.newUids, newUidsIn: r.destination } : {}),
       };
     });
   }
@@ -3935,7 +3943,7 @@ export class ImapService {
         affected: r.deleted,
         notFound: r.notFound,
         failed: r.failed,
-        ...(r.newUids?.length ? { newUids: r.newUids } : {}),
+        ...(r.newUids?.length ? { newUids: r.newUids, newUidsIn: r.destination } : {}),
       };
     });
   }

@@ -4504,8 +4504,26 @@ describe("ImapService", () => {
       const result = await service.moveThread("<m@id>", "Archive", false);
 
       // moveThread returns destination UIDs (QA 2026-11-30)
-      expect(result.perFolder).toEqual([{ folder: "INBOX", affected: 1, notFound: [], newUids: [442] }]);
+      expect(result.perFolder).toEqual([
+        { folder: "INBOX", affected: 1, notFound: [], newUids: [442], newUidsIn: "Archive" },
+      ]);
       expect(result.total).toBe(1);
+    });
+
+    it("names the resolved destination the new UIDs are in", async () => {
+      const service = makeService();
+      vi.spyOn(service, "previewThread").mockResolvedValue([
+        { uid: 4, folder: "INBOX", messageId: "<w@id>", subject: "x", from: "a@b.c", to: "", date: "", flags: [] },
+      ] as never);
+      mockSearch.mockResolvedValueOnce([4]);
+      vi.spyOn(service, "bulkMove").mockResolvedValue({
+        moved: 1,
+        notFound: [],
+        newUids: [8],
+        destination: "Folders/Work",
+      });
+      const result = await service.moveThread("<w@id>", "Work", false);
+      expect(result.perFolder[0].newUidsIn).toBe("Folders/Work");
     });
 
     it("acrossFolders=true captures per-folder errors instead of aborting", async () => {
@@ -4606,7 +4624,7 @@ describe("ImapService", () => {
 
       const inbox = result.perFolder.find((p) => p.folder === "INBOX");
       const allMail = result.perFolder.find((p) => p.folder === "All Mail");
-      expect(inbox).toEqual({ folder: "INBOX", affected: 1, notFound: [], newUids: [99] });
+      expect(inbox).toEqual({ folder: "INBOX", affected: 1, notFound: [], newUids: [99], newUidsIn: "Archive" });
       // Critical assertion: All Mail reports 0 and no notFound, NOT { affected: 0, notFound: [27] };
       // threadOp marks a folder gone when re-resolution is empty.
       expect(allMail).toEqual({ folder: "All Mail", affected: 0, notFound: [], gone: true });
@@ -4861,6 +4879,23 @@ describe("ImapService", () => {
 
       expect(result[0].folder).toBe("Folders/Archive");
       expect(mockSearch).toHaveBeenCalledTimes(1);
+    });
+
+    it("a soft delete_thread names the resolved Trash its new UIDs are in", async () => {
+      const service = makeService();
+      vi.spyOn(service, "getSpecialFolders").mockResolvedValue({ trash: "Trash" } as never);
+      vi.spyOn(service, "previewThread").mockResolvedValue([
+        { uid: 4, folder: "INBOX", messageId: "<d@id>", subject: "x", from: "a@b.c", to: "", date: "", flags: [] },
+      ] as never);
+      mockSearch.mockResolvedValueOnce([4]);
+      vi.spyOn(service, "bulkDelete").mockResolvedValue({
+        deleted: 1,
+        notFound: [],
+        newUids: [70],
+        destination: "Trash",
+      });
+      const result = await service.deleteThread("<d@id>", false, false);
+      expect(result.perFolder[0]).toMatchObject({ newUids: [70], newUidsIn: "Trash" });
     });
 
     it("a soft delete_thread leaves members already in Trash alone", async () => {
@@ -5543,6 +5578,13 @@ describe("previewMessageAction (move_message / delete_message dry runs, QA 2026-
     const plan = await s.previewMessageAction("All Mail", 40, { kind: "permanent" });
     expect(plan.viaTrash).toBe(false);
     expect(plan.already).toBe(false);
+  });
+
+  it("previewMessageAction: soft delete in Trash is refused before the UID check, like the live run", async () => {
+    const s = service([]);
+    const plan = await s.previewMessageAction("Trash", 999, { kind: "trash" });
+    expect(plan.already).toBe(true);
+    expect(s.describeUids).not.toHaveBeenCalled();
   });
 
   it("previewMessageAction: label destination refused", async () => {

@@ -98,7 +98,7 @@ export function formatThreadResult(
       continue;
     }
     const newUidsStr = p.newUids?.length
-      ? `; now ${p.newUids.length === 1 ? "UID" : "UIDs"} ${p.newUids.join(", ")}${newUidsIn ? ` in ${newUidsIn}` : ""}`
+      ? `; now ${p.newUids.length === 1 ? "UID" : "UIDs"} ${p.newUids.join(", ")}${(p.newUidsIn ?? newUidsIn) ? ` in ${p.newUidsIn ?? newUidsIn}` : ""}`
       : "";
     const notFoundStr = p.notFound.length > 0 ? `, ${p.notFound.length} not found` : "";
     const failedStr = p.failed?.length ? `, ${p.failed.length} refused (UIDs ${p.failed.slice(0, 20).join(", ")})` : "";

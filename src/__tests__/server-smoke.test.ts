@@ -594,6 +594,22 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       SPAWN_TIMEOUT_MS * 2,
     );
 
+    it(
+      "send_email dryRun previews a markdownBody as sent, links stripped by the sanitizer",
+      async () => {
+        const r = await callTool("send_email", {}, undefined, {
+          to: "smoke@example.com",
+          subject: "s",
+          markdownBody: "**Hello** [there](javascript:alert(1))",
+          dryRun: true,
+        });
+        expect(r.isError).toBeFalsy();
+        expect(r.text).toContain("Your text (first 300 chars): Hello there");
+        expect(r.text).not.toContain("javascript");
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
     // QA 2026-11-30: backslash-quoted attributes slipped a remote image past the sanitizer.
     it(
       "send_email refuses HTML whose attribute quotes are JSON-double-encoded",

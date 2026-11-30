@@ -58,7 +58,7 @@ import {
 import { wellFormedDeep, fenceToken, plural } from "./text.js";
 import { formatMessageRows, listHeading, pageCountText } from "./message-rows.js";
 import { sendDryRunText, sendResultTokens, type SendDryRunOptions } from "./send-preview.js";
-import { formatMessageActionPreview } from "./message-preview.js";
+import { formatMessageActionPreview, messageActionRefused } from "./message-preview.js";
 import {
   formatCopies,
   formatThreadPreview,
@@ -1184,7 +1184,7 @@ function registerTools(server: McpServer): void {
               // reading the files (QA 2026-11-27: the dry run skipped them).
               attachmentList: await inspectAttachments(attachments),
               replyTo,
-              ownText: body,
+              ownText: resolved.body,
               sanitized: resolved.sanitized,
               outbound,
             });
@@ -1429,7 +1429,7 @@ function registerTools(server: McpServer): void {
               subject,
               bodyChars: fullBody.length,
               isHtml: resolved.isHtml,
-              ownText: body,
+              ownText: resolved.body,
               sanitized: resolved.sanitized,
               outbound,
               notes: [...originalNotes(original), ...noReplyNotes([to, replyCC])],
@@ -1618,7 +1618,7 @@ function registerTools(server: McpServer): void {
               subject,
               bodyChars: fullBody.length,
               isHtml: resolved.isHtml,
-              ownText: body,
+              ownText: resolved.body,
               sanitized: resolved.sanitized,
               outbound,
               notes: [...originalNotes(original), ...noReplyNotes([to, replyCC])],
@@ -1871,7 +1871,7 @@ function registerTools(server: McpServer): void {
               isHtml: resolved.isHtml,
               attachmentCount: selectedAttachments.length,
               originalAttachments: original.attachments.filter((a) => !a.inline).length,
-              ownText: body,
+              ownText: resolved.body,
               sanitized: resolved.sanitized,
               outbound,
               notes: originalNotes(original, { forward: true, inlineIncluded: !!attachmentParts?.length }),
@@ -2688,6 +2688,8 @@ function registerTools(server: McpServer): void {
               content: [
                 { type: "text" as const, text: formatMessageActionPreview(plan, action, folder, selfAddress(), notes) },
               ],
+              // The live call refuses this one with an error; so does its dry run.
+              ...(messageActionRefused(plan) ? { isError: true } : {}),
             };
           }
           if (isAggregateView(folder)) {
@@ -4427,8 +4429,7 @@ function registerTools(server: McpServer): void {
             return { content: [{ type: "text" as const, text }] };
           }
           const result = await imapService.deleteThread(messageId, permanent, acrossFolders);
-          const trashName = permanent ? undefined : ((await imapService.getSpecialFolders()).trash ?? "Trash");
-          return threadResult(result, permanent ? "Permanently deleted" : "Moved to Trash", undefined, trashName);
+          return threadResult(result, permanent ? "Permanently deleted" : "Moved to Trash");
         } catch (error) {
           console.error(`[Error] delete_thread failed: ${error instanceof Error ? error.message : String(error)}`);
           return {
