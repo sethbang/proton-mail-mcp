@@ -362,7 +362,7 @@ async function saveAsDraftResult(message: EmailMessage, what: string, original?:
   // 2026-11-27: In-Reply-To dropped, References reduced to the draft's own
   // internal ID). send_draft can put them back from the original.
   const threading = original
-    ? ` Bridge doesn't keep a draft's threading headers, so to send it as a reply in the same thread, call send_draft with ${sendArgs}, threadWith: { folder: "${original.folder}", uid: ${original.uid} }.`
+    ? ` Bridge doesn't keep a draft's threading headers, so to send it as a reply in the same thread, call send_draft with ${sendArgs} and threadWith folder "${original.folder}", uid ${original.uid}.`
     : ` Send it with send_draft (${sendArgs}).`;
   return {
     content: [
