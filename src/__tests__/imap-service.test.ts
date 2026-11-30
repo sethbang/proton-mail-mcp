@@ -4362,6 +4362,8 @@ describe("ImapService", () => {
       });
       expect(result.rows.map((r) => r.from)).toEqual(["external@x.com"]);
       expect(result.rows[0].direction).toBe("received");
+      // topSenders reports excludedSelf (QA 2026-11-30)
+      expect(result.excludedSelf).toBe(2);
     });
 
     it('tags rows as "self"/"received" when userAddress is provided without excludeSelf', async () => {
@@ -4389,6 +4391,7 @@ describe("ImapService", () => {
       const ext = result.rows.find((r) => r.from === "external@x.com");
       expect(self?.direction).toBe("self");
       expect(ext?.direction).toBe("received");
+      expect(result.excludedSelf).toBe(0);
     });
   });
 

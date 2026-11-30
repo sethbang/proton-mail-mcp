@@ -319,6 +319,8 @@ export interface TopSendersResult {
   scanned: number;
   truncated: boolean;
   scanLimit: number;
+  /** Scanned messages left out because they were from the account itself (excludeSelf). */
+  excludedSelf: number;
 }
 
 export interface PerFolderResult {
@@ -3660,7 +3662,9 @@ export class ImapService {
         }
 
         let entries = [...buckets.entries()];
+        let excludedSelf = 0;
         if (excludeSelf && userAddress) {
+          excludedSelf = buckets.get(userAddress)?.count ?? 0;
           entries = entries.filter(([key]) => key !== userAddress);
         }
         const rows: TopSenderRow[] = entries
@@ -3679,7 +3683,7 @@ export class ImapService {
             return row;
           });
 
-        return { rows, scanned, truncated, scanLimit };
+        return { rows, scanned, truncated, scanLimit, excludedSelf };
       } finally {
         lock.release();
       }

@@ -4313,9 +4313,10 @@ function registerTools(server: McpServer): void {
           const last = r.lastDate ? ` (last: ${r.lastDate})` : "";
           return `${(i + 1).toString().padStart(2)}. ${r.count.toString().padStart(5)} | ${r.from}${tag}${last}`;
         });
+        const excluded = result.excludedSelf ? `; ${result.excludedSelf} self-sent excluded` : "";
         const header = result.truncated
-          ? `Scanned ${result.scanned} envelope(s) (truncated at cap ${result.scanLimit}). Pass scanLimit up to 20000 to widen.`
-          : `Scanned ${result.scanned} envelope(s) (cap ${result.scanLimit}).`;
+          ? `Scanned ${result.scanned} envelope(s) (truncated at cap ${result.scanLimit}${excluded}). Pass scanLimit up to 20000 to widen.`
+          : `Scanned ${result.scanned} envelope(s) (cap ${result.scanLimit}${excluded}).`;
         // When the table is empty but envelopes were scanned, the usual cause is
         // excludeSelf (default true) dropping a folder of self-sent mail — surface
         // that so the caller doesn't read it as "folder empty" / "tool failed".

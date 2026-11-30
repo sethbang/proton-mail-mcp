@@ -25,6 +25,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 ### Added
 
+- **`top_senders` says how many self-sent messages it left out** ("cap 10; 8 self-sent excluded"), so a small `scanLimit` spent mostly on your own mail is easy to spot (Gemini QA 2026-11-30).
 - **`send_draft`** sends a saved draft (Bcc stripped from the headers, fresh Message-ID) and removes it from Drafts; **`saveAsDraft`** on `reply_email`, `reply_all_email` and `forward_email` saves for review instead of sending. Drafts now keep their Bcc.
 - **Attachments by path** from a folder the user allows with `ALLOW_FILE_ATTACH_DIR`; `save_draft` takes attachments.
 - **`read_message` `showLabels`**; unread messages say how to mark them read.
