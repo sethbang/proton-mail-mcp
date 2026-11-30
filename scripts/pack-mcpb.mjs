@@ -8,6 +8,11 @@
 // at runtime and installs production dependencies from the lockfile.
 //
 // Usage: npm run build && npm run mcpb:pack
+//
+// Signing (optional): set MCPB_SIGN_CERT and MCPB_SIGN_KEY to PEM files, and
+// MCPB_SIGN_INTERMEDIATE to the issuing CA's certificate, and the bundle is
+// signed after packing and then verified. Signing must be the last step: any
+// repack drops the signature. Keep the key outside the repo.
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -45,6 +50,22 @@ try {
   fs.rmSync(out, { force: true });
   run(path.join(root, "node_modules", ".bin", "mcpb"), ["pack", stage, out], root);
   console.log(`\nWrote ${path.relative(root, out)}`);
+
+  const { MCPB_SIGN_CERT: cert, MCPB_SIGN_KEY: key, MCPB_SIGN_INTERMEDIATE: intermediate } = process.env;
+  if (cert || key) {
+    if (!cert || !key) throw new Error("Set both MCPB_SIGN_CERT and MCPB_SIGN_KEY to sign, or neither.");
+    const mcpb = path.join(root, "node_modules", ".bin", "mcpb");
+    run(
+      mcpb,
+      ["sign", out, "--cert", cert, "--key", key, ...(intermediate ? ["--intermediate", intermediate] : [])],
+      root,
+    );
+    // `verify` checks the chain against this machine's trust store, as the
+    // hosts do; a certificate they don't trust leaves the bundle "unsigned".
+    run(mcpb, ["verify", out], root);
+  } else {
+    console.log("Not signed (MCPB_SIGN_CERT / MCPB_SIGN_KEY unset).");
+  }
 } finally {
   fs.rmSync(stage, { recursive: true, force: true });
 }

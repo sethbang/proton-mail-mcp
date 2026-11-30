@@ -55,3 +55,7 @@ docs/superpowers/
 
 # Local-only demo seeding tooling (not shipped)
 scripts/seed-demo.mjs
+
+# Signing material (scripts/pack-mcpb.mjs reads it from outside the repo)
+*.p12
+*.pem
