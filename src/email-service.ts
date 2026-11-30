@@ -1,7 +1,11 @@
-import nodemailer from "nodemailer";
+import { randomUUID } from "node:crypto";
+import { htmlToText } from "./html-text.js";
+import nodemailer, { type Transporter } from "nodemailer";
+import type { ConnectionOptions } from "node:tls";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import type SMTPTransport from "nodemailer/lib/smtp-transport/index.js";
-import { sanitizeFromName, sanitizeFilename } from "./validation.js";
+import { sanitizeFromName, sanitizeFilename, tagMailError } from "./validation.js";
+import type { MailErrorContext } from "./validation.js";
 
 /**
  * Interface for email configuration
@@ -18,6 +22,7 @@ export interface EmailConfig {
   connectionTimeout?: number;
   greetingTimeout?: number;
   socketTimeout?: number;
+  tls?: ConnectionOptions;
 }
 
 /**
@@ -26,7 +31,8 @@ export interface EmailConfig {
 export interface EmailAttachment {
   filename: string;
   content: string; // base64-encoded
-  contentType: string;
+  /** MIME type; when absent, nodemailer infers it from the filename. */
+  contentType?: string;
 }
 
 export interface EmailMessage {
@@ -40,6 +46,8 @@ export interface EmailMessage {
   fromName?: string;
   inReplyTo?: string;
   references?: string | string[];
+  /** Message-ID to send with; generated when absent (see sendEmail). */
+  messageId?: string;
   attachments?: EmailAttachment[];
 }
 
@@ -47,26 +55,20 @@ export interface EmailMessage {
  * Strip HTML tags and decode common entities to produce a plaintext fallback.
  */
 function stripHtml(html: string): string {
-  return html
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  // The text/plain part recipients get: the same conversion read_message
+  // uses, so tables, lists and indentation survive (QA 2026-11-30 fx52).
+  return htmlToText(html);
 }
 
 /**
  * Email service for sending emails via SMTP
  */
 export class EmailService {
-  private transporter: nodemailer.Transporter;
+  private transporter: Transporter<SMTPTransport.SentMessageInfo>;
   private fromEmail: string;
   private debug: boolean;
+  private context: MailErrorContext;
+  private secure: boolean;
 
   /**
    * Create a new EmailService instance
@@ -80,6 +82,8 @@ export class EmailService {
     }
 
     this.fromEmail = config.auth.user;
+    this.context = { service: "SMTP", host: config.host, port: config.port };
+    this.secure = config.secure;
     this.transporter = nodemailer.createTransport({
       host: config.host,
       port: config.port,
@@ -91,7 +95,30 @@ export class EmailService {
       connectionTimeout: config.connectionTimeout ?? 30_000,
       greetingTimeout: config.greetingTimeout ?? 30_000,
       socketTimeout: config.socketTimeout ?? 60_000,
+      tls: config.tls,
+      // Without SSL, insist on STARTTLS before AUTH: nodemailer otherwise
+      // authenticates in the clear when it isn't offered. 1025, Bridge's SMTP
+      // port, is also the default of local mail catchers (Mailpit, MailHog),
+      // which would otherwise be handed the Bridge password. Bridge and
+      // smtp.protonmail.ch always offer STARTTLS.
+      requireTLS: !config.secure,
     });
+  }
+
+  /**
+   * Flag a TLS failure on a plaintext port as a failed STARTTLS. With
+   * requireTLS, nodemailer issues STARTTLS even when the server doesn't offer
+   * it and reports the result as a generic TLS record error ("wrong version
+   * number"), which would otherwise read as a wrong *_SECURE setting.
+   */
+  private markStartTls(error: unknown): unknown {
+    const e = error as { message?: string; code?: string; startTlsRequired?: boolean };
+    const tlsRecordFailure = /wrong version number|ssl routines|before secure TLS|initiating TLS|STARTTLS/i.test(
+      e?.message ?? "",
+    );
+    const certificate = /certificate|self[- ]signed|altnames/i.test(e?.message ?? "");
+    if (!this.secure && e && typeof e === "object" && tlsRecordFailure && !certificate) e.startTlsRequired = true;
+    return error;
   }
 
   /**
@@ -106,6 +133,7 @@ export class EmailService {
     const from = safeName ? `"${safeName}" <${this.fromEmail}>` : this.fromEmail;
     return {
       from,
+      messageId: message.messageId,
       to: message.to,
       cc: message.cc,
       bcc: message.bcc,
@@ -133,6 +161,12 @@ export class EmailService {
       console.error(`[Email] Sending email to: ${message.to}`);
     }
 
+    // Our own Message-ID, so a failed send can be traced: Bridge saves a
+    // draft before sending and keeps it when the send fails (QA 2026-11-27).
+    message = {
+      ...message,
+      messageId: message.messageId ?? `<${randomUUID()}@${this.fromEmail.split("@")[1] ?? "localhost"}>`,
+    };
     try {
       const info = await this.transporter.sendMail(this.buildMessageOptions(message));
 
@@ -143,7 +177,9 @@ export class EmailService {
     } catch (error) {
       // Error is logged here for diagnostics; caller (index.ts) sanitizes before returning to MCP client
       console.error(`[Error] Failed to send email: ${error instanceof Error ? error.message : String(error)}`);
-      throw error;
+      if (error && typeof error === "object")
+        (error as { attemptedMessageId?: string }).attemptedMessageId = message.messageId;
+      throw tagMailError(this.markStartTls(error), this.context);
     }
   }
 
@@ -151,9 +187,27 @@ export class EmailService {
    * Build a raw RFC 5322 message without sending it.
    * Used for IMAP APPEND (e.g. saving drafts).
    */
-  async buildRawMessage(message: EmailMessage): Promise<Buffer> {
-    const composer = new MailComposer(this.buildMessageOptions(message));
-    return composer.compile().build();
+  async buildRawMessage(message: EmailMessage, options: { keepBcc?: boolean } = {}): Promise<Buffer> {
+    const node = new MailComposer(this.buildMessageOptions(message)).compile();
+    // Drafts keep their Bcc header so the recipients are still there when the
+    // draft is sent; MailComposer drops it by default, as it should for mail
+    // on the wire.
+    if (options.keepBcc) node.keepBcc = true;
+    return node.build();
+  }
+
+  /**
+   * Send an already-built message (a saved draft) to the given envelope
+   * recipients. The caller removes any Bcc header first: the source goes out
+   * exactly as given.
+   */
+  async sendRaw(source: Buffer, recipients: string[]): Promise<SMTPTransport.SentMessageInfo> {
+    try {
+      return await this.transporter.sendMail({ envelope: { from: this.fromEmail, to: recipients }, raw: source });
+    } catch (error) {
+      console.error(`[Error] Failed to send draft: ${error instanceof Error ? error.message : String(error)}`);
+      throw tagMailError(this.markStartTls(error), this.context);
+    }
   }
 
   /**
@@ -173,7 +227,7 @@ export class EmailService {
       console.error(
         `[Error] SMTP connection verification failed: ${error instanceof Error ? error.message : String(error)}`,
       );
-      throw error;
+      throw tagMailError(this.markStartTls(error), this.context);
     }
   }
 }

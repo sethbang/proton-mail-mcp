@@ -15,12 +15,15 @@
  * (ECONNREFUSED) instead of burning the connection timeout.
  */
 
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { Client } from "@modelcontextprotocol/client";
 import type { Tool } from "@modelcontextprotocol/client";
 import * as fs from "node:fs";
+import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -31,6 +34,7 @@ const SPAWN_TIMEOUT_MS = 20_000;
 
 /** Tools registered with no env gating at all. */
 const DEFAULT_TOOLS = [
+  "check_connection",
   "send_email",
   "reply_email",
   "reply_all_email",
@@ -47,6 +51,7 @@ const DEFAULT_TOOLS = [
   "get_thread",
   "mark_all_read",
   "save_draft",
+  "send_draft",
   "bulk_move",
   "bulk_delete",
   "bulk_update_flags",
@@ -66,6 +71,7 @@ const DEFAULT_TOOLS = [
 
 /** The subset that survives READONLY=true — nothing here mutates a mailbox. */
 const READONLY_MODE_TOOLS = [
+  "check_connection",
   "list_folders",
   "list_messages",
   "read_message",
@@ -90,6 +96,7 @@ const READONLY_MODE_TOOLS = [
  * network, or clock belongs in the first list and not this one.
  */
 const SIDE_EFFECT_FREE_TOOLS = [
+  "check_connection",
   "list_folders",
   "list_messages",
   "read_message",
@@ -122,9 +129,16 @@ const DESCRIBED_NESTED_PARAMS = [
   "bulk_update_labels.match.attachmentType",
   "count_messages.match.attachmentName",
   "count_messages.match.attachmentType",
+  "save_draft.attachments[].content",
+  "save_draft.attachments[].contentType",
+  "save_draft.attachments[].filename",
+  "save_draft.attachments[].path",
+  "send_draft.threadWith.folder",
+  "send_draft.threadWith.uid",
   "send_email.attachments[].content",
   "send_email.attachments[].contentType",
   "send_email.attachments[].filename",
+  "send_email.attachments[].path",
 ] as const;
 
 type JsonSchemaNode = {
@@ -160,7 +174,12 @@ type ClientOptions = ConstructorParameters<typeof Client>[1];
 async function connectAndList(
   clientOptions?: ClientOptions,
   extraEnv: Record<string, string> = {},
-): Promise<{ era: string | undefined; tools: Tool[] }> {
+): Promise<{
+  era: string | undefined;
+  tools: Tool[];
+  serverVersion: { name: string; version: string; title?: string } | undefined;
+  instructions: string | undefined;
+}> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [SERVER_ENTRY],
@@ -184,7 +203,12 @@ async function connectAndList(
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();
-    return { era: client.getProtocolEra(), tools };
+    return {
+      era: client.getProtocolEra(),
+      tools,
+      serverVersion: client.getServerVersion(),
+      instructions: client.getInstructions(),
+    };
   } finally {
     await client.close();
   }
@@ -271,6 +295,34 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       }
     });
 
+    it("gives every tool a title and an explicit openWorldHint", () => {
+      for (const tool of tools) {
+        expect(tool.title, `${tool.name} has no title`).toBeTruthy();
+        expect(typeof tool.annotations?.openWorldHint, `${tool.name} has no openWorldHint`).toBe("boolean");
+      }
+      // Only the tools that put mail in front of other people reach outside the mailbox.
+      expect(
+        tools
+          .filter((t) => t.annotations?.openWorldHint)
+          .map((t) => t.name)
+          .sort(),
+      ).toEqual(["forward_email", "reply_all_email", "reply_email", "send_draft", "send_email"]);
+    });
+
+    it("marks every tool that removes or relocates mail as destructive", () => {
+      for (const name of [
+        "delete_message",
+        "bulk_delete",
+        "delete_thread",
+        "delete_folder",
+        "move_message",
+        "bulk_move",
+      ]) {
+        const tool = tools.find((t) => t.name === name);
+        expect(tool?.annotations?.destructiveHint, `${name} is not annotated destructiveHint`).toBe(true);
+      }
+    });
+
     it("withholds readOnlyHint from download_attachment, which can write to disk", () => {
       const tool = tools.find((t) => t.name === "download_attachment");
       expect(tool?.annotations?.readOnlyHint).toBe(false);
@@ -317,6 +369,65 @@ describe("MCP server surface (stdio, end-to-end)", () => {
    * The tool surface is asserted on both paths deliberately: a server can
    * negotiate an era correctly and still serve a different set of tools on it.
    */
+  describe("server identity", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
+
+    it(
+      "reports package.json's version and sends instructions on both eras",
+      async () => {
+        const pinned: ClientOptions = { versionNegotiation: { mode: { pin: "2026-07-28" } } };
+        for (const opts of [undefined, pinned]) {
+          const { serverVersion, instructions } = await connectAndList(opts);
+          expect(serverVersion).toMatchObject({ name: "proton-mail-mcp", version: pkg.version });
+          expect(instructions).toContain("check_connection");
+          expect(instructions).toContain("UIDs are per-folder");
+        }
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
+    it(
+      "tells the model when it is read-only",
+      async () => {
+        const { instructions } = await connectAndList(undefined, { READONLY: "true" });
+        expect(instructions).toContain("READONLY mode");
+      },
+      SPAWN_TIMEOUT_MS,
+    );
+
+    it("keeps server.json and manifest.json versions in step with package.json", () => {
+      const serverJson = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "server.json"), "utf8"));
+      const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
+      expect(serverJson.version).toBe(pkg.version);
+      expect(serverJson.packages[0].version).toBe(pkg.version);
+      expect(manifest.version).toBe(pkg.version);
+    });
+
+    /**
+     * The MCP Bundle's manifest is a second, hand-written description of the
+     * server. Pin it to the real one so the two can't drift.
+     */
+    it("lists the default tool set in manifest.json", () => {
+      const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
+      expect(manifest.tools.map((t: { name: string }) => t.name).sort()).toEqual([...DEFAULT_TOOLS].sort());
+    });
+
+    it("maps manifest.json settings only onto variables the server documents", () => {
+      const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "manifest.json"), "utf8"));
+      const serverJson = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "server.json"), "utf8"));
+      const documented = new Set(serverJson.packages[0].environmentVariables.map((v: { name: string }) => v.name));
+      const env: Record<string, string> = manifest.server.mcp_config.env;
+      for (const [name, value] of Object.entries(env)) {
+        expect(documented.has(name), `${name} is not in server.json`).toBe(true);
+        const key = /^\$\{user_config\.(\w+)\}$/.exec(value)?.[1];
+        expect(key && manifest.user_config[key], `${name} maps to unknown setting ${value}`).toBeTruthy();
+        // An optional setting without a default reaches the server as the literal placeholder.
+        const setting = manifest.user_config[key!];
+        expect(setting.required || setting.default !== undefined, `${key} needs a default`).toBe(true);
+      }
+    });
+  });
+
   describe("protocol era negotiation", () => {
     it(
       "serves the 2025 era to a default client",
@@ -358,5 +469,307 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       },
       SPAWN_TIMEOUT_MS,
     );
+  });
+
+  /**
+   * Everything above only *lists* tools. A server can list perfectly and still
+   * leave a tools/call hanging — which is exactly the failure a user hit with
+   * no test to catch it. These call a real tool against mail endpoints that
+   * fail in specific ways and assert the call settles, quickly, with an
+   * actionable message.
+   */
+  describe("tool calls against broken mail endpoints", () => {
+    const sockets = new Set<net.Socket>();
+    let silentServer: net.Server;
+    let silentPort: number;
+    let closedPort: number;
+
+    beforeAll(async () => {
+      // Accepts connections and never writes a byte: the port-squatter case.
+      silentServer = net.createServer((socket) => {
+        sockets.add(socket);
+        socket.on("error", () => {});
+      });
+      await new Promise<void>((r) => silentServer.listen(0, "127.0.0.1", r));
+      silentPort = (silentServer.address() as net.AddressInfo).port;
+
+      // Bind and release an ephemeral port so nothing is listening on it.
+      const tmp = net.createServer();
+      await new Promise<void>((r) => tmp.listen(0, "127.0.0.1", r));
+      closedPort = (tmp.address() as net.AddressInfo).port;
+      await new Promise((r) => tmp.close(r));
+    });
+
+    afterAll(async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise((r) => silentServer.close(r));
+    });
+
+    async function callTool(
+      name: string,
+      env: Record<string, string>,
+      clientOptions?: ClientOptions,
+      args: Record<string, unknown> = {},
+    ): Promise<{ text: string; isError: boolean; ms: number }> {
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [SERVER_ENTRY],
+        env: {
+          PATH: process.env.PATH ?? "",
+          PROTONMAIL_USERNAME: "smoke@example.com",
+          PROTONMAIL_PASSWORD: "smoke-password",
+          PROTONMAIL_HOST: "127.0.0.1",
+          PROTONMAIL_PORT: String(closedPort),
+          IMAP_HOST: "127.0.0.1",
+          IMAP_PORT: String(closedPort),
+          ...env,
+        },
+        stderr: "pipe",
+      });
+      const client = new Client({ name: "server-smoke-test", version: "0.0.0" }, clientOptions);
+      try {
+        await client.connect(transport);
+        const t0 = Date.now();
+        const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 60_000 });
+        const content = (result.content ?? []) as Array<{ type: string; text?: string }>;
+        return {
+          text: content.map((c) => c.text ?? "").join("\n"),
+          isError: result.isError === true,
+          ms: Date.now() - t0,
+        };
+      } finally {
+        await client.close();
+      }
+    }
+
+    // QA 2026-11-25 #18: every permanent delete needs confirm, and the refusal
+    // comes before any mail-server contact (the IMAP port here is closed, so
+    // reaching it would read as a connection error instead).
+    for (const [tool, args] of [
+      ["delete_message", { uid: 1, permanent: true }],
+      ["delete_thread", { messageId: "<x@example.com>", permanent: true }],
+      ["bulk_delete", { uids: [1], permanent: true }],
+    ] as const) {
+      it(
+        `${tool} refuses a permanent delete without confirm`,
+        async () => {
+          const { text, isError } = await callTool(tool, {}, undefined, args);
+          expect(isError).toBe(true);
+          expect(text).toContain("Refusing to permanently expunge without confirmation");
+          expect(text).toContain("confirm: true");
+        },
+        SPAWN_TIMEOUT_MS,
+      );
+    }
+
+    it(
+      "bulk_move from All Mail is capped before touching the mail server",
+      async () => {
+        const uids = Array.from({ length: 101 }, (_, i) => i + 1);
+        const r = await callTool("bulk_move", {}, undefined, { folder: "All Mail", uids, destination: "Archive" });
+        expect(r.isError).toBe(true);
+        expect(r.text).toMatch(/at most 100 per call/);
+      },
+      SPAWN_TIMEOUT_MS,
+    );
+
+    // QA 2026-11-30: the dry run showed neither From (fromName) nor Reply-To.
+    it(
+      "send_email dryRun shows From and Reply-To",
+      async () => {
+        const r = await callTool("send_email", {}, undefined, {
+          to: "smoke@example.com",
+          subject: "s",
+          body: "Hello there",
+          fromName: "Alert Ops",
+          replyTo: "ops@example.com",
+          dryRun: true,
+        });
+        expect(r.isError).toBeFalsy();
+        expect(r.text).toContain("From: Alert Ops <");
+        expect(r.text).toContain("Reply-To: ops@example.com");
+        expect(r.text).toContain("Your text (first 300 chars): Hello there");
+        expect(r.text).toContain("Attachments: none");
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
+    it(
+      "send_email dryRun previews a markdownBody as sent, links stripped by the sanitizer",
+      async () => {
+        const r = await callTool("send_email", {}, undefined, {
+          to: "smoke@example.com",
+          subject: "s",
+          markdownBody: "**Hello** [there](javascript:alert(1))",
+          dryRun: true,
+        });
+        expect(r.isError).toBeFalsy();
+        expect(r.text).toContain("Your text (first 300 chars): Hello there");
+        expect(r.text).not.toContain("javascript");
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
+    // QA 2026-11-30: a case-variant address in To and CC was delivered twice.
+    it(
+      "send_email dryRun dedupes recipients across To/CC/BCC",
+      async () => {
+        const r = await callTool("send_email", {}, undefined, {
+          to: "smoke@example.com",
+          cc: "SMOKE@example.com, b@example.com",
+          bcc: "B@example.com, smoke+bcc@example.com",
+          subject: "s",
+          body: "x",
+          dryRun: true,
+        });
+        expect(r.isError).toBeFalsy();
+        expect(r.text).toContain("  CC: b@example.com\n");
+        expect(r.text).toContain("  BCC: smoke+bcc@example.com (hidden");
+        expect(r.text).toContain("Note: 2 duplicate addresses already in an earlier header are left out");
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
+    // QA 2026-11-30: backslash-quoted attributes slipped a remote image past the sanitizer.
+    it(
+      "send_email refuses HTML whose attribute quotes are JSON-double-encoded",
+      async () => {
+        const base = { to: "smoke@example.com", subject: "s", isHtml: true, dryRun: true };
+        const bad = await callTool("send_email", {}, undefined, {
+          ...base,
+          body: '<p>Hi</p><img src=\\"https://example.com/b.png\\"><a href=\\"https://example.com\\">x</a>',
+        });
+        expect(bad.isError).toBe(true);
+        expect(bad.text).toMatch(/double-encoded/);
+        const good = await callTool("send_email", {}, undefined, {
+          ...base,
+          body: '<p>Hi</p><a href="https://example.com">x</a> and a literal \\" in text',
+        });
+        expect(good.isError).toBeFalsy();
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
+    // QA 2026-11-27: the dry run skipped the attachment checks a live send runs.
+    it(
+      "send_email dryRun checks attachment paths like a live send",
+      async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmm-attach-smoke-"));
+        try {
+          fs.writeFileSync(path.join(dir, "ok.txt"), "hello");
+          const env = { ALLOW_FILE_ATTACH_DIR: dir };
+          const base = { to: "smoke@example.com", subject: "s", body: "b", dryRun: true };
+          const escape = await callTool("send_email", env, undefined, { ...base, attachments: [{ path: "../x" }] });
+          expect(escape.isError).toBe(true);
+          expect(escape.text).toMatch(/Dry run stopped: .*escapes/);
+          const missing = await callTool("send_email", env, undefined, {
+            ...base,
+            attachments: [{ path: "nope.txt" }],
+          });
+          expect(missing.text).toMatch(/No file "nope.txt"/);
+          const good = await callTool("send_email", env, undefined, { ...base, attachments: [{ path: "ok.txt" }] });
+          expect(good.text).toContain("ok.txt (5 bytes)");
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      SPAWN_TIMEOUT_MS * 3,
+    );
+
+    for (const [era, options] of [
+      ["2025", undefined],
+      ["2026-07-28", { versionNegotiation: { mode: { pin: "2026-07-28" as const } } }],
+    ] as const) {
+      it(
+        `answers a refused IMAP port immediately, pointing at doctor (${era} era)`,
+        async () => {
+          const { text, isError, ms } = await callTool("list_folders", {}, options);
+          expect(isError).toBe(true);
+          expect(ms).toBeLessThan(5_000);
+          expect(text).toContain(`IMAP 127.0.0.1:${closedPort}`);
+          expect(text).toContain("check_connection tool");
+          expect(text).toContain("proton-mail-mcp doctor");
+        },
+        SPAWN_TIMEOUT_MS,
+      );
+    }
+
+    it("answers within the loopback greeting timeout when the port never greets", async () => {
+      const { text, isError, ms } = await callTool("list_folders", { IMAP_PORT: String(silentPort) });
+      expect(isError).toBe(true);
+      // Loopback greetingTimeout is 10s (config.ts); the old 30s+300s path would blow this.
+      expect(ms).toBeLessThan(15_000);
+      expect(text).toContain("never sent a greeting");
+    }, 30_000);
+
+    it("check_connection reports the refused ports", async () => {
+      const { text, isError } = await callTool("check_connection", {});
+      expect(isError).toBe(true);
+      expect(text).toContain(`IMAP  127.0.0.1:${closedPort}`);
+      expect(text).toContain(`SMTP  127.0.0.1:${closedPort}`);
+      expect(text).toContain("connection refused");
+    }, 30_000);
+  });
+
+  describe("migrate CLI", () => {
+    it("runs as a subcommand without credentials, reading only the given file", () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmm-migrate-cli-"));
+      try {
+        const file = path.join(dir, "mcp.json");
+        fs.writeFileSync(
+          file,
+          JSON.stringify({ mcpServers: { pm: { command: "npx", args: ["-y", "proton-mail-mcp"], env: {} } } }),
+        );
+        const r = spawnSync(process.execPath, [SERVER_ENTRY, "migrate", "--config", file], {
+          env: { PATH: process.env.PATH ?? "" },
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(r.status).toBe(0);
+        expect(r.stdout).toContain("PROTONMAIL_HOST isn't set");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("doctor CLI", () => {
+    function doctor(args: string[], env: Record<string, string>) {
+      return spawnSync(process.execPath, [SERVER_ENTRY, "doctor", ...args], {
+        env: { PATH: process.env.PATH ?? "", ...env },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+    }
+
+    it("runs without credentials and says what is missing, instead of exiting at startup", () => {
+      const r = doctor(["--no-scan"], { IMAP_PORT: "1", PROTONMAIL_HOST: "127.0.0.1", PROTONMAIL_PORT: "1" });
+      expect(r.status).toBe(1);
+      expect(r.stdout).toContain("PROTONMAIL_USERNAME is not set");
+      expect(r.stdout).toContain("no password set");
+    });
+
+    it("prints a parseable config with the password redacted", () => {
+      const r = doctor(["--no-scan", "--print-config"], {
+        PROTONMAIL_USERNAME: "smoke@example.com",
+        PROTONMAIL_PASSWORD: "super-secret-value",
+        PROTONMAIL_HOST: "127.0.0.1",
+        PROTONMAIL_PORT: "1",
+        IMAP_PORT: "1",
+      });
+      expect(r.stdout).not.toContain("super-secret-value");
+      const lines = r.stdout.split("\n");
+      const single = lines[lines.indexOf("Single server (forms with a 'paste config' box):") + 1];
+      const parsed = JSON.parse(single);
+      expect(parsed.args).toEqual([fs.realpathSync(SERVER_ENTRY)]);
+      expect(parsed.env.PROTONMAIL_PASSWORD).toBe("REPLACE_WITH_BRIDGE_PASSWORD");
+      expect(single).toMatch(/^[\x00-\x7F]*$/);
+    });
+
+    it("rejects unknown options", () => {
+      const r = doctor(["--bogus"], {});
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain("Unknown option");
+    });
   });
 });

@@ -78,6 +78,5 @@ uncomment it and delete the "coming soon" line.)
 
 ## Reuse
 
-This same GIF is the hero of every launch post (r/ProtonMail, r/mcp, Show HN) and
-makes a good GitHub social-preview image (crop a representative frame to
-1280×640). Record once, use everywhere.
+This same GIF makes a good GitHub social-preview image (crop a representative
+frame to 1280×640). Record once, use everywhere.

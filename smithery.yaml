@@ -19,18 +19,20 @@ startCommand:
         description: Your Proton Mail email address.
       protonmailPassword:
         type: string
-        title: Proton Mail SMTP password
+        title: Bridge password
         description: >-
-          Your Proton Mail SMTP password (NOT your login password; generate one
-          in Proton settings).
+          The password from Proton Mail Bridge's mailbox details (NOT your Proton
+          login password). With smtp.protonmail.ch, an SMTP token instead.
       protonmailHost:
         type: string
         title: SMTP host
-        default: smtp.protonmail.ch
+        description: Proton Mail Bridge by default; smtp.protonmail.ch for Proton's SMTP submission service.
+        default: 127.0.0.1
       protonmailPort:
         type: number
         title: SMTP port
-        default: 587
+        description: Bridge's SMTP port (1025 unless Bridge moved it); 587 for smtp.protonmail.ch.
+        default: 1025
       protonmailSecure:
         type: boolean
         title: SMTP TLS
@@ -70,8 +72,8 @@ startCommand:
       env: {
         PROTONMAIL_USERNAME: config.protonmailUsername,
         PROTONMAIL_PASSWORD: config.protonmailPassword,
-        PROTONMAIL_HOST: config.protonmailHost ?? 'smtp.protonmail.ch',
-        PROTONMAIL_PORT: String(config.protonmailPort ?? 587),
+        PROTONMAIL_HOST: config.protonmailHost ?? '127.0.0.1',
+        PROTONMAIL_PORT: String(config.protonmailPort ?? 1025),
         PROTONMAIL_SECURE: String(config.protonmailSecure ?? false),
         IMAP_HOST: config.imapHost ?? '127.0.0.1',
         IMAP_PORT: String(config.imapPort ?? 1143),

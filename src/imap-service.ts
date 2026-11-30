@@ -1,8 +1,30 @@
+import { createHash } from "node:crypto";
 import { ImapFlow } from "imapflow";
+import type { ConnectionOptions } from "node:tls";
 import type { FetchMessageObject, MessageAddressObject, MessageStructureObject, SearchObject } from "imapflow";
-import { convert } from "html-to-text";
-import { validateFolderPath, validatePartNumber, assertSinceBeforeNotIdentical } from "./validation.js";
+import { htmlToText } from "./html-text.js";
+import {
+  validateFolderPath,
+  validatePartNumber,
+  assertSinceBeforeNotIdentical,
+  assertSizeRange,
+  tagMailError,
+  assertMoveDestination,
+  assertFolderDestination,
+  assertNoFlagOverlap,
+  isSelfAddress,
+  sanitizeFilename,
+} from "./validation.js";
 import { SpecialFolderResolver, type SpecialFolders } from "./special-folders.js";
+import {
+  resolveMailboxName,
+  didYouMean,
+  toLabelPath,
+  SYSTEM_MAILBOX_NAME,
+  type MailboxEntry,
+  type MailboxKind,
+} from "./mailbox-names.js";
+import { cutText, truncateText } from "./text.js";
 
 export type { SpecialFolders } from "./special-folders.js";
 
@@ -16,6 +38,16 @@ export interface ImapConfig {
   };
   debug?: boolean;
   connectionTimeout?: number;
+  /** Max wait for the server greeting once TCP is up (imapflow default: 16s). */
+  greetingTimeout?: number;
+  /**
+   * Max idle time on an established socket before the operation fails.
+   * imapflow's default is 300s, which is how a stalled server turned into a
+   * tool call that appeared to hang forever. Set explicitly by index.ts.
+   */
+  socketTimeout?: number;
+  /** Passed to imapflow for both implicit TLS and the STARTTLS upgrade. */
+  tls?: ConnectionOptions;
   maxAttachmentSize?: number;
 }
 
@@ -34,6 +66,81 @@ export interface MessageSummary {
    * stale-snapshot problem on Proton's label-cascade model.
    */
   messageId?: string;
+  /**
+   * Bridge's X-Pm-Internal-Id: the identity of the Proton message, shared by
+   * its mailbox copies and not by other messages with the same Message-ID.
+   * Fetched where copies are merged (threads); undefined elsewhere.
+   */
+  internalId?: string;
+}
+
+/** One page of a message listing. */
+export interface MessagePage {
+  messages: MessageSummary[];
+  /** Messages matching the listing or search in total, across all pages. */
+  total: number;
+  /** Date mode: pass as `cursor` to get the next page. Absent on the last page. */
+  nextCursor?: string;
+  /** sortByUid mode: pass as `beforeUid` to get the next page. Absent on the last page. */
+  nextBeforeUid?: number;
+}
+
+interface PageCursor {
+  key: number;
+  uid: number;
+}
+
+/**
+ * A UID set for an IMAP command, with consecutive UIDs collapsed into
+ * ranges: [1,2,3,7,8] becomes "1:3,7:8". A folder-sized set sent as a plain
+ * comma list runs to hundreds of kilobytes (All Mail can hold 50k+ messages)
+ * and IMAP servers cap command length; as ranges it is usually a few dozen
+ * bytes, since SEARCH results are mostly contiguous.
+ */
+export function uidSet(uids: number[]): string {
+  const sorted = [...new Set(uids)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  for (let i = 0; i < sorted.length;) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j] + 1) j++;
+    parts.push(j > i ? `${sorted[i]}:${sorted[j]}` : String(sorted[i]));
+    i = j + 1;
+  }
+  return parts.join(",");
+}
+
+/** X-Pm-Internal-Id from fetched header lines, with folded continuation lines joined. */
+function parseInternalId(headers: Buffer | undefined): string | undefined {
+  const text = (headers?.toString("utf-8") ?? "").replace(/\r?\n[ \t]+/g, " ");
+  return /^x-pm-internal-id:\s*(.+)$/im.exec(text)?.[1]?.trim() || undefined;
+}
+
+/** Short fingerprint of what a cursor pages through (folder, and search criteria). */
+function cursorScope(scope: string): string {
+  return createHash("sha256").update(scope).digest("hex").slice(0, 8);
+}
+
+/**
+ * Opaque to callers: "<date key ms>-<uid>-<scope>" of the last row on the
+ * previous page. The scope ties it to one folder (and one search), so a
+ * cursor from another listing is refused instead of paging the wrong
+ * folder from an unrelated position (QA 2026-11-26).
+ */
+function encodeCursor(row: { key: number; uid: number }, scope: string): string {
+  return `${row.key}-${row.uid}-${cursorScope(scope)}`;
+}
+
+function decodeCursor(cursor: string, scope: string): PageCursor {
+  const m = /^(-?\d+)-(\d+)-([0-9a-f]{8})$/.exec(cursor.trim());
+  if (!m) {
+    throw new Error(`Invalid cursor "${cursor}". Pass the cursor value the previous page ended with, unchanged.`);
+  }
+  if (m[3] !== cursorScope(scope)) {
+    throw new Error(
+      "That cursor belongs to a different folder or search. Use it with the same folder and criteria it came from, or leave it out to start from the first page.",
+    );
+  }
+  return { key: Number(m[1]), uid: Number(m[2]) };
 }
 
 export interface AttachmentMeta {
@@ -57,6 +164,12 @@ export interface AttachmentMeta {
    * base64 response actually costs, so the inline-size cap compares against it.
    */
   encodedSize: number;
+  /**
+   * True for parts not marked `Content-Disposition: attachment` — typically
+   * images embedded in an HTML body (logos, banners, tracking pixels). They
+   * can still be downloaded, but don't count for `hasAttachment`.
+   */
+  inline: boolean;
 }
 
 export interface MessageDetail {
@@ -65,6 +178,8 @@ export interface MessageDetail {
   from: string;
   to: string;
   cc: string;
+  /** Set on drafts and on mail the account sent; empty on received mail. */
+  bcc: string;
   date: string;
   messageId: string;
   flags: string[];
@@ -92,6 +207,8 @@ export interface MoveResult {
 export interface BulkMoveResult {
   moved: number;
   notFound: number[];
+  /** UIDs that exist but the server refused to move. */
+  failed?: number[];
   newUids: number[];
   destination: string;
 }
@@ -99,12 +216,27 @@ export interface BulkMoveResult {
 export interface BulkDeleteResult {
   deleted: number;
   notFound: number[];
+  /** UIDs that exist but the server refused to move or delete. */
+  failed?: number[];
   newUids?: number[]; // only when permanent=false (move to Trash supports UIDPLUS)
   destination?: string; // resolved Trash path when permanent=false
 }
 
+export interface PermanentDeleteResult {
+  /** Messages verified gone from Trash. */
+  deleted: number;
+  notFound: number[];
+  /** UIDs (in the source folder) that couldn't be deleted. */
+  failed: number[];
+  trash: string;
+}
+
 export interface BulkFlagResult {
   affected: number;
+  /** UIDs where at least one requested change didn't stick (checked after the STORE). */
+  notAppliedUids?: number[];
+  /** The UIDs changed. */
+  uids?: number[];
   notFound: number[];
   /** Flags whose STORE the server silently dropped on every affected UID. */
   notApplied: string[];
@@ -112,6 +244,8 @@ export interface BulkFlagResult {
 
 export interface BulkLabelResult {
   affected: number;
+  /** The UIDs changed. */
+  uids?: number[];
   notFound: number[];
   /**
    * Labels whose add or remove had no effect on any of the affected UIDs:
@@ -186,23 +320,147 @@ export interface TopSendersResult {
   scanned: number;
   truncated: boolean;
   scanLimit: number;
+  /** Scanned messages left out because they were from the account itself (excludeSelf). */
+  excludedSelf: number;
+}
+
+/** What a move_message / delete_message dry run found (previewMessageAction). */
+export interface MessageActionPlan {
+  uid: number;
+  /** The message as listed in `folder`; absent when the action is refused before it is looked up. */
+  row?: MessageSummary;
+  /** The folder the action starts from: `folder`, or the real folder behind an All Mail / Starred UID. */
+  from: string;
+  /** Destination for a move; Trash for a delete (a permanent delete passes through Trash). */
+  target: string;
+  /** Nothing to do: a soft delete of a message in Trash, or a view UID whose real copy is already in the target. */
+  already?: boolean;
+  /** A permanent delete that first moves the message to Trash. */
+  viaTrash?: boolean;
+  /** The same message's copy in INBOX/Sent, which changes with it. */
+  counterpart?: MailboxCopy;
+  /** All Mail / Starred: the real copy the action uses. */
+  viewCopy?: MailboxCopy;
+  /** All Mail / Starred: the message is in no folder and would be filed into the target. */
+  folderless?: boolean;
 }
 
 export interface PerFolderResult {
   folder: string;
   affected: number;
   notFound: number[];
+  /** UIDs that exist but the server refused to act on. */
+  failed?: number[];
+  /** UIDs where a flag change didn't stick. */
+  notApplied?: number[];
+  /** The moved messages' UIDs in the destination (move_thread, soft delete_thread). */
+  newUids?: number[];
+  /** Where newUids are, as the server names it (a destination like "Work" may resolve to "Folders/Work"). */
+  newUidsIn?: string;
+  /** None of this folder's members were there at action time (Bridge may be catching up). */
+  gone?: true;
+  /** Why this folder was left alone, e.g. "already in Archive". */
+  skipped?: string;
   error?: string;
+}
+
+/** One mailbox copy of a message: Proton shows a message once per folder or label it carries. */
+export interface MailboxCopy {
+  folder: string;
+  uid: number;
+}
+
+/** A thread member with every mailbox copy of it, not just the one acted on. */
+export type ThreadMember = MessageSummary & {
+  folder: string;
+  /** Total mailbox copies found, this row included. */
+  mailboxCopies?: number;
+  /** The other copies, one per folder and UID. */
+  copies?: MailboxCopy[];
+  /** Folders of `copies`, without duplicates. */
+  otherFolders?: string[];
+};
+
+export interface DeleteFolderResult {
+  /** The path deleted (a bare name resolves to it). */
+  path: string;
+  /** Nested mailboxes deleted along with the folder. */
+  children: string[];
+  /** Messages in the folder and in each child, where STATUS answered. */
+  counts: Array<{ path: string; messages: number }>;
+  /** Sum of `counts`; undefined when no count was available. */
+  messageCount?: number;
+  isLabel: boolean;
+  /** Messages moved to `moveContentsTo` before the delete. */
+  moved: number;
+  dryRun: boolean;
 }
 
 export interface ThreadOpResult {
   perFolder: PerFolderResult[];
   total: number;
+  /**
+   * Copies in real folders other than the ones acted on. Proton stores each
+   * message once, so acting on one copy affects these too (e.g. the Sent copy
+   * of a message you sent yourself). All Mail is left out: it holds everything.
+   */
+  alsoAffected: MailboxCopy[];
+}
+
+/**
+ * All Mail and Starred: views over every folder. Bridge refuses moves and
+ * expunges out of them, so mutations must start from a message's real folder.
+ */
+export function isAggregateView(path: string): boolean {
+  return /^(all mail|starred)$/i.test(path.trim());
+}
+
+/** Mailboxes that only show messages stored elsewhere: never a message's real folder. */
+/** A YYYY-MM-DD date moved by `days`. */
+function shiftDate(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * since/before as UTC calendar dates, the zone every listing prints: since
+ * D keeps INTERNALDATE >= D 00:00Z, before D keeps < D 00:00Z. Bridge's own
+ * SEARCH puts SINCE in local time and BEFORE in UTC, so an evening message
+ * west of UTC matched neither side of a boundary (QA 2026-11-30).
+ */
+export function utcDateFilter(
+  since: string | undefined,
+  before: string | undefined,
+): ((d: Date | string | undefined) => boolean) | undefined {
+  if (!since && !before) return undefined;
+  const lo = since ? Date.parse(`${since}T00:00:00Z`) : -Infinity;
+  const hi = before ? Date.parse(`${before}T00:00:00Z`) : Infinity;
+  return (d) => {
+    const t = d === undefined ? NaN : new Date(d).getTime();
+    return Number.isNaN(t) || (t >= lo && t < hi); // no date: keep, as the server matched it
+  };
+}
+
+function isViewMailbox(mb: { path: string; specialUse?: string }): boolean {
+  const use = (mb.specialUse ?? "").toLowerCase();
+  return (
+    use === "\\all" ||
+    use === "\\flagged" ||
+    use === "\\trash" ||
+    /^(all mail|starred|trash)$/i.test(mb.path) ||
+    /^labels\//i.test(mb.path)
+  );
 }
 
 function formatAddress(addr?: MessageAddressObject[]): string {
   if (!addr || addr.length === 0) return "";
-  return addr.map((a) => (a.name ? `${a.name} <${a.address}>` : a.address || "")).join(", ");
+  // Bridge often repeats the address as the display name; print it once.
+  return addr
+    .map((a) =>
+      a.name && a.name.toLowerCase() !== (a.address ?? "").toLowerCase() ? `${a.name} <${a.address}>` : a.address || "",
+    )
+    .join(", ");
 }
 
 /** Default maximum body length in characters returned by readMessage. */
@@ -239,14 +497,7 @@ function findPartNumber(structure: MessageStructureObject, targetType: string): 
  * tracking URLs.
  */
 function stripHtml(html: string, stripUrls = false): string {
-  const anchorOptions = stripUrls ? { ignoreHref: true } : { hideLinkHrefIfSameAsText: true };
-  return convert(html, {
-    wordwrap: false,
-    selectors: [
-      { selector: "a", options: anchorOptions },
-      { selector: "img", format: "skip" },
-    ],
-  });
+  return htmlToText(html, { stripUrls });
 }
 
 /**
@@ -307,14 +558,45 @@ export class ImapService {
   }
 
   private createClient(): ImapFlow {
-    return new ImapFlow({
-      host: this.config.host,
-      port: this.config.port,
+    const { host, port } = this.config;
+    const client = new ImapFlow({
+      host,
+      port,
       secure: this.config.secure,
       auth: this.config.auth,
       logger: false,
       connectionTimeout: this.config.connectionTimeout ?? 30_000,
+      greetingTimeout: this.config.greetingTimeout,
+      socketTimeout: this.config.socketTimeout,
+      tls: this.config.tls,
+      // Without SSL, insist on STARTTLS before logging in. imapflow otherwise
+      // falls back to sending the password in the clear when the server
+      // doesn't offer STARTTLS, e.g. another program squatting on Bridge's
+      // port. Bridge always offers it.
+      doSTARTTLS: this.config.secure ? undefined : true,
     });
+    // imapflow reports errors that arrive after connect() has already settled
+    // (e.g. a socket timeout mid-way through its post-login session setup) as
+    // an 'error' event. With no listener, EventEmitter throws, which surfaces
+    // as an unhandled rejection — and index.ts exits the process on those. The
+    // operation itself has already rejected by then, so logging is enough.
+    client.on("error", (err: Error) => {
+      this.log(`[IMAP] Late connection error (${host}:${port}): ${err.message}`);
+    });
+    // Every operation opens a fresh client and calls connect() first, so this
+    // one wrapper is the connection boundary for all of them: refusals,
+    // greeting timeouts, TLS mismatches and rejected logins all surface here.
+    // Tagging them lets sanitizeErrorMessage name the connection and give
+    // advice that fits it (see describeMailError).
+    const connect = client.connect.bind(client);
+    client.connect = async () => {
+      try {
+        await connect();
+      } catch (error) {
+        throw tagMailError(error, { service: "IMAP", host, port });
+      }
+    };
+    return client;
   }
 
   private log(message: string): void {
@@ -333,10 +615,141 @@ export class ImapService {
       return await client.getMailboxLock(folder);
     } catch (err) {
       if (isMailboxMissingError(err)) {
-        throw new Error(`Folder not found: ${folder}`);
+        // Only now, with the exact name refused, look for what was meant:
+        // "sent" for Sent, "Work" for Folders/Work, another case.
+        const res = resolveMailboxName(folder, await ImapService.listEntries(client), "any");
+        if (res.path && res.path !== folder) {
+          this.log(`[IMAP] "${folder}" resolved to "${res.path}"`);
+          return await client.getMailboxLock(res.path);
+        }
+        throw new Error(`Folder not found: ${folder}.${didYouMean(res.suggestions)}`);
       }
+      // A refused SELECT on something LIST still shows — e.g. a namespace
+      // container lingering after its last child was deleted — would surface
+      // as a bare "Command failed". Say what it is instead.
+      const status = (err as { responseStatus?: string }).responseStatus;
+      if (status === "NO" || status === "BAD") await this.assertSelectableFolder(folder);
       throw err;
     }
+  }
+
+  /** Every listed mailbox's path and special use; empty when LIST fails. */
+  private static async listEntries(client: ImapFlow): Promise<MailboxEntry[]> {
+    try {
+      const listed = await client.list();
+      return Array.isArray(listed)
+        ? listed.map((mb) => ({
+            path: mb.path,
+            specialUse: mb.specialUse,
+            noSelect: mb.flags instanceof Set && (mb.flags.has("\\Noselect") || mb.flags.has("\\NonExistent")),
+          }))
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The real path for a name the server refused, or an error with the
+   * closest names. For use after an exact name failed.
+   */
+  private async resolveOrThrow(client: ImapFlow, name: string, kind: MailboxKind, what: string): Promise<string> {
+    const res = resolveMailboxName(name, await ImapService.listEntries(client), kind);
+    if (res.path) return res.path;
+    throw new Error(`${what} not found: ${name}.${didYouMean(res.suggestions)}`);
+  }
+
+  /**
+   * Check that each label to add exists, returning their real paths. A label
+   * the server doesn't know by that exact name is looked up by name, any
+   * case ("labels/work" for Labels/Work); otherwise the error names the
+   * closest labels. STATUS throws with mailboxMissing for a missing mailbox,
+   * which matters because imapflow's messageCopy only returns false and
+   * Bridge's bare "Command failed" would swallow the add.
+   */
+  private async existingLabels(client: ImapFlow, labels: string[]): Promise<string[]> {
+    const paths: string[] = [];
+    for (const label of labels) {
+      try {
+        await client.status(label, { messages: true });
+        paths.push(label);
+      } catch (err) {
+        if (!isMailboxMissingError(err)) throw err;
+        const res = resolveMailboxName(label, await ImapService.listEntries(client), "label");
+        if (!res.path) {
+          throw new Error(
+            `Label not found: ${label}.${didYouMean(res.suggestions)} Create it with create_label first.`,
+          );
+        }
+        paths.push(res.path);
+      }
+    }
+    return paths;
+  }
+
+  /**
+   * The real paths of labels to add, or the error the live add would give
+   * for a missing one. For dry runs (QA 2026-11-30 fx52: bulk_update_labels
+   * previewed adding a label that doesn't exist).
+   */
+  async checkLabels(labels: string[]): Promise<string[]> {
+    const paths = labels.map(toLabelPath);
+    for (const l of paths) validateFolderPath(l);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      return await this.existingLabels(client, paths);
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * A bare folder or label name ("Work") as its Folders/ or Labels/ path, so
+   * rename_folder and delete_folder accept names like the other tools (QA
+   * 2026-11-26). Namespaced paths pass through; ambiguity or a miss is left
+   * to the namespace check, with suggestions.
+   */
+  private async namespacedPath(path: string): Promise<string> {
+    if (/^(Folders|Labels)\//i.test(path)) return path;
+    if (/^(folders|labels)\/?$/i.test(path.trim())) {
+      throw new Error(
+        `"${path.trim()}" is a namespace container, not a folder or label: it holds them and can't itself be renamed or deleted. Name one under it (e.g. "${path.trim().replace(/\/$/, "")}/<name>"); run list_folders to see them.`,
+      );
+    }
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const entries = (await ImapService.listEntries(client)).filter((m) => /^(Folders|Labels)\//i.test(m.path));
+      const res = resolveMailboxName(path, entries, "any");
+      if (res.path) return res.path;
+      if (SYSTEM_MAILBOX_NAME.test(path.trim()) || path.includes("/")) {
+        throw new Error(
+          `"${path}" isn't a folder or label: rename_folder and delete_folder are restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes such as INBOX.${didYouMean(res.suggestions)}`,
+        );
+      }
+      throw new Error(`Folder or label "${path}" not found.${didYouMean(res.suggestions)}`);
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * After a MOVE into `destination` came back empty because no such mailbox
+   * exists, move into the mailbox the caller meant (e.g. "Work" for
+   * Folders/Work), re-applying the destination guards to it.
+   */
+  private async moveIntoResolvedDestination(
+    client: ImapFlow,
+    source: string,
+    uidSet: string,
+    destination: string,
+  ): Promise<{ result: Awaited<ReturnType<ImapFlow["messageMove"]>>; destination: string }> {
+    const resolved = await this.resolveOrThrow(client, destination, "folder", "Destination folder");
+    if (resolved === destination) return { result: false, destination };
+    assertMoveDestination(source, resolved);
+    this.log(`[IMAP] Destination "${destination}" resolved to "${resolved}"`);
+    return { result: await client.messageMove(uidSet, resolved, { uid: true }), destination: resolved };
   }
 
   /**
@@ -384,6 +797,20 @@ export class ImapService {
     // the `\Noselect` check instead of being mistaken for a selectable leaf.
     const looksSelectable = hasMessages || (hasNoChildren && hasLiveStatus);
     return !looksSelectable && (flagNoSelect || (mb.listed === false && !hasLiveStatus));
+  }
+
+  /**
+   * Connect, authenticate and log out — nothing else. Used by the doctor and
+   * the check_connection tool to test credentials without touching a mailbox.
+   * Rejects with the same tagged errors as every other operation.
+   */
+  async verifyConnection(): Promise<void> {
+    const client = this.createClient();
+    try {
+      await client.connect();
+    } finally {
+      await client.logout().catch(() => {});
+    }
   }
 
   /**
@@ -463,39 +890,106 @@ export class ImapService {
   }
 
   /**
-   * Fetch envelopes for a set of UIDs, sort by date descending, and return
-   * the top `limit` messages. When the candidate set exceeds MAX_ENVELOPE_FETCH
-   * we fall back to taking the highest UIDs as a heuristic.
+   * Sort key for "newest first": the server's INTERNALDATE (when the message
+   * arrived in the mailbox), falling back to the Date header. On Proton
+   * Bridge, UID order says nothing about age — a synced mailbox can hold
+   * May mail at UIDs 7–19 and November mail at UIDs 1 and 21–30 — so every
+   * "newest" decision goes through this key, never through UID order.
    */
-  private async fetchSortAndLimit(client: ImapFlow, uids: number[], limit: number): Promise<MessageSummary[]> {
-    if (uids.length === 0) return [];
+  private static dateKey(msg: { internalDate?: Date | string; envelope?: { date?: Date } }): number {
+    const internal = msg.internalDate ? new Date(msg.internalDate).getTime() : NaN;
+    if (!Number.isNaN(internal)) return internal;
+    return msg.envelope?.date?.getTime?.() ?? 0;
+  }
 
-    // For up to 500 UIDs, fetch all envelopes so date sort is exact.
-    // Beyond that, take the highest UIDs as an approximation.
-    const MAX_ENVELOPE_FETCH = 500;
-    const selectedUids = uids.length <= MAX_ENVELOPE_FETCH ? uids : uids.slice(-MAX_ENVELOPE_FETCH);
-    const fetchRange = selectedUids.join(",");
-
-    const messages: MessageSummary[] = [];
-    for await (const msg of client.fetch(fetchRange, { uid: true, envelope: true, flags: true }, { uid: true })) {
-      messages.push(this.toSummary(msg));
-    }
-
-    // Sort newest first by date, falling back to UID descending
-    messages.sort((a, b) => {
-      const da = a.date ? new Date(a.date).getTime() : 0;
-      const db = b.date ? new Date(b.date).getTime() : 0;
-      return da !== db ? db - da : b.uid - a.uid;
-    });
-    return messages.slice(0, limit);
+  /** Newest first by date key, ties broken by higher UID first. */
+  private static byDateDesc(a: { key: number; uid: number }, b: { key: number; uid: number }): number {
+    return a.key !== b.key ? b.key - a.key : b.uid - a.uid;
   }
 
   /**
-   * Fetch envelopes for the highest `limit` UIDs in `uids` and return them
-   * sorted by UID descending (arrival order, newest first).
+   * Return `uids` ordered newest first by date. Fetches only UID and
+   * INTERNALDATE, so it stays cheap on large folders (All Mail).
+   */
+  async uidsNewestFirst(client: ImapFlow, uids: number[]): Promise<Array<{ uid: number; key: number }>> {
+    if (uids.length === 0) return [];
+    const rows: Array<{ uid: number; key: number }> = [];
+    for await (const msg of client.fetch(uidSet(uids), { uid: true, internalDate: true }, { uid: true })) {
+      rows.push({ uid: msg.uid, key: ImapService.dateKey(msg) });
+    }
+    return rows.sort(ImapService.byDateDesc);
+  }
+
+  /**
+   * One page of `uids`, newest first by date, starting after `cursor`.
    *
-   * Unlike `fetchSortAndLimit` (date-sorted, with a 500-UID candidate cap),
-   * this selects the top `limit` UIDs *before* fetching, so it touches at most
+   * The cursor is the (date key, UID) of the last row of the previous page,
+   * so pages are contiguous in date order and nothing is skipped or repeated
+   * however UIDs relate to dates. (A UID-only cursor — "beforeUid = smallest
+   * UID on the page" — silently lost every older message with a higher UID.)
+   *
+   * Up to INLINE_ENVELOPE_LIMIT candidates are fetched with their envelopes
+   * in one round trip; above that, dates are fetched first and envelopes only
+   * for the page.
+   */
+  private async fetchDatePage(
+    client: ImapFlow,
+    uids: number[],
+    limit: number,
+    cursor?: PageCursor,
+    scope = "",
+  ): Promise<MessagePage> {
+    const total = uids.length;
+    if (total === 0) return { messages: [], total };
+    const after = (r: { key: number; uid: number }) =>
+      !cursor || r.key < cursor.key || (r.key === cursor.key && r.uid < cursor.uid);
+
+    if (total <= ImapService.INLINE_ENVELOPE_LIMIT) {
+      const rows: Array<{ key: number; uid: number; summary: MessageSummary }> = [];
+      for await (const msg of client.fetch(
+        uids.join(","),
+        { uid: true, envelope: true, flags: true, internalDate: true },
+        { uid: true },
+      )) {
+        rows.push({ key: ImapService.dateKey(msg), uid: msg.uid, summary: this.toSummary(msg) });
+      }
+      const remaining = rows.sort(ImapService.byDateDesc).filter(after);
+      const page = remaining.slice(0, limit);
+      return {
+        messages: page.map((r) => r.summary),
+        total,
+        nextCursor: remaining.length > limit ? encodeCursor(page[page.length - 1], scope) : undefined,
+      };
+    }
+
+    const remaining = (await this.uidsNewestFirst(client, uids)).filter(after);
+    const page = remaining.slice(0, limit);
+    const byUid = new Map<number, MessageSummary>();
+    if (page.length) {
+      for await (const msg of client.fetch(
+        page.map((r) => r.uid).join(","),
+        { uid: true, envelope: true, flags: true },
+        { uid: true },
+      )) {
+        byUid.set(msg.uid, this.toSummary(msg));
+      }
+    }
+    return {
+      messages: page.map((r) => byUid.get(r.uid)).filter((m): m is MessageSummary => !!m),
+      total,
+      nextCursor: remaining.length > limit ? encodeCursor(page[page.length - 1], scope) : undefined,
+    };
+  }
+
+  private static readonly INLINE_ENVELOPE_LIMIT = 500;
+
+  /**
+   * Fetch envelopes for the highest `limit` UIDs in `uids` and return them
+   * sorted by UID descending.
+   *
+   * UID order is the order messages were added to this mailbox, which on
+   * Bridge is unrelated to their dates (a sync can add old mail last). This
+   * selects the top `limit` UIDs *before* fetching, so it touches at most
    * `limit` envelopes and the result is a contiguous UID window. That makes
    * `beforeUid` pagination exact — each page is a clean UID range with no
    * skips or duplicates, even in folders where UID order disagrees with date
@@ -521,15 +1015,42 @@ export class ImapService {
     folder: string,
     limit: number,
     beforeUid?: number,
-    options?: { includeSnippet?: boolean; sortByUid?: boolean },
+    options?: { includeSnippet?: boolean; sortByUid?: boolean; cursor?: string },
   ): Promise<MessageSummary[]> {
+    return (await this.listMessagePage(folder, limit, beforeUid, options)).messages;
+  }
+
+  /**
+   * List one page of a folder.
+   *
+   * Default: newest first by date, paged with an opaque `cursor` taken from
+   * the previous page's `nextCursor`. `sortByUid`: highest UID first, paged
+   * with `beforeUid` (exact, but UID order is not date order on Bridge).
+   * `beforeUid` also works as a plain "UID < N" filter in date mode.
+   */
+  async listMessagePage(
+    folder: string,
+    limit: number,
+    beforeUid?: number,
+    options?: { includeSnippet?: boolean; sortByUid?: boolean; cursor?: string },
+  ): Promise<MessagePage> {
     validateFolderPath(folder);
+    if (options?.cursor !== undefined && options.sortByUid) {
+      throw new Error(
+        "cursor pages date order and can't be combined with sortByUid: true. To page by UID, pass beforeUid with sortByUid; to page by date, drop sortByUid.",
+      );
+    }
+    // beforeUid narrows the set being paged, so a cursor is only valid with the same one (QA 2026-11-30).
+    const scope = `list:${folder}${beforeUid !== undefined ? `:uid<${beforeUid}` : ""}`;
+    const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor, scope) : undefined;
     this.log(`[IMAP] Listing messages from ${folder}, limit ${limit}${beforeUid ? `, beforeUid ${beforeUid}` : ""}`);
     const client = this.createClient();
     try {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
+        // No UID is below 1, so there is nothing before it (and "1:0" is not a valid range).
+        if (beforeUid !== undefined && beforeUid <= 1) return { messages: [], total: 0 };
         let result: number[] | false;
         if (beforeUid) {
           result = await client.search({ uid: `1:${beforeUid - 1}` }, { uid: true });
@@ -538,19 +1059,21 @@ export class ImapService {
         }
         if (!result || result.length === 0) {
           await this.assertSelectableFolder(folder);
-          return [];
+          return { messages: [], total: 0 };
         }
 
-        // sortByUid: exact, skip-free pagination in UID (arrival) order.
-        // Default: date-sorted "newest first" — convenient, but its beforeUid
-        // pagination is approximate when UID order ≠ date order (see helper docs).
-        const messages = options?.sortByUid
-          ? await this.fetchUidsDescending(client, result, limit)
-          : await this.fetchSortAndLimit(client, result, limit);
-        if (options?.includeSnippet) {
-          await this.attachSnippets(client, messages);
+        let page: MessagePage;
+        if (options?.sortByUid) {
+          const messages = await this.fetchUidsDescending(client, result, limit);
+          const lowest = messages.length ? messages[messages.length - 1].uid : undefined;
+          page = { messages, total: result.length, nextBeforeUid: result.length > limit ? lowest : undefined };
+        } else {
+          page = await this.fetchDatePage(client, result, limit, cursor, scope);
         }
-        return messages;
+        if (options?.includeSnippet) {
+          await this.attachSnippets(client, page.messages);
+        }
+        return page;
       } finally {
         lock.release();
       }
@@ -568,7 +1091,9 @@ export class ImapService {
    * Prefers text/plain when available. Falls back to text/html with tags
    * stripped. Pass `preferHtml: true` to get raw HTML instead.
    *
-   * Body is truncated to `maxBodyLength` characters (default 50 000).
+   * Body is truncated to `maxBodyLength` characters (default 50 000), counted
+   * in UTF-16 code units like `originalLength`; the cut ends on a grapheme
+   * boundary, so it never splits an emoji.
    */
   async readMessage(
     folder: string,
@@ -637,7 +1162,7 @@ export class ImapService {
         let originalLength: number | undefined;
         if (body.length > maxLen) {
           originalLength = body.length;
-          body = body.slice(0, maxLen);
+          body = cutText(body, maxLen);
           truncated = true;
         }
 
@@ -653,6 +1178,7 @@ export class ImapService {
           from: formatAddress(msg.envelope?.from),
           to: formatAddress(msg.envelope?.to),
           cc: formatAddress(msg.envelope?.cc),
+          bcc: formatAddress(msg.envelope?.bcc),
           date: msg.envelope?.date?.toISOString() || "",
           messageId: msg.envelope?.messageId || "",
           flags: msg.flags ? [...msg.flags] : [],
@@ -694,13 +1220,16 @@ export class ImapService {
     // Throw at the query-build boundary so every caller (search, count, bulk,
     // top_senders) surfaces it the same way.
     assertSinceBeforeNotIdentical(criteria.since, criteria.before);
+    assertSizeRange(criteria.larger, criteria.smaller);
     const q: SearchObject = {};
     if (criteria.from) q.from = criteria.from;
     if (criteria.to) q.to = criteria.to;
     if (criteria.subject) q.subject = criteria.subject;
     if (criteria.body) q.body = criteria.body;
-    if (criteria.since) q.since = criteria.since;
-    if (criteria.before) q.before = criteria.before;
+    // One day wider than asked: Bridge compares SINCE in local time and
+    // BEFORE in UTC, so the exact range is applied afterwards (utcDateFilter).
+    if (criteria.since) q.since = shiftDate(criteria.since, -1);
+    if (criteria.before) q.before = shiftDate(criteria.before, 1);
     if (criteria.seen !== undefined) q.seen = criteria.seen;
     if (criteria.flagged !== undefined) q.flagged = criteria.flagged;
     if (criteria.larger !== undefined) q.larger = criteria.larger;
@@ -711,6 +1240,89 @@ export class ImapService {
     return q;
   }
 
+  /** Case- and Unicode-normalized text with runs of whitespace collapsed, for subject matching. */
+  private static normalizeForMatch(text: string): string {
+    return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+
+  /**
+   * Above this many candidates, a subject search first narrows server-side by
+   * one ASCII word instead of checking every subject on the client.
+   */
+  private static readonly SUBJECT_CLIENT_FILTER_LIMIT = 5_000;
+
+  /**
+   * Run SearchCriteria as an IMAP SEARCH and return matching UIDs (ascending).
+   *
+   * Every criteria-based path goes through here — search_messages,
+   * count_messages, top_senders and the bulk `match` resolvers — so they all
+   * agree on what matches. That matters most for the bulk paths: a search
+   * that matched *more* than the caller asked for would delete or move it.
+   *
+   * Subjects are matched here, not by the server. Proton Mail Bridge compares
+   * SEARCH SUBJECT against the raw RFC 2047-encoded header, where spaces are
+   * underscores and non-ASCII text is encoded: "retail comeback" never matches
+   * "☕ The retail comeback…" (but "retail_comeback" does), and "☕" or "émoji"
+   * never match at all. So candidates come from the other criteria and are
+   * kept only if their decoded subject contains the query. In very large
+   * candidate sets one plain-ASCII word of the query narrows the set
+   * server-side first; the decoded-subject check still decides.
+   */
+  private async searchByCriteria(client: ImapFlow, criteria: SearchCriteria): Promise<number[]> {
+    const subject = criteria.subject?.trim();
+    const base = this.buildSearchQuery({ ...criteria, subject: undefined });
+    const query: SearchObject = Object.keys(base).length ? base : { all: true };
+    const inRange = utcDateFilter(criteria.since, criteria.before);
+    if (!subject) {
+      const found = (await client.search(query, { uid: true })) || [];
+      return inRange ? this.keepByInternalDate(client, found, inRange) : found;
+    }
+
+    let candidates = (await client.search(query, { uid: true })) || [];
+    if (candidates.length > ImapService.SUBJECT_CLIENT_FILTER_LIMIT) {
+      const token = subject
+        .split(/\s+/)
+        .filter((w) => /^[\x21-\x7e]+$/.test(w))
+        .sort((a, b) => b.length - a.length)[0];
+      if (!token) {
+        throw new Error(
+          `This folder has more than ${ImapService.SUBJECT_CLIENT_FILTER_LIMIT} messages to check, and the subject "${subject}" has no plain-ASCII word to narrow them down on the server. Add another filter (from, since, before) or include an ASCII word from the subject.`,
+        );
+      }
+      candidates = (await client.search({ ...base, subject: token }, { uid: true })) || [];
+    }
+    if (candidates.length === 0) return [];
+
+    const needle = ImapService.normalizeForMatch(subject);
+    const matched: number[] = [];
+    for await (const msg of client.fetch(
+      uidSet(candidates),
+      { uid: true, envelope: true, internalDate: true },
+      { uid: true },
+    )) {
+      if (inRange && !inRange(msg.internalDate)) continue;
+      if (ImapService.normalizeForMatch(msg.envelope?.subject ?? "").includes(needle)) matched.push(msg.uid);
+    }
+    return matched.sort((a, b) => a - b);
+  }
+
+  /** The UIDs whose INTERNALDATE passes `inRange`, ascending. */
+  private async keepByInternalDate(
+    client: ImapFlow,
+    uids: number[],
+    inRange: (d: Date | string | undefined) => boolean,
+  ): Promise<number[]> {
+    if (uids.length === 0) return [];
+    const kept: number[] = [];
+    for await (const msg of client.fetch(uidSet(uids), { uid: true, internalDate: true }, { uid: true })) {
+      if (inRange(msg.internalDate)) kept.push(msg.uid);
+    }
+    return kept.sort((a, b) => a - b);
+  }
+
+  /** Attachment filters are applied to at most this many candidates, newest first by date. */
+  private static readonly ATTACHMENT_SCAN_LIMIT = 500;
+
   /**
    * Search messages in a folder by criteria.
    */
@@ -718,89 +1330,201 @@ export class ImapService {
     folder: string,
     criteria: SearchCriteria,
     limit: number,
-    options?: { includeSnippet?: boolean },
+    options?: { includeSnippet?: boolean; cursor?: string },
   ): Promise<MessageSummary[]> {
+    return (await this.searchMessagePage(folder, criteria, limit, options)).messages;
+  }
+
+  /**
+   * One page of search results, newest first by date; page on with
+   * `nextCursor`, as for listMessagePage.
+   *
+   * Attachment filters need each candidate's MIME structure, so they are
+   * checked on the newest ATTACHMENT_SCAN_LIMIT candidates by date and the
+   * page reports `scanLimited` when older candidates went unchecked.
+   */
+  async searchMessagePage(
+    folder: string,
+    criteria: SearchCriteria,
+    limit: number,
+    options?: { includeSnippet?: boolean; cursor?: string },
+  ): Promise<MessagePage & { scanLimited?: boolean }> {
     validateFolderPath(folder);
+    const scope = `search:${folder}:${JSON.stringify(criteria, Object.keys(criteria).sort())}`;
+    const cursor = options?.cursor !== undefined ? decodeCursor(options.cursor, scope) : undefined;
     this.log(`[IMAP] Searching in ${folder}`);
     const client = this.createClient();
     try {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
-        // hasAttachment, attachmentName, and attachmentType all require a
-        // bodyStructure post-filter. Coalesce them into one predicate so the
-        // SEARCH+FETCH+filter pipeline runs once.
-        const needsAttachmentScan = Boolean(
-          criteria.hasAttachment || criteria.attachmentName || criteria.attachmentType,
-        );
-        const query: SearchObject = this.buildSearchQuery({
+        const attachmentFilter =
+          criteria.hasAttachment !== undefined || criteria.attachmentName || criteria.attachmentType;
+        const result = await this.searchByCriteria(client, {
           ...criteria,
-          // None of the attachment predicates are native IMAP — drop them from the SEARCH.
+          // Not native IMAP; applied below from each message's MIME structure.
           hasAttachment: undefined,
           attachmentName: undefined,
           attachmentType: undefined,
-          // Apply a 5 KB size floor when filtering by attachment; it's a heuristic
-          // that drops messages too small to plausibly carry one. Previously
-          // 25 KB, which filtered out legitimate small attachments (text/JSON/
-          // tiny images) — particularly in Sent, where Proton stores
-          // compact copies that fit under the earlier threshold. The 500-
-          // candidate cap downstream still bounds worst-case bodyStructure fetch.
-          larger: needsAttachmentScan && criteria.larger === undefined ? 5_000 : criteria.larger,
         });
-
-        const result = await client.search(query, { uid: true });
-        if (!result || result.length === 0) {
+        if (result.length === 0) {
           await this.assertSelectableFolder(folder);
-          return [];
+          return { messages: [], total: 0 };
         }
 
-        if (needsAttachmentScan) {
+        let uids = result;
+        let scanLimited = false;
+        if (attachmentFilter) {
+          let candidates = result;
+          if (result.length > ImapService.ATTACHMENT_SCAN_LIMIT) {
+            candidates = (await this.uidsNewestFirst(client, result))
+              .slice(0, ImapService.ATTACHMENT_SCAN_LIMIT)
+              .map((r) => r.uid);
+            scanLimited = true;
+          }
           const nameNeedle = criteria.attachmentName?.toLowerCase();
           const typeNeedle = criteria.attachmentType?.toLowerCase();
-          // For attachment filters, do a single combined fetch (envelope + flags + bodyStructure)
-          // so we can post-filter without a second round trip. Cap candidates at 500.
-          const candidates = result.length <= 500 ? result : result.slice(-500);
-          const summaries: MessageSummary[] = [];
-          const matched = new Set<number>();
+          const matched: number[] = [];
           for await (const msg of client.fetch(
             candidates.join(","),
-            { uid: true, envelope: true, flags: true, bodyStructure: true },
+            { uid: true, bodyStructure: true },
             { uid: true },
           )) {
-            summaries.push(this.toSummary(msg));
-            if (!msg.bodyStructure) continue;
-            // strict: true → only Content-Disposition: attachment parts count,
-            // not inline-rendered images. Newsletters with banner images would
-            // otherwise be reported as "has attachments" in the user-intuitive
-            // sense.
-            const attachments = ImapService.extractAttachments(msg.bodyStructure as MessageStructureObject, {
-              strict: true,
-            });
-            if (attachments.length === 0) continue;
-            const passes = attachments.some(
-              (a) =>
-                (!nameNeedle || a.filename.toLowerCase().includes(nameNeedle)) &&
-                (!typeNeedle || a.contentType.toLowerCase().startsWith(typeNeedle)),
-            );
-            if (passes) matched.add(msg.uid);
+            const parts = msg.bodyStructure
+              ? ImapService.extractAttachments(msg.bodyStructure as MessageStructureObject)
+              : [];
+            if (ImapService.matchesAttachmentFilter(parts, criteria.hasAttachment, nameNeedle, typeNeedle)) {
+              matched.push(msg.uid);
+            }
           }
-          summaries.sort((a, b) => {
-            const da = a.date ? new Date(a.date).getTime() : 0;
-            const db = b.date ? new Date(b.date).getTime() : 0;
-            return da !== db ? db - da : b.uid - a.uid;
-          });
-          const filtered = summaries.filter((m) => matched.has(m.uid)).slice(0, limit);
-          if (options?.includeSnippet) {
-            await this.attachSnippets(client, filtered);
-          }
-          return filtered;
+          uids = matched.sort((a, b) => a - b);
+          if (uids.length === 0) return { messages: [], total: 0, scanLimited };
         }
 
-        const messages = await this.fetchSortAndLimit(client, result, limit);
+        const page = await this.fetchDatePage(client, uids, limit, cursor, scope);
         if (options?.includeSnippet) {
-          await this.attachSnippets(client, messages);
+          await this.attachSnippets(client, page.messages);
         }
-        return messages;
+        return { ...page, scanLimited };
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * The attachment filters, over the same parts read_message and
+   * list_attachments show:
+   *  - hasAttachment counts real attachments only, not inline parts (a
+   *    newsletter's logo and banner images don't make it "have attachments");
+   *    `false` selects messages without one.
+   *  - attachmentName / attachmentType match any part, inline included, so a
+   *    file shown in read_message can always be found by its name or type.
+   */
+  private static matchesAttachmentFilter(
+    parts: AttachmentMeta[],
+    hasAttachment: boolean | undefined,
+    nameNeedle: string | undefined,
+    typeNeedle: string | undefined,
+  ): boolean {
+    if (hasAttachment !== undefined && parts.some((p) => !p.inline) !== hasAttachment) return false;
+    if (!nameNeedle && !typeNeedle) return true;
+    return parts.some(
+      (p) =>
+        (!nameNeedle || p.filename.toLowerCase().includes(nameNeedle)) &&
+        (!typeNeedle || p.contentType.toLowerCase().startsWith(typeNeedle)),
+    );
+  }
+
+  /**
+   * The labels a message carries. Bridge exposes labels only as Labels/*
+   * mailboxes, not as flags, so this searches each one for the Message-ID:
+   * one SELECT + SEARCH per label, which is why read_message only does it on
+   * request (QA 2026-11-25 pain point 9).
+   */
+  async labelsForMessage(messageId: string): Promise<string[]> {
+    if (!messageId) return [];
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const labels = (await ImapService.listEntries(client)).map((m) => m.path).filter((p) => /^labels\/./i.test(p));
+      const found: string[] = [];
+      for (const label of labels) {
+        try {
+          const lock = await client.getMailboxLock(label, { readOnly: true });
+          try {
+            const hits = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+            if (hits && hits.length) found.push(label);
+          } finally {
+            lock.release();
+          }
+        } catch {
+          // A label that can't be opened can't be checked; skip it.
+        }
+      }
+      return found;
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * A message's raw source and its envelope (decoded subject and addresses,
+   * Bcc included), for sending a saved draft.
+   */
+  async fetchMessageSource(
+    folder: string,
+    uid: number,
+  ): Promise<{
+    source: Buffer;
+    subject: string;
+    from: string;
+    to: string;
+    cc: string;
+    bcc: string;
+    messageId: string;
+  }> {
+    validateFolderPath(folder);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const lock = await this.lockFolder(client, folder);
+      try {
+        const msg = await client.fetchOne(String(uid), { uid: true, envelope: true, source: true }, { uid: true });
+        if (!msg || !msg.source) throw new Error(`Message UID ${uid} not found in ${folder}`);
+        const env = msg.envelope;
+        return {
+          source: msg.source,
+          subject: env?.subject ?? "",
+          from: formatAddress(env?.from),
+          to: formatAddress(env?.to),
+          cc: formatAddress(env?.cc),
+          bcc: formatAddress(env?.bcc),
+          messageId: env?.messageId ?? "",
+        };
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * Summaries (date, sender, subject) of up to `max` of `uids`, newest first,
+   * so a dry-run can show what it would touch instead of bare UIDs.
+   */
+  async describeUids(folder: string, uids: number[], max = 50): Promise<MessageSummary[]> {
+    validateFolderPath(folder);
+    if (uids.length === 0) return [];
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const lock = await this.lockFolder(client, folder);
+      try {
+        return (await this.fetchDatePage(client, uids, max)).messages;
       } finally {
         lock.release();
       }
@@ -827,9 +1551,7 @@ export class ImapService {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
-        const query = this.buildSearchQuery(criteria);
-        const result = await client.search(query, { uid: true });
-        return result || [];
+        return await this.searchByCriteria(client, criteria);
       } finally {
         lock.release();
       }
@@ -860,20 +1582,6 @@ export class ImapService {
   }
 
   /**
-   * Walk a message body structure and collect attachment-like parts.
-   *
-   * Two modes:
-   *  - `strict: false` (default) — treats both `Content-Disposition: attachment`
-   *    and non-text `inline` parts (typically inline images) as attachments.
-   *    Used by `list_attachments` / `download_attachment` / `read_message`
-   *    so callers can still extract inline images embedded in HTML newsletters.
-   *  - `strict: true` — only emits parts with `Content-Disposition: attachment`.
-   *    Used by `searchMessages`'s `hasAttachment` post-filter so newsletters
-   *    with inline banners aren't reported as carrying "attachments" in the
-   *    user-intuitive sense (without it, inbox newsletters with banner images
-   *    are falsely flagged as attachment-bearing).
-   */
-  /**
    * Estimate the decoded (real file) size from the IMAP-reported encoded octet
    * count. IMAP reports the size of the part *as encoded*. For base64 that's
    * inflated: standard MIME wraps base64 at 76 chars + CRLF (78 chars/line) and
@@ -893,36 +1601,57 @@ export class ImapService {
       // it (observed +1 over and −2 under on real attachments), since
       // the true count depends on padding and exact line wrapping we don't have
       // without the bytes. Close enough for display/budgeting; surfaced with `~`.
+      // A part shorter than one line has no line breaks to discount: 4 chars
+      // -> 3 bytes. Scaling it by 76/78 showed a 3-byte file as ~2 (QA
+      // 2026-11-27). Longer parts keep the wrapped-line estimate, which
+      // matched sizes observed on Bridge exactly.
+      if (encodedSize < 78) return Math.floor((encodedSize * 3) / 4);
       return Math.floor((encodedSize * 76 * 3) / (78 * 4));
     }
     return encodedSize;
   }
 
-  private static extractAttachments(
-    structure: MessageStructureObject,
-    options: { strict?: boolean } = {},
-  ): AttachmentMeta[] {
+  /**
+   * Collect a message's file parts: everything read_message and
+   * list_attachments show, and what the search filters match against.
+   *
+   * A leaf part counts when it is marked `attachment`, or carries a filename
+   * (Content-Disposition filename or Content-Type name) and isn't the text
+   * body, or is a non-text `inline` part such as an embedded image. Embedded
+   * parts are flagged `inline` so callers can tell a logo in the body from a
+   * file someone attached.
+   */
+  private static extractAttachments(structure: MessageStructureObject): AttachmentMeta[] {
     const attachments: AttachmentMeta[] = [];
-    const strict = options.strict ?? false;
+    const type = (structure.type || "").toLowerCase();
+    const filename = structure.dispositionParameters?.filename || structure.parameters?.name;
+    const isLeaf = !structure.childNodes?.length && !type.startsWith("multipart/");
+    const isBodyText = (type === "text/plain" || type === "text/html") && !filename;
+    const counts =
+      isLeaf &&
+      (structure.disposition === "attachment" ||
+        (!!filename && !isBodyText) ||
+        (structure.disposition === "inline" && !!type && !type.startsWith("text/")));
 
-    const isAttached =
-      structure.disposition === "attachment" ||
-      (!strict && structure.disposition === "inline" && structure.type && !structure.type.startsWith("text/"));
-
-    if (isAttached) {
+    if (counts) {
       const encodedSize = structure.size || 0;
       attachments.push({
         partNumber: structure.part || "",
-        filename: structure.dispositionParameters?.filename || structure.parameters?.name || "unnamed",
-        contentType: structure.type || "application/octet-stream",
+        // Sender-controlled and printed outside the untrusted-content fence:
+        // one line, no path, no bidi tricks (release review 2026-11-30).
+        filename: filename ? sanitizeFilename(filename) : "unnamed",
+        contentType: /^[\w.+-]+\/[\w.+-]+/.exec(structure.type ?? "")?.[0] ?? "application/octet-stream",
         size: ImapService.decodedSizeEstimate(encodedSize, structure.encoding),
         encodedSize,
+        // Embedded in the body: marked inline, or unmarked and nameless. An
+        // unmarked part with a filename is a file someone attached.
+        inline: structure.disposition === "inline" || (!structure.disposition && !filename),
       });
     }
 
     if (structure.childNodes) {
       for (const child of structure.childNodes) {
-        attachments.push(...ImapService.extractAttachments(child, options));
+        attachments.push(...ImapService.extractAttachments(child));
       }
     }
 
@@ -940,7 +1669,7 @@ export class ImapService {
     folder: string,
     uid: number,
     partNumber: string,
-    options: { maxInlineBytes?: number } = {},
+    options: { maxInlineBytes?: number; downloadDirConfigured?: boolean } = {},
   ): Promise<{ content: string; contentType: string; filename: string }> {
     validateFolderPath(folder);
     validatePartNumber(partNumber);
@@ -969,12 +1698,14 @@ export class ImapService {
         // per-response token ceiling on top. Refuse before the download instead
         // of emitting base64 the caller's framework will reject.
         if (options.maxInlineBytes && matchedPart.encodedSize > options.maxInlineBytes) {
+          // Short enough not to be cut off by error truncation, and only
+          // telling the caller to configure a folder when none is set
+          // (QA 2026-11-27).
           throw new Error(
-            `Attachment is ~${matchedPart.size} bytes (${matchedPart.encodedSize} bytes base64-encoded for inline transport, which exceeds the ${options.maxInlineBytes}-byte inline cap; the MCP framework's own per-response token cap may reject even smaller payloads). ` +
-              `To download larger files, set ALLOW_FILE_DOWNLOAD_DIR in your MCP client config and pass \`saveTo\`. ` +
-              `Example for Claude Desktop (claude_desktop_config.json): ` +
-              `\`"env": { "ALLOW_FILE_DOWNLOAD_DIR": "/Users/you/proton-attachments" }\` — then call \`download_attachment\` with \`saveTo: "filename.ext"\` to write the bytes there and get the file path back instead of inline base64. ` +
-              `Or call \`list_attachments\` first to confirm the size if you intentionally want the inline payload.`,
+            `Attachment is ~${matchedPart.size} bytes, too large to return inline (limit ${options.maxInlineBytes} bytes base64-encoded). ` +
+              (options.downloadDirConfigured
+                ? "Pass `saveTo` (a file name inside ALLOW_FILE_DOWNLOAD_DIR) to save it to disk instead."
+                : "Ask the user to set ALLOW_FILE_DOWNLOAD_DIR to a folder, then pass `saveTo` to save it there."),
           );
         }
 
@@ -993,8 +1724,10 @@ export class ImapService {
         const fullBuffer = Buffer.concat(chunks);
         return {
           content: fullBuffer.toString("base64"),
-          contentType: meta.contentType || "application/octet-stream",
-          filename: meta.filename || "unnamed",
+          // The part's own headers, decoded: sanitized like extractAttachments'
+          // names, since tool output prints them (release review 2026-11-30).
+          contentType: /^[\w.+-]+\/[\w.+-]+/.exec(meta.contentType ?? "")?.[0] ?? "application/octet-stream",
+          filename: meta.filename ? sanitizeFilename(meta.filename) : "unnamed",
         };
       } finally {
         lock.release();
@@ -1028,7 +1761,7 @@ export class ImapService {
   private async existingUidSet(client: ImapFlow, uids: number[]): Promise<Set<number>> {
     if (uids.length === 0) return new Set();
     const existing = new Set<number>();
-    for await (const msg of client.fetch(uids.join(","), { uid: true }, { uid: true })) {
+    for await (const msg of client.fetch(uidSet(uids), { uid: true }, { uid: true })) {
       existing.add(msg.uid);
     }
     return existing;
@@ -1067,9 +1800,359 @@ export class ImapService {
   /**
    * Move a message to a different folder.
    */
+  /**
+   * Bridge's identity for a message (X-Pm-Internal-Id). Mailbox copies of
+   * one message share it; separate messages with the same Message-ID, such
+   * as alias deliveries or a self-sent message's Sent and received copies,
+   * don't (confirmed with a live header probe, 2026-11-26). Undefined when
+   * the header is missing, e.g. on a non-Bridge server.
+   */
+  private async internalIds(client: ImapFlow, uids: number[]): Promise<Map<number, string>> {
+    const ids = new Map<number, string>();
+    if (uids.length === 0) return ids;
+    for await (const msg of client.fetch(uidSet(uids), { uid: true, headers: ["x-pm-internal-id"] }, { uid: true })) {
+      const id = parseInternalId(msg.headers);
+      if (id) ids.set(msg.uid, id);
+    }
+    return ids;
+  }
+
+  /**
+   * Same-message copies of (folder, uid) in `folders`: candidates found by
+   * Message-ID, kept only if their X-Pm-Internal-Id matches. Never matches on
+   * Message-ID alone.
+   */
+  private async sameMessageCopies(folder: string, uid: number, folders: string[]): Promise<MailboxCopy[]> {
+    const client = this.createClient();
+    try {
+      await client.connect();
+      let messageId: string | undefined;
+      let id: string | undefined;
+      const lock = await this.lockFolder(client, folder);
+      try {
+        const msg = await client.fetchOne(String(uid), { uid: true, envelope: true }, { uid: true });
+        if (!msg) throw new Error(`Message UID ${uid} not found in ${folder}`);
+        messageId = msg.envelope?.messageId;
+        id = (await this.internalIds(client, [uid])).get(uid);
+      } finally {
+        lock.release();
+      }
+      if (!messageId || !id) return [];
+      const copies: MailboxCopy[] = [];
+      for (const other of folders) {
+        if (other === folder) continue;
+        let otherLock;
+        try {
+          otherLock = await client.getMailboxLock(other);
+        } catch {
+          continue;
+        }
+        try {
+          const hits = (await client.search({ header: { "Message-ID": messageId } }, { uid: true })) || [];
+          for (const [u, otherId] of await this.internalIds(client, hits)) {
+            if (otherId === id) copies.push({ folder: other, uid: u });
+          }
+        } finally {
+          otherLock.release();
+        }
+      }
+      return copies;
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * For a message in INBOX or Sent, the same message's copy in the other one.
+   * Only the same Proton message (same X-Pm-Internal-Id) counts: a self-sent
+   * message's Sent and received copies are two messages, and acting on one
+   * doesn't change the other. Advisory; never blocks the action.
+   */
+  async findCounterpartCopy(folder: string, uid: number): Promise<MailboxCopy | undefined> {
+    try {
+      const sent = (await this.getSpecialFolders()).sent ?? "Sent";
+      const other = folder.toUpperCase() === "INBOX" ? sent : folder === sent ? "INBOX" : undefined;
+      if (!other) return undefined;
+      return (await this.sameMessageCopies(folder, uid, [other]))[0];
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * findCounterpartCopy for a bulk selection, on one connection: the same
+   * messages' copies in the other of INBOX and Sent. Checks the first `cap`
+   * UIDs (`checked` says how many). Advisory; never blocks the action
+   * (QA 2026-11-30 Pace: bulk_move from INBOX silently took a Sent copy along).
+   */
+  async findCounterpartCopies(
+    folder: string,
+    uids: number[],
+    cap = 50,
+  ): Promise<{ copies: MailboxCopy[]; checked: number }> {
+    const none = { copies: [], checked: 0 };
+    try {
+      const sent = (await this.getSpecialFolders()).sent ?? "Sent";
+      const other = folder.toUpperCase() === "INBOX" ? sent : folder === sent ? "INBOX" : undefined;
+      if (!other || uids.length === 0) return none;
+      const checked = uids.slice(0, cap);
+      const client = this.createClient();
+      try {
+        await client.connect();
+        const ids = new Set<string>();
+        const messageIds = new Set<string>();
+        const lock = await this.lockFolder(client, folder);
+        try {
+          for await (const msg of client.fetch(
+            uidSet(checked),
+            { uid: true, envelope: true, headers: ["x-pm-internal-id"] },
+            { uid: true },
+          )) {
+            const id = parseInternalId(msg.headers);
+            if (id && msg.envelope?.messageId) {
+              ids.add(id);
+              messageIds.add(msg.envelope.messageId);
+            }
+          }
+        } finally {
+          lock.release();
+        }
+        const copies: MailboxCopy[] = [];
+        if (messageIds.size === 0) return { copies, checked: checked.length };
+        const otherLock = await client.getMailboxLock(other);
+        try {
+          const hits = new Set<number>();
+          for (const messageId of messageIds) {
+            for (const u of (await client.search({ header: { "Message-ID": messageId } }, { uid: true })) || []) {
+              hits.add(u);
+            }
+          }
+          for (const [u, id] of await this.internalIds(client, [...hits])) {
+            if (ids.has(id)) copies.push({ folder: other, uid: u });
+          }
+        } finally {
+          otherLock.release();
+        }
+        return { copies, checked: checked.length };
+      } finally {
+        await client.logout().catch(() => {});
+      }
+    } catch {
+      return none;
+    }
+  }
+
+  /**
+   * The real folder and UID of a message seen through All Mail or Starred,
+   * or undefined when it is in no folder at all (only in All Mail, which
+   * 1.x's folder deletes and permanent deletes left behind). Bridge refuses
+   * moves and expunges out of those views (QA 2026-11-26), so actions start
+   * from the storage folder, or file a folderless message with fileFromView.
+   */
+  async resolveRealCopy(folder: string, uid: number): Promise<MailboxCopy | undefined> {
+    const client = this.createClient();
+    let candidates: string[];
+    try {
+      await client.connect();
+      candidates = (await ImapService.listEntries(client)).filter((m) => !isViewMailbox(m)).map((m) => m.path);
+    } finally {
+      await client.logout().catch(() => {});
+    }
+    return (await this.sameMessageCopies(folder, uid, candidates))[0];
+  }
+
+  /**
+   * A move/delete destination as the server spells it ("Work" ->
+   * Folders/Work, "archive" -> Archive), checked by the move guards. Used on
+   * the All Mail / Starred path, where the move itself can't resolve it.
+   */
+  async resolveDestination(destination: string): Promise<string> {
+    validateFolderPath(destination);
+    assertFolderDestination(destination);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      const entries = await ImapService.listEntries(client);
+      // No LIST (it failed): leave the name to the move, which checks it.
+      if (entries.length === 0) return destination;
+      if (entries.some((m) => m.path === destination && !m.noSelect)) return destination;
+      const resolved = await this.resolveOrThrow(client, destination, "folder", "Destination folder");
+      assertFolderDestination(resolved);
+      return resolved;
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * What a move or delete of an All Mail / Starred UID into `destination`
+   * will do, without doing it: act on its real copy, nothing (the real copy
+   * is already there), or file it (it's in no folder). Dry runs use this so
+   * they predict the live run.
+   */
+  async planFromView(
+    folder: string,
+    uid: number,
+    destination: string,
+  ): Promise<{ kind: "real" | "already" | "folderless"; copy?: MailboxCopy }> {
+    const real = await this.resolveRealCopy(folder, uid);
+    if (!real) return { kind: "folderless" };
+    return { kind: real.folder === destination ? "already" : "real", copy: real };
+  }
+
+  /**
+   * What move_message / delete_message would do, without doing it. Runs the
+   * live path's checks in the same order (folder, destination, existence;
+   * All Mail and Starred through planFromView), so a dry run fails where the
+   * live run would and otherwise predicts it (QA 2026-11-30).
+   */
+  async previewMessageAction(
+    folder: string,
+    uid: number,
+    action: { kind: "move"; destination: string } | { kind: "trash" } | { kind: "permanent" },
+  ): Promise<MessageActionPlan> {
+    validateFolderPath(folder);
+    const trash = (await this.getSpecialFolders()).trash ?? "Trash";
+    let target = trash;
+    if (action.kind === "move") {
+      validateFolderPath(action.destination);
+      if (!isAggregateView(folder)) assertMoveDestination(folder, action.destination);
+      target = await this.resolveDestination(action.destination);
+      if (!isAggregateView(folder)) assertMoveDestination(folder, target);
+    }
+    const inTrash = folder.toLowerCase() === trash.toLowerCase() || folder.toLowerCase() === "trash";
+    // The live soft delete refuses a Trash source before looking the UID up.
+    if (action.kind === "trash" && inTrash && !isAggregateView(folder)) {
+      return { uid, from: folder, target: trash, already: true };
+    }
+    const [row] = await this.describeUids(folder, [uid], 1);
+    if (!row) throw new Error(`Message UID ${uid} not found in ${folder}`);
+    if (isAggregateView(folder)) {
+      const plan = await this.planFromView(folder, uid, target);
+      return {
+        uid,
+        row,
+        from: plan.copy?.folder ?? folder,
+        target,
+        already: plan.kind === "already" && action.kind !== "permanent",
+        viaTrash: action.kind === "permanent" && plan.kind !== "already",
+        viewCopy: plan.copy,
+        folderless: plan.kind === "folderless",
+      };
+    }
+    return {
+      uid,
+      row,
+      from: folder,
+      target,
+      viaTrash: action.kind === "permanent" && !inTrash,
+      counterpart: action.kind === "permanent" ? undefined : await this.findCounterpartCopy(folder, uid),
+    };
+  }
+
+  /**
+   * Carry out planFromView for a move into `destination` (already resolved):
+   * moves the real copy, reports one already there, or files a folderless
+   * message. Returns where the message is now.
+   */
+  async moveFromView(
+    folder: string,
+    uid: number,
+    destination: string,
+  ): Promise<{ kind: "moved" | "already" | "filed"; copy: MailboxCopy }> {
+    const plan = await this.planFromView(folder, uid, destination);
+    if (plan.kind === "already") return { kind: "already", copy: plan.copy! };
+    if (plan.kind === "folderless") return { kind: "filed", copy: await this.fileFromView(folder, uid, destination) };
+    const moved = await this.moveMessage(plan.copy!.folder, plan.copy!.uid, destination);
+    if (!moved.success) throw new Error(`the server didn't confirm moving it from ${plan.copy!.folder}`);
+    return { kind: "moved", copy: { folder: moved.destination, uid: moved.newUid ?? 0 } };
+  }
+
+  /**
+   * Delete an All Mail / Starred UID: to Trash, or for good (through Trash).
+   * Acts on the real copy, or files a folderless message into Trash first.
+   */
+  async deleteFromView(
+    folder: string,
+    uid: number,
+    permanent: boolean,
+  ): Promise<{ kind: "moved" | "already" | "filed" | "deleted"; copy: MailboxCopy }> {
+    const trash = (await this.getSpecialFolders()).trash ?? "Trash";
+    if (!permanent) return this.moveFromView(folder, uid, trash);
+    const plan = await this.planFromView(folder, uid, trash);
+    const from = plan.copy ?? (await this.fileFromView(folder, uid, trash));
+    const result = await this.permanentlyDelete(from.folder, [from.uid]);
+    if (result.failed.length || result.notFound.length) {
+      throw new Error(`the server didn't confirm it was deleted from ${result.trash}`);
+    }
+    return { kind: "deleted", copy: from };
+  }
+
+  /**
+   * File a message that is in no folder: COPY it from the view into
+   * `destination` and confirm, by X-Pm-Internal-Id, that the same message
+   * arrived. A live probe (2026-11-27) showed Bridge accepts this COPY and
+   * keeps the message's identity. Returns its UID there.
+   */
+  async fileFromView(folder: string, uid: number, destination: string): Promise<MailboxCopy> {
+    validateFolderPath(destination);
+    assertFolderDestination(destination);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      let id: string | undefined;
+      let messageId: string | undefined;
+      let copied: Awaited<ReturnType<ImapFlow["messageCopy"]>>;
+      const lock = await this.lockFolder(client, folder);
+      try {
+        const msg = await client.fetchOne(
+          String(uid),
+          { uid: true, envelope: true, headers: ["x-pm-internal-id"] },
+          { uid: true },
+        );
+        if (!msg) throw new Error(`Message UID ${uid} not found in ${folder}`);
+        id = parseInternalId(msg.headers);
+        messageId = msg.envelope?.messageId;
+        copied = await client.messageCopy(String(uid), destination, { uid: true });
+      } finally {
+        lock.release();
+      }
+      if (copied === false) {
+        // Seen live (2026-11-30): a message deleted moments earlier stays
+        // listed in All Mail, but the server refuses to copy it.
+        throw new Error(
+          `Couldn't file UID ${uid} from ${folder} into ${destination}: the server refused the copy. If it was just deleted or moved, ${folder} can keep listing it for a minute or two; list ${folder} again before retrying.`,
+        );
+      }
+      const mapped = copied.uidMap?.get(uid);
+      const destLock = await this.lockFolder(client, destination);
+      try {
+        const candidates =
+          mapped !== undefined
+            ? [mapped]
+            : messageId
+              ? (await client.search({ header: { "Message-ID": messageId } }, { uid: true })) || []
+              : [];
+        const ids = await this.internalIds(client, candidates);
+        const match = candidates.find((u) => !id || ids.get(u) === id);
+        if (match === undefined) {
+          throw new Error(
+            `Copied UID ${uid} into ${destination}, but couldn't confirm it arrived there. Check ${destination}.`,
+          );
+        }
+        return { folder: destination, uid: match };
+      } finally {
+        destLock.release();
+      }
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
   async moveMessage(folder: string, uid: number, destination: string): Promise<MoveResult> {
     validateFolderPath(folder);
     validateFolderPath(destination);
+    assertMoveDestination(folder, destination);
     this.log(`[IMAP] Moving UID ${uid} from ${folder} to ${destination}`);
     const client = this.createClient();
     try {
@@ -1077,20 +2160,26 @@ export class ImapService {
       const lock = await this.lockFolder(client, folder);
       try {
         await this.assertUidExists(client, folder, uid);
-        const result = await client.messageMove(String(uid), destination, { uid: true });
+        let result = await client.messageMove(String(uid), destination, { uid: true });
         if (result === false) {
           // imapflow's messageMove swallows the COPY error (copy.js:42-46) and just returns
-          // false. To give the caller a meaningful message when the destination is missing,
-          // probe with status() — it throws with mailboxMissing when the mailbox doesn't exist.
+          // false. Probe with status() — it throws with mailboxMissing when the mailbox
+          // doesn't exist — and then move into the mailbox the caller meant, or say what's there.
+          let missing = false;
           try {
             await client.status(destination, { messages: true });
           } catch (err) {
-            if (isMailboxMissingError(err)) {
-              throw new Error(`Destination folder not found: ${destination}`);
-            }
-            // Probe itself failed for another reason — fall through to generic failure.
+            missing = isMailboxMissingError(err);
           }
-          return { success: false, destination };
+          if (missing) {
+            ({ result, destination } = await this.moveIntoResolvedDestination(
+              client,
+              folder,
+              String(uid),
+              destination,
+            ));
+          }
+          if (result === false) return { success: false, destination };
         }
         const newUid = result.uidMap?.get(uid);
         return { success: true, newUid, destination };
@@ -1114,7 +2203,11 @@ export class ImapService {
       const lock = await this.lockFolder(client, folder);
       try {
         await this.assertUidExists(client, folder, uid);
-        return await client.messageDelete(String(uid), { uid: true });
+        const ok = await client.messageDelete(String(uid), { uid: true });
+        // messageDelete is STORE +\Deleted then EXPUNGE. If the expunge was
+        // refused, don't leave the message marked \Deleted (QA 2026-11-26).
+        if (!ok) await client.messageFlagsRemove(String(uid), ["\\Deleted"], { uid: true }).catch(() => {});
+        return ok;
       } finally {
         lock.release();
       }
@@ -1144,6 +2237,7 @@ export class ImapService {
   ): Promise<{ added: string[]; removed: string[]; notApplied: string[] }> {
     validateFolderPath(folder);
     this.log(`[IMAP] Updating flags for UID ${uid} in ${folder}`);
+    assertNoFlagOverlap(flagsToAdd, flagsToRemove);
     const client = this.createClient();
     try {
       await client.connect();
@@ -1203,12 +2297,9 @@ export class ImapService {
     labelsToRemove: string[],
   ): Promise<{ added: string[]; removed: string[]; notApplied: string[] }> {
     validateFolderPath(folder);
-    for (const l of [...labelsToAdd, ...labelsToRemove]) {
-      if (!/^Labels\//.test(l)) {
-        throw new Error(`Label paths must start with "Labels/" (got: "${l}")`);
-      }
-      validateFolderPath(l);
-    }
+    labelsToAdd = labelsToAdd.map(toLabelPath);
+    labelsToRemove = labelsToRemove.map(toLabelPath);
+    for (const l of [...labelsToAdd, ...labelsToRemove]) validateFolderPath(l);
     this.log(`[IMAP] Updating labels for UID ${uid} in ${folder} (+${labelsToAdd.length}, -${labelsToRemove.length})`);
 
     const client = this.createClient();
@@ -1232,16 +2323,7 @@ export class ImapService {
         // messageCopy returns `false` (rather than throws) for missing
         // destinations, and Proton Mail Bridge returns a bare "Command
         // failed" without `mailboxMissing` — both would silently swallow.
-        for (const label of labelsToAdd) {
-          try {
-            await client.status(label, { messages: true });
-          } catch (err) {
-            if (isMailboxMissingError(err)) {
-              throw new Error(`Label not found: ${label}`);
-            }
-            throw err;
-          }
-        }
+        labelsToAdd = await this.existingLabels(client, labelsToAdd);
 
         for (const label of labelsToAdd) {
           const result = await client.messageCopy(String(uid), label, { uid: true });
@@ -1333,15 +2415,20 @@ export class ImapService {
       const lock = await this.lockFolder(client, folder);
       try {
         const query: SearchObject = { seen: false };
-        if (olderThan) query.before = olderThan;
+        if (olderThan) query.before = shiftDate(olderThan, 1);
 
-        const result = await client.search(query, { uid: true });
-        if (!result || result.length === 0) return 0;
+        const found = (await client.search(query, { uid: true })) || [];
+        const inRange = utcDateFilter(undefined, olderThan);
+        const result = inRange ? await this.keepByInternalDate(client, found, inRange) : found;
+        if (!result || result.length === 0) {
+          // Same guard as list/search: "Labels" isn't a mailbox with nothing unread.
+          await this.assertSelectableFolder(folder);
+          return 0;
+        }
 
         if (options.dryRun) return result.length;
 
-        const uidRange = result.join(",");
-        await client.messageFlagsAdd(uidRange, ["\\Seen"], { uid: true });
+        await client.messageFlagsAdd(uidSet(result), ["\\Seen"], { uid: true });
         return result.length;
       } finally {
         lock.release();
@@ -1386,9 +2473,28 @@ export class ImapService {
    * Returns `uid: undefined` when the lookup didn't converge — the caller should
    * surface that as a best-effort miss, not an error.
    */
+  /**
+   * Sent-copy lookup schedules (waits between attempts). SMTP accepting the
+   * message is the success condition; the lookup only confirms it. "quick"
+   * (the default) gives up after ~5 s so a send doesn't hold the tool call for
+   * the ~30 s Proton can take to file the copy (Mate run 2026-11-29: most of
+   * every send was this wait); "wait" keeps the full ~30 s window.
+   *
+   * Live probe (2026-11-29, 3 self-sends): the copy appeared in Sent 14-25 s
+   * after SMTP accepted it, at the same moment on a held connection, after a
+   * NOOP and on a fresh connection, so the view isn't stale; Proton is just
+   * slow to file it. The old growing backoff (checks at 12.7, 20.2, 30.2 s)
+   * then found a copy up to 10 s late, which is why so many sends reported
+   * ~31 s. "wait" now checks every 2 s.
+   */
+  static readonly SENT_LOOKUP = {
+    quick: [500, 1000, 1500, 2000],
+    wait: Array.from({ length: 15 }, () => 2000),
+  } as const;
+
   async findSentCopyMeta(
     messageId: string,
-    options: { retries?: number; backoffMs?: number[] } = {},
+    options: { budget?: "quick" | "wait"; retries?: number; backoffMs?: number[] } = {},
   ): Promise<{ uid?: number; folder: string; replyTo?: string }> {
     // Default to 8 attempts with 7 waits totaling ~30s — Proton Bridge SEARCH
     // lag occasionally exceeded the prior ~17s window under burst conditions,
@@ -1398,8 +2504,9 @@ export class ImapService {
     // value would fire only if a 9th attempt existed). The loop breaks as soon
     // as the Message-ID resolves, so a fast-converging Sent copy still returns
     // in ~1s — the long tail only kicks in when the bridge actually lags.
-    const retries = options.retries ?? 8;
-    const backoff = options.backoffMs ?? [500, 1000, 2000, 3500, 5500, 7500, 10000];
+    const schedule = ImapService.SENT_LOOKUP[options.budget ?? "quick"];
+    const backoff = options.backoffMs ?? [...schedule];
+    const retries = options.retries ?? backoff.length + 1;
     this.log(`[IMAP] Looking up Sent copy for Message-ID ${messageId} (retries=${retries})`);
 
     const client = this.createClient();
@@ -1409,15 +2516,28 @@ export class ImapService {
       const folder = folders.sent ?? "Sent";
 
       let uid: number | undefined;
+      const started = Date.now();
+      const attemptLog = (attempt: number, path: string, hit: boolean) =>
+        this.log(
+          `[IMAP] Sent lookup attempt ${attempt + 1}/${retries} at ${((Date.now() - started) / 1000).toFixed(1)} s: ${path} ${hit ? "hit" : "miss"} (EXISTS ${client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists : "?"})`,
+        );
       for (let attempt = 0; attempt < retries; attempt++) {
         try {
           const lock = await this.lockFolder(client, folder);
           try {
             const result = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+            attemptLog(attempt, "SEARCH", !!result && result.length > 0);
             if (result && result.length > 0) {
               uid = result[result.length - 1];
               break;
             }
+            // SEARCH reads Bridge's index, which can lag the mailbox itself
+            // (QA 2026-11-25 B9: a large forward was in Sent but reported
+            // unverified). A just-sent copy is among the last messages added
+            // to Sent, so read their Message-IDs directly.
+            uid = await this.findAmongRecent(client, messageId, 20);
+            attemptLog(attempt, "recent-scan", uid !== undefined);
+            if (uid !== undefined) break;
           } finally {
             lock.release();
           }
@@ -1436,10 +2556,22 @@ export class ImapService {
       try {
         const lock = await this.lockFolder(client, folder);
         try {
-          const msg = await client.fetchOne(String(uid), { uid: true, headers: ["reply-to"] }, { uid: true });
+          const msg = await client.fetchOne(
+            String(uid),
+            { uid: true, envelope: true, headers: ["reply-to", "bcc"] },
+            { uid: true },
+          );
           const headersStr = msg && msg.headers ? msg.headers.toString("utf-8") : "";
           const match = headersStr.match(/^Reply-To:\s*(.+(?:\r?\n[ \t]+.+)*)/im);
           if (match) replyTo = match[1].replace(/\r?\n[ \t]+/g, " ").trim();
+          // Your own sent mail is read; Proton leaves the Sent copy unread,
+          // which piled up unread counts and "Still unread" hints (QA
+          // 2026-11-27). Best-effort. Not when the account is a recipient:
+          // Proton keeps one message for the Sent and INBOX copies, so this
+          // would mark the arrival read too (QA 2026-11-30).
+          if (!this.addressedToSelf(msg || undefined, headersStr)) {
+            await client.messageFlagsAdd(String(uid), ["\\Seen"], { uid: true }).catch(() => {});
+          }
         } finally {
           lock.release();
         }
@@ -1451,6 +2583,34 @@ export class ImapService {
     } finally {
       await client.logout().catch(() => {});
     }
+  }
+
+  /** Whether the account itself is among a sent message's To, Cc or Bcc (`+tag` included). */
+  private addressedToSelf(msg: FetchMessageObject | undefined, headers: string): boolean {
+    const self = this.config.auth.user;
+    if (!self) return false;
+    const listed = [...(msg?.envelope?.to ?? []), ...(msg?.envelope?.cc ?? []), ...(msg?.envelope?.bcc ?? [])]
+      .map((a) => a.address ?? "")
+      .filter(Boolean);
+    const bcc = /^Bcc:\s*(.+(?:\r?\n[ \t]+.+)*)/im.exec(headers)?.[1] ?? "";
+    for (const m of bcc.matchAll(/[^\s<>,;"]+@[^\s<>,;"]+/g)) listed.push(m[0]);
+    return listed.some((a) => isSelfAddress(a, self));
+  }
+
+  /**
+   * UID of the message with this Message-ID among the last `count` messages
+   * added to the selected mailbox (by sequence number, i.e. order added —
+   * right for "did my APPEND/send land", unlike "newest by date").
+   */
+  private async findAmongRecent(client: ImapFlow, messageId: string, count: number): Promise<number | undefined> {
+    const exists = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists : 0;
+    if (!exists) return undefined;
+    const want = messageId.replace(/^<|>$/g, "").toLowerCase();
+    let found: number | undefined;
+    for await (const msg of client.fetch(`${Math.max(1, exists - count + 1)}:*`, { uid: true, envelope: true })) {
+      if ((msg.envelope?.messageId ?? "").replace(/^<|>$/g, "").toLowerCase() === want) found = msg.uid;
+    }
+    return found;
   }
 
   /**
@@ -1490,11 +2650,11 @@ export class ImapService {
     messageId: string,
     limit: number,
     folders: readonly string[] = DEFAULT_THREAD_FOLDERS,
-  ): Promise<MessageSummary[]> {
+  ): Promise<ThreadMember[]> {
     for (const folder of folders) validateFolderPath(folder);
     this.log(`[IMAP] Getting thread by Message-ID ${messageId} across ${folders.join(", ")}`);
     const client = this.createClient();
-    let threadRows: (MessageSummary & { folder: string; mailboxCopies?: number; otherFolders?: string[] })[] = [];
+    let threadRows: ThreadMember[] = [];
     try {
       await client.connect();
 
@@ -1556,7 +2716,7 @@ export class ImapService {
       }
 
       // Step 4: fetch envelopes per-folder and merge.
-      const merged: (MessageSummary & { folder: string })[] = [];
+      const merged: ThreadMember[] = [];
       for (const [folder, uids] of perFolder.entries()) {
         const lock = await this.lockFolder(client, folder);
         try {
@@ -1573,34 +2733,7 @@ export class ImapService {
       // messages, not mailbox copies. Prefer the non-"All Mail" copy as the
       // canonical row; surface the alternate folders via mailboxCopies/otherFolders
       // so the caller still sees the cross-namespace state.
-      const byMsgId = new Map<string, (MessageSummary & { folder: string; otherFolders?: string[] })[]>();
-      const noMsgId: (MessageSummary & { folder: string })[] = [];
-      for (const row of merged) {
-        const id = row.messageId;
-        if (!id) {
-          noMsgId.push(row);
-          continue;
-        }
-        const list = byMsgId.get(id) ?? [];
-        list.push(row);
-        byMsgId.set(id, list);
-      }
-      const deduped: (MessageSummary & { folder: string; mailboxCopies?: number; otherFolders?: string[] })[] = [];
-      for (const rows of byMsgId.values()) {
-        // Stable preference: non-"All Mail" first, then by UID for determinism.
-        rows.sort((a, b) => {
-          const aAll = /^all mail$/i.test(a.folder) ? 1 : 0;
-          const bAll = /^all mail$/i.test(b.folder) ? 1 : 0;
-          if (aAll !== bAll) return aAll - bAll;
-          return a.uid - b.uid;
-        });
-        const [primary, ...rest] = rows;
-        deduped.push({
-          ...primary,
-          mailboxCopies: rows.length,
-          otherFolders: rest.map((r) => r.folder),
-        });
-      }
+      const { deduped, noMsgId } = ImapService.mergeThreadCopies(merged, seedFolder);
       const result = [...deduped, ...noMsgId];
       result.sort((a, b) => {
         const da = a.date ? new Date(a.date).getTime() : 0;
@@ -1620,6 +2753,59 @@ export class ImapService {
     // same reroute the thread-mutation ops use; it opens a short-lived connection
     // only when orphans are actually present, and is a no-op otherwise.
     return await this.rerouteAllMailOrphans(threadRows);
+  }
+
+  /**
+   * Collapse mailbox copies of the same message (same Message-ID) into one
+   * row per message. The row keeps the copy that stands for the message —
+   * the seed's folder, then INBOX, then another real folder, then All Mail —
+   * and lists every other copy with its folder and UID, once each. (Lowest
+   * UID used to decide, which made a self-sent thread's Sent copies stand in
+   * for its INBOX ones and dropped the other copies' UIDs.)
+   */
+  static mergeThreadCopies(
+    rows: ThreadMember[],
+    seedFolder: string,
+  ): { deduped: ThreadMember[]; noMsgId: ThreadMember[] } {
+    const byMsgId = new Map<string, ThreadMember[]>();
+    const noMsgId: ThreadMember[] = [];
+    for (const row of rows) {
+      // One Proton message = one X-Pm-Internal-Id. Alias deliveries share a
+      // Message-ID but are separate messages (QA 2026-11-26), so the
+      // Message-ID is only the fallback key, for servers without the header.
+      const key = row.internalId ?? row.messageId;
+      if (!key) {
+        noMsgId.push(row);
+        continue;
+      }
+      const list = byMsgId.get(key) ?? [];
+      list.push(row);
+      byMsgId.set(key, list);
+    }
+    // Views last, even when the seed was found through one: a real folder's
+    // UID is the one every tool can act on (QA 2026-11-30 Pace).
+    const rank = (folder: string) =>
+      isAggregateView(folder) ? 3 : folder === seedFolder ? 0 : folder.toUpperCase() === "INBOX" ? 1 : 2;
+    const deduped: ThreadMember[] = [];
+    for (const group of byMsgId.values()) {
+      group.sort((a, b) => rank(a.folder) - rank(b.folder) || a.uid - b.uid);
+      const [primary, ...rest] = group;
+      const seen = new Set<string>([`${primary.folder}#${primary.uid}`]);
+      const copies: MailboxCopy[] = [];
+      for (const r of rest) {
+        const key = `${r.folder}#${r.uid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        copies.push({ folder: r.folder, uid: r.uid });
+      }
+      deduped.push({
+        ...primary,
+        mailboxCopies: copies.length + 1,
+        copies,
+        otherFolders: [...new Set(copies.map((c) => c.folder))],
+      });
+    }
+    return { deduped, noMsgId };
   }
 
   private async fetchThreadSeed(client: ImapFlow, uid: number, folder: string): Promise<FetchMessageObject> {
@@ -1667,8 +2853,15 @@ export class ImapService {
     const uidList = [...uids].slice(0, limit);
     const fetchRange = uidList.join(",");
     const messages: MessageSummary[] = [];
-    for await (const msg of client.fetch(fetchRange, { uid: true, envelope: true, flags: true }, { uid: true })) {
-      messages.push(this.toSummary(msg));
+    for await (const msg of client.fetch(
+      fetchRange,
+      { uid: true, envelope: true, flags: true, headers: ["x-pm-internal-id"] },
+      { uid: true },
+    )) {
+      const summary = this.toSummary(msg);
+      const id = parseInternalId(msg.headers);
+      if (id) summary.internalId = id;
+      messages.push(summary);
     }
     messages.sort((a, b) => {
       const da = a.date ? new Date(a.date).getTime() : 0;
@@ -1685,7 +2878,13 @@ export class ImapService {
    */
   async bulkMove(folder: string, uids: number[], destination: string): Promise<BulkMoveResult> {
     validateFolderPath(folder);
+    if (isAggregateView(folder)) {
+      throw new Error(
+        `"${folder}" only shows messages stored in other folders, and Bridge doesn't allow moving or deleting from it directly. bulk_move / bulk_delete and move_message / delete_message handle ${folder} UIDs by acting on each message's real folder (or filing it if it has none).`,
+      );
+    }
     validateFolderPath(destination);
+    assertMoveDestination(folder, destination);
     this.log(`[IMAP] Bulk-moving ${uids.length} UIDs from ${folder} to ${destination}`);
     const client = this.createClient();
     try {
@@ -1700,16 +2899,25 @@ export class ImapService {
           return { moved: 0, notFound, newUids: [], destination };
         }
 
-        const result = await client.messageMove(toMove.join(","), destination, { uid: true });
+        let result = await client.messageMove(toMove.join(","), destination, { uid: true });
         if (result === false) {
+          let missing = false;
           try {
             await client.status(destination, { messages: true });
           } catch (err) {
-            if (isMailboxMissingError(err)) {
-              throw new Error(`Destination folder not found: ${destination}`);
-            }
+            missing = isMailboxMissingError(err);
           }
-          return { moved: 0, notFound: uids, newUids: [], destination };
+          if (missing) {
+            ({ result, destination } = await this.moveIntoResolvedDestination(
+              client,
+              folder,
+              toMove.join(","),
+              destination,
+            ));
+          }
+          // Refused (e.g. out of All Mail): these UIDs exist, so they failed
+          // rather than went missing (QA 2026-11-26 reported them "notFound").
+          if (result === false) return { moved: 0, notFound, failed: toMove, newUids: [], destination };
         }
 
         const newUids = toMove.map((u) => result.uidMap?.get(u)).filter((v): v is number => typeof v === "number");
@@ -1727,6 +2935,81 @@ export class ImapService {
    * When permanent=false, moves to the resolved Trash folder (soft-delete).
    * When permanent=true, expunges via messageDelete.
    */
+  /**
+   * Delete messages for good, the only way Proton does it: move them to
+   * Trash, then expunge them there.
+   *
+   * Expunging in any other folder only removes that folder's label: the
+   * message survives in All Mail and its labels, in no folder at all (QA
+   * 2026-11-26 bug 1, where "permanently deleted" mail stayed readable).
+   * This moves exactly the given UIDs, takes their Trash UIDs from the
+   * move's UID map, expunges exactly those, and verifies they are gone. It
+   * never falls back to a plain EXPUNGE in Trash, which would also remove
+   * every other message there marked \Deleted.
+   */
+  async permanentlyDelete(folder: string, uids: number[]): Promise<PermanentDeleteResult> {
+    validateFolderPath(folder);
+    if (isAggregateView(folder)) {
+      throw new Error(
+        `"${folder}" only shows messages stored in other folders, so messages can't be deleted from it. Find the message in its real folder (e.g. with search_messages there) and delete it from there.`,
+      );
+    }
+    const trash = (await this.getSpecialFolders()).trash ?? "Trash";
+    this.log(`[IMAP] Permanently deleting ${uids.length} UIDs from ${folder} via ${trash}`);
+    const client = this.createClient();
+    try {
+      await client.connect();
+      if (!client.capabilities?.has("UIDPLUS")) {
+        throw new Error(
+          "The server doesn't support UIDPLUS, so messages can't be deleted one by one without risking others in Trash. Nothing was deleted.",
+        );
+      }
+      const inTrash = folder === trash || folder.toLowerCase() === "trash";
+      let notFound: number[] = [];
+      const failed: number[] = [];
+      // Source UID -> UID in Trash.
+      const trashUid = new Map<number, number>();
+
+      const lock = await this.lockFolder(client, folder);
+      try {
+        const existing = await this.existingUidSet(client, uids);
+        notFound = uids.filter((u) => !existing.has(u));
+        const present = uids.filter((u) => existing.has(u));
+        if (inTrash) {
+          for (const u of present) trashUid.set(u, u);
+        } else if (present.length > 0) {
+          const moved = await client.messageMove(uidSet(present), trash, { uid: true });
+          if (moved === false) {
+            failed.push(...present);
+          } else {
+            for (const u of present) {
+              const t = moved.uidMap?.get(u);
+              if (t === undefined) failed.push(u);
+              else trashUid.set(u, t);
+            }
+          }
+        }
+      } finally {
+        lock.release();
+      }
+
+      if (trashUid.size > 0) {
+        const trashLock = await this.lockFolder(client, trash);
+        try {
+          const targets = [...trashUid.values()];
+          await client.messageDelete(uidSet(targets), { uid: true });
+          const left = await this.existingUidSet(client, targets);
+          for (const [source, t] of trashUid) if (left.has(t)) failed.push(source);
+        } finally {
+          trashLock.release();
+        }
+      }
+      return { deleted: trashUid.size - failed.filter((u) => trashUid.has(u)).length, notFound, failed, trash };
+    } finally {
+      await client.logout().catch(() => {});
+    }
+  }
+
   async bulkDelete(folder: string, uids: number[], permanent: boolean): Promise<BulkDeleteResult> {
     validateFolderPath(folder);
     this.log(`[IMAP] Bulk-deleting ${uids.length} UIDs from ${folder} (permanent=${permanent})`);
@@ -1738,32 +3021,14 @@ export class ImapService {
       return {
         deleted: move.moved,
         notFound: move.notFound,
+        failed: move.failed,
         newUids: move.newUids,
         destination: move.destination,
       };
     }
 
-    const client = this.createClient();
-    try {
-      await client.connect();
-      const lock = await this.lockFolder(client, folder);
-      try {
-        const existingSet = await this.existingUidSet(client, uids);
-        const notFound = uids.filter((u) => !existingSet.has(u));
-        const toDelete = uids.filter((u) => existingSet.has(u));
-
-        if (toDelete.length === 0) {
-          return { deleted: 0, notFound };
-        }
-
-        await client.messageDelete(toDelete.join(","), { uid: true });
-        return { deleted: toDelete.length, notFound };
-      } finally {
-        lock.release();
-      }
-    } finally {
-      await client.logout().catch(() => {});
-    }
+    const result = await this.permanentlyDelete(folder, uids);
+    return { deleted: result.deleted, notFound: result.notFound, failed: result.failed, destination: result.trash };
   }
 
   /**
@@ -1778,6 +3043,7 @@ export class ImapService {
     flagsToRemove: string[],
   ): Promise<BulkFlagResult> {
     validateFolderPath(folder);
+    assertNoFlagOverlap(flagsToAdd, flagsToRemove);
     this.log(`[IMAP] Bulk flag update on ${uids.length} UIDs in ${folder}`);
     const client = this.createClient();
     try {
@@ -1811,13 +3077,26 @@ export class ImapService {
           flagsByUid.set(m.uid, new Set(m.flags ? [...m.flags] : []));
         }
         const notApplied: string[] = [];
+        // Per UID, so a change that didn't stick on some messages is visible
+        // too, not only one that failed on all of them (QA 2026-11-27).
+        const missedUids = new Set<number>();
         for (const f of flagsToAdd) {
-          if ([...flagsByUid.values()].every((s) => !s.has(f))) notApplied.push(f);
+          const missed = [...flagsByUid].filter(([, s]) => !s.has(f)).map(([u]) => u);
+          if (missed.length === flagsByUid.size && missed.length > 0) notApplied.push(f);
+          missed.forEach((u) => missedUids.add(u));
         }
         for (const f of flagsToRemove) {
-          if ([...flagsByUid.values()].every((s) => s.has(f))) notApplied.push(f);
+          const missed = [...flagsByUid].filter(([, s]) => s.has(f)).map(([u]) => u);
+          if (missed.length === flagsByUid.size && missed.length > 0) notApplied.push(f);
+          missed.forEach((u) => missedUids.add(u));
         }
-        return { affected: toUpdate.length, notFound, notApplied };
+        return {
+          affected: toUpdate.length,
+          uids: toUpdate,
+          notFound,
+          notApplied,
+          notAppliedUids: [...missedUids].sort((a, b) => a - b),
+        };
       } finally {
         lock.release();
       }
@@ -1845,12 +3124,9 @@ export class ImapService {
     labelsToRemove: string[],
   ): Promise<BulkLabelResult> {
     validateFolderPath(folder);
-    for (const l of [...labelsToAdd, ...labelsToRemove]) {
-      if (!/^Labels\//.test(l)) {
-        throw new Error(`Label paths must start with "Labels/" (got: "${l}")`);
-      }
-      validateFolderPath(l);
-    }
+    labelsToAdd = labelsToAdd.map(toLabelPath);
+    labelsToRemove = labelsToRemove.map(toLabelPath);
+    for (const l of [...labelsToAdd, ...labelsToRemove]) validateFolderPath(l);
     this.log(`[IMAP] Bulk label update on ${uids.length} UIDs in ${folder}`);
 
     const client = this.createClient();
@@ -1883,14 +3159,7 @@ export class ImapService {
         }
 
         // ADD path: status() pre-check per label, then one COPY of the range.
-        for (const label of labelsToAdd) {
-          try {
-            await client.status(label, { messages: true });
-          } catch (err) {
-            if (isMailboxMissingError(err)) throw new Error(`Label not found: ${label}`);
-            throw err;
-          }
-        }
+        labelsToAdd = await this.existingLabels(client, labelsToAdd);
         for (const label of labelsToAdd) {
           const result = await client.messageCopy(toUpdate.join(","), label, { uid: true });
           if (result === false) {
@@ -1930,7 +3199,7 @@ export class ImapService {
         }
       }
 
-      return { affected: toUpdate.length, notFound, notApplied };
+      return { affected: toUpdate.length, uids: toUpdate, notFound, notApplied };
     } finally {
       await client.logout().catch(() => {});
     }
@@ -1973,25 +3242,42 @@ export class ImapService {
    * `friendlyKind` controls the surfaced wording in the namespace-hint fallback
    * ("folder" vs "label") for unprefixed paths that Proton refuses outright.
    */
+  /**
+   * The mailbox's path as the server spells it. Bridge matches names
+   * case-insensitively when creating, but label and move paths must match
+   * exactly, so "already exists" must report the existing spelling.
+   */
+  private static async listedPath(client: ImapFlow, path: string): Promise<string> {
+    try {
+      const listed = await client.list();
+      const hit = Array.isArray(listed)
+        ? listed.find((mb) => (mb.path ?? "").toLowerCase() === path.toLowerCase())
+        : undefined;
+      return hit?.path ?? path;
+    } catch {
+      return path;
+    }
+  }
+
   private async createMailboxRaw(
     path: string,
     friendlyKind: "folder" | "label",
-  ): Promise<{ created: boolean; alreadyExists?: boolean }> {
+  ): Promise<{ created: boolean; alreadyExists?: boolean; path: string }> {
     this.log(`[IMAP] Creating ${friendlyKind} ${path}`);
     const client = this.createClient();
     try {
       await client.connect();
       try {
         await client.mailboxCreate(path);
-        return { created: true };
+        return { created: true, path };
       } catch (err) {
         const e = err as Error & { serverResponseCode?: string };
         if (e.serverResponseCode === "ALREADYEXISTS" || /already exists/i.test(e.message)) {
-          return { created: false, alreadyExists: true };
+          return { created: false, alreadyExists: true, path: await ImapService.listedPath(client, path) };
         }
         try {
           await client.status(path, { messages: true });
-          return { created: false, alreadyExists: true };
+          return { created: false, alreadyExists: true, path: await ImapService.listedPath(client, path) };
         } catch {
           // Probe failed — the mailbox really doesn't exist; the create
           // genuinely failed (not an idempotent already-exists).
@@ -2012,8 +3298,9 @@ export class ImapService {
         // (1) The exact path already exists but the status() probe didn't see it
         //     (STATUS can behave differently on Proton label-backed mailboxes) —
         //     treat as idempotent success, matching the create* contract.
-        if (existing.some((mb) => (mb.path ?? "").toLowerCase() === path.toLowerCase())) {
-          return { created: false, alreadyExists: true };
+        const sameName = existing.find((mb) => (mb.path ?? "").toLowerCase() === path.toLowerCase());
+        if (sameName) {
+          return { created: false, alreadyExists: true, path: sameName.path ?? path };
         }
 
         if (!/^(Folders|Labels)\//i.test(path)) {
@@ -2048,7 +3335,7 @@ export class ImapService {
     }
   }
 
-  async createFolder(path: string): Promise<{ created: boolean; alreadyExists?: boolean }> {
+  async createFolder(path: string): Promise<{ created: boolean; alreadyExists?: boolean; path: string }> {
     validateFolderPath(path);
     // Reject `.` and `..` segments at creation time. Previously create_folder
     // accepted them (Proton happily makes a literal `Folders/..` mailbox) but
@@ -2068,6 +3355,18 @@ export class ImapService {
         `Use the create_label tool to create Proton labels — it takes a bare name like "Important" and prepends Labels/ internally (got: "${path}").`,
       );
     }
+    // Proton folders live under Folders/; a bare name means one there. A
+    // system mailbox can't hold subfolders, so "INBOX/Sub" is refused rather
+    // than quietly becoming Folders/INBOX/Sub (QA 2026-11-27).
+    if (!/^Folders\//i.test(path)) {
+      const root = path.split("/")[0];
+      if (path.includes("/") && SYSTEM_MAILBOX_NAME.test(root)) {
+        throw new Error(
+          `Proton Mail can't nest folders under ${root}. Create "Folders/${path.split("/").slice(1).join("/")}" instead.`,
+        );
+      }
+      path = `Folders/${path}`;
+    }
     return this.createMailboxRaw(path, "folder");
   }
 
@@ -2078,6 +3377,8 @@ export class ImapService {
    * we'd circular-loop if we routed through createFolder).
    */
   async createLabel(name: string): Promise<{ created: boolean; alreadyExists?: boolean; path: string }> {
+    // Accept the "Labels/X" form the label tools use, as well as "X".
+    name = name.trim().replace(/^labels\//i, "");
     if (!name || name.includes("/")) {
       throw new Error(`Label name must be a non-empty bare name without "/" (got: "${name}").`);
     }
@@ -2086,13 +3387,23 @@ export class ImapService {
     }
     const path = `Labels/${name}`;
     validateFolderPath(path);
-    const result = await this.createMailboxRaw(path, "label");
-    return { ...result, path };
+    return this.createMailboxRaw(path, "label");
   }
 
-  async renameFolder(from: string, to: string): Promise<void> {
+  async renameFolder(from: string, to: string): Promise<{ from: string; to: string }> {
     validateFolderPath(from);
     validateFolderPath(to);
+    from = await this.namespacedPath(from);
+    // A bare new name stays in the source's namespace: "Work" -> Folders/Work.
+    // A system mailbox name is refused rather than shadowed under Folders/.
+    if (!/^(Folders|Labels)\//i.test(to)) {
+      if (/^(inbox|sent|drafts|trash|spam|junk|archive|all mail|starred)$/i.test(to.trim())) {
+        throw new Error(
+          `rename_folder is restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes (to: "${to}").`,
+        );
+      }
+      to = `${from.split("/")[0]}/${to}`;
+    }
     // Mirror deleteFolder's namespace + segment guards on BOTH ends. Without
     // this, `rename_folder(from: "INBOX", to: "Folders/Hacked")` succeeded —
     // Proton accepts the rename and relocates the contents, leaving INBOX
@@ -2127,12 +3438,25 @@ export class ImapService {
         `rename_folder requires the same namespace on both ends; converting between Folder and Label is not supported (got from: "${from}", to: "${to}"). Use bulk_move (for messages) or update_message_labels (to retag) explicitly.`,
       );
     }
+    // Proton labels are flat. Bridge answers a nested label target with a bare
+    // failure, after creating the missing parent (`Labels/Nested`) as a stray
+    // empty label. Refuse before anything is sent.
+    if (toNs === "labels" && to.split("/").length > 2) {
+      throw new Error(
+        `Labels can't be nested on Proton Mail, so "${to}" isn't a valid label name. Use a single name under Labels/ (e.g. "Labels/${to.split("/").slice(1).join(" ")}").`,
+      );
+    }
+    // Bridge answers this with a bare failure (QA 2026-11-30 fx52).
+    if (from === to) {
+      throw new Error(`"${from}" is already named "${to}"; nothing to rename.`);
+    }
     this.log(`[IMAP] Renaming folder ${from} → ${to}`);
     const client = this.createClient();
     try {
       await client.connect();
       try {
         await client.mailboxRename(from, to);
+        return { from, to };
       } catch (err) {
         if (isMailboxMissingError(err)) {
           throw new Error(`Folder not found: ${from}`);
@@ -2148,6 +3472,18 @@ export class ImapService {
           if (isMailboxMissingError(probeErr)) {
             throw new Error(`Folder not found: ${from}`);
           }
+        }
+        // Renaming onto a name that's taken also fails bare. Proton keeps
+        // folder and label names unique across both namespaces, so look for
+        // the target's name anywhere.
+        const leaf = (to.split("/").pop() ?? to).toLowerCase();
+        const taken = (await client.list().catch(() => [])).find(
+          (mb) => (mb.path ?? "").toLowerCase() === to.toLowerCase() || (mb.name ?? "").toLowerCase() === leaf,
+        );
+        if (taken && taken.path !== from) {
+          throw new Error(
+            `Can't rename "${from}" to "${to}": "${taken.path}" already uses that name, and Proton Mail requires folder and label names to be unique.`,
+          );
         }
         throw err;
       }
@@ -2167,13 +3503,31 @@ export class ImapService {
    * its source folder. The risk profile is metadata-only, so we don't require
    * a confirmation flag.
    */
-  async deleteFolder(path: string): Promise<{ children: string[]; messageCount?: number; isLabel: boolean }> {
+  async deleteFolder(
+    path: string,
+    options: { dryRun?: boolean; moveContentsTo?: string } = {},
+  ): Promise<DeleteFolderResult> {
     validateFolderPath(path);
+    path = await this.namespacedPath(path);
     const isLabel = /^Labels\//i.test(path);
     if (!/^(Folders|Labels)\//i.test(path)) {
       throw new Error(
         `delete_folder is restricted to the "Folders/" and "Labels/" namespaces to protect system mailboxes (got: "${path}").`,
       );
+    }
+    const { dryRun = false } = options;
+    let { moveContentsTo } = options;
+    if (moveContentsTo !== undefined) {
+      if (isLabel) {
+        throw new Error(
+          "moveContentsTo applies to folders only: deleting a label just removes the label, and its messages stay in their folders.",
+        );
+      }
+      validateFolderPath(moveContentsTo);
+      assertFolderDestination(moveContentsTo);
+      if (moveContentsTo === path || moveContentsTo.startsWith(path + "/")) {
+        throw new Error(`moveContentsTo can't be "${moveContentsTo}": it's being deleted along with "${path}".`);
+      }
     }
     // Note: previously delete_folder also rejected `.`/`..` path segments as
     // defense-in-depth. That guard provided no actual security — IMAP treats
@@ -2182,7 +3536,7 @@ export class ImapService {
     // cleanup of adversarial paths created by other IMAP clients (or older
     // versions of this MCP). The same guard remains on create/rename, which
     // is where keeping confusable paths out of existence actually matters.
-    this.log(`[IMAP] Deleting folder ${path}`);
+    this.log(`[IMAP] ${dryRun ? "Previewing delete of" : "Deleting"} folder ${path}`);
     const client = this.createClient();
     try {
       await client.connect();
@@ -2192,8 +3546,16 @@ export class ImapService {
       // Callers expecting "I'll delete the top-level one only" deserve to see
       // that they actually deleted N nested folders too.
       const children: string[] = [];
+      let listed: string[] | undefined;
+      let entries: MailboxEntry[] | undefined;
       try {
         const all = await client.list();
+        listed = all.map((mb) => mb.path.toLowerCase());
+        entries = all.map((mb) => ({
+          path: mb.path,
+          specialUse: mb.specialUse,
+          noSelect: mb.flags instanceof Set && (mb.flags.has("\\Noselect") || mb.flags.has("\\NonExistent")),
+        }));
         for (const mb of all) {
           if (mb.path !== path && mb.path.startsWith(path + "/")) {
             children.push(mb.path);
@@ -2203,18 +3565,71 @@ export class ImapService {
         // Non-fatal — if LIST fails we'll still attempt the delete; we just
         // can't enumerate the cascade in the response.
       }
-      // Count the messages about to be relocated (Folders) / untagged (Labels) so
-      // the response can say where they went — deleting a non-empty folder on
-      // Proton is non-destructive (contents move to All Mail), but a bare "Folder
-      // deleted" reads as if the messages were destroyed. STATUS is read-only and
-      // doesn't select the mailbox, so it's safe to run right before the delete.
-      let messageCount: number | undefined;
-      try {
-        const st = await client.status(path, { messages: true });
-        messageCount = st.messages ?? undefined;
-      } catch {
-        // Non-fatal — omit the count if STATUS isn't available for this path.
+      // The destination as the server spells it, checked before anything
+      // moves, dry run or live: a missing one used to fail only once there
+      // was mail to move, and a dry run never (QA 2026-11-30 fx52).
+      if (moveContentsTo !== undefined && entries !== undefined) {
+        const res = resolveMailboxName(moveContentsTo, entries, "folder");
+        if (!res.path) {
+          throw new Error(
+            `Destination folder not found: ${moveContentsTo}. Nothing was deleted.${didYouMean(res.suggestions)}`,
+          );
+        }
+        assertFolderDestination(res.path);
+        if (res.path === path || res.path.startsWith(path + "/")) {
+          throw new Error(`moveContentsTo can't be "${res.path}": it's being deleted along with "${path}".`);
+        }
+        moveContentsTo = res.path;
       }
+      // Count every mailbox in the subtree, not just the parent: QA
+      // (2026-11-25, pain point 5) saw "3 messages relocated" when a child
+      // held a 4th. STATUS is read-only and doesn't select the mailbox.
+      const counts: Array<{ path: string; messages: number }> = [];
+      let missing = false;
+      for (const mb of [path, ...children]) {
+        try {
+          const st = await client.status(mb, { messages: true });
+          if (st.messages !== undefined) counts.push({ path: mb, messages: st.messages });
+        } catch (err) {
+          // Non-fatal: omit this mailbox's count. A missing folder is
+          // reported by the delete itself, or below for a dry run.
+          if (mb === path && isMailboxMissingError(err)) missing = true;
+        }
+      }
+      // A dry run fails where the live delete would (QA 2026-11-30: it
+      // previewed deleting folders that don't exist). Proton's STATUS can
+      // fail without saying the mailbox is missing, so LIST decides too.
+      if (dryRun && !counts.some((c) => c.path === path)) {
+        if (missing || (listed !== undefined && !listed.includes(path.toLowerCase()))) {
+          throw new Error(`Folder not found: ${path}`);
+        }
+      }
+      const messageCount = counts.length ? counts.reduce((n, c) => n + c.messages, 0) : undefined;
+      if (dryRun) return { path, children, counts, messageCount, isLabel, moved: 0, dryRun: true };
+
+      // Optionally rescue the mail first, so it lands somewhere visible
+      // rather than only in All Mail.
+      let moved = 0;
+      if (moveContentsTo) {
+        for (const { path: mb, messages } of counts) {
+          if (messages === 0) continue;
+          const lock = await this.lockFolder(client, mb);
+          try {
+            const uids = (await client.search({ all: true }, { uid: true })) || [];
+            if (uids.length === 0) continue;
+            const result = await client.messageMove(uidSet(uids), moveContentsTo, { uid: true });
+            if (result === false) {
+              throw new Error(
+                `Couldn't move the mail in "${mb}" to "${moveContentsTo}" (does it exist?). Nothing was deleted.`,
+              );
+            }
+            moved += uids.length;
+          } finally {
+            lock.release();
+          }
+        }
+      }
+
       try {
         await client.mailboxDelete(path);
       } catch (err) {
@@ -2232,13 +3647,16 @@ export class ImapService {
         }
         throw err;
       }
-      return { children, messageCount, isLabel };
+      return { path, children, counts, messageCount, isLabel, moved, dryRun: false };
     } finally {
       await client.logout().catch(() => {});
     }
   }
 
-  async emptyFolder(folder: string, options: { dryRun?: boolean } = {}): Promise<{ expunged: number }> {
+  async emptyFolder(
+    folder: string,
+    options: { dryRun?: boolean } = {},
+  ): Promise<{ expunged: number; failed?: number[] }> {
     validateFolderPath(folder);
     const dryRun = options.dryRun ?? false;
     this.log(`[IMAP] ${dryRun ? "Previewing empty of" : "Emptying"} folder ${folder}`);
@@ -2246,6 +3664,7 @@ export class ImapService {
     try {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
+      let released = false;
       try {
         const uids = (await client.search({ all: true }, { uid: true })) || [];
         if (uids.length === 0) {
@@ -2255,12 +3674,20 @@ export class ImapService {
         if (dryRun) {
           return { expunged: uids.length };
         }
-        // messageDelete performs STORE +\Deleted and EXPUNGE in one atomic step,
-        // so partial failures don't leave messages flagged-but-not-expunged.
-        await client.messageDelete(uids.join(","), { uid: true });
-        return { expunged: uids.length };
+        const trash = (await this.getSpecialFolders()).trash ?? "Trash";
+        if (folder !== trash && folder.toLowerCase() !== "trash") {
+          // Outside Trash an expunge only removes this folder's label, so go
+          // through Trash, as a permanent delete does.
+          lock.release();
+          released = true;
+          const result = await this.permanentlyDelete(folder, uids);
+          return { expunged: result.deleted, failed: result.failed };
+        }
+        await client.messageDelete(uidSet(uids), { uid: true });
+        const left = await this.existingUidSet(client, uids);
+        return { expunged: uids.length - left.size, failed: [...left] };
       } finally {
-        lock.release();
+        if (!released) lock.release();
       }
     } finally {
       await client.logout().catch(() => {});
@@ -2281,9 +3708,8 @@ export class ImapService {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
-        const query = this.buildSearchQuery({ ...criteria, hasAttachment: undefined });
-        const result = await client.search(query, { uid: true });
-        const count = result ? result.length : 0;
+        const result = await this.searchByCriteria(client, { ...criteria, hasAttachment: undefined });
+        const count = result.length;
         if (count === 0) await this.assertSelectableFolder(folder);
         return count;
       } finally {
@@ -2318,7 +3744,10 @@ export class ImapService {
         const allUids = (await client.search({ all: true }, { uid: true })) || [];
         if (allUids.length === 0) await this.assertSelectableFolder(folder);
         const truncated = allUids.length > scanLimit;
-        const scanUids = allUids.slice(-scanLimit); // highest UIDs (most recent)
+        // Newest by date, not highest UID: on Bridge the two are unrelated.
+        const scanUids = truncated
+          ? (await this.uidsNewestFirst(client, allUids)).slice(0, scanLimit).map((r) => r.uid)
+          : allUids;
 
         let oldest: Date | undefined;
         let newest: Date | undefined;
@@ -2327,7 +3756,7 @@ export class ImapService {
 
         if (scanUids.length > 0) {
           for await (const msg of client.fetch(
-            scanUids.join(","),
+            uidSet(scanUids),
             { uid: true, envelope: true, size: true },
             { uid: true },
           )) {
@@ -2406,10 +3835,14 @@ export class ImapService {
       await client.connect();
       const lock = await this.lockFolder(client, folder);
       try {
-        const query = this.buildSearchQuery({ ...criteria, hasAttachment: undefined });
-        const allUids = (await client.search(query, { uid: true })) || [];
+        const allUids = await this.searchByCriteria(client, { ...criteria, hasAttachment: undefined });
+        // Same guard as countMessages: "Folders"/"Labels" hold no mail (QA 2026-11-30).
+        if (allUids.length === 0) await this.assertSelectableFolder(folder);
         const truncated = allUids.length > scanLimit;
-        const scanUids = allUids.slice(-scanLimit);
+        // Newest by date, not highest UID: on Bridge the two are unrelated.
+        const scanUids = truncated
+          ? (await this.uidsNewestFirst(client, allUids)).slice(0, scanLimit).map((r) => r.uid)
+          : allUids;
 
         // Track display-name frequency per address; the label uses the most
         // frequent name (pickDominantName) so a single spoofed `From` name can't
@@ -2418,7 +3851,7 @@ export class ImapService {
         let scanned = 0;
 
         if (scanUids.length > 0) {
-          for await (const msg of client.fetch(scanUids.join(","), { uid: true, envelope: true }, { uid: true })) {
+          for await (const msg of client.fetch(uidSet(scanUids), { uid: true, envelope: true }, { uid: true })) {
             scanned += 1;
             const fromArr = msg.envelope?.from;
             if (!fromArr || fromArr.length === 0) continue;
@@ -2441,7 +3874,9 @@ export class ImapService {
         }
 
         let entries = [...buckets.entries()];
+        let excludedSelf = 0;
         if (excludeSelf && userAddress) {
+          excludedSelf = buckets.get(userAddress)?.count ?? 0;
           entries = entries.filter(([key]) => key !== userAddress);
         }
         const rows: TopSenderRow[] = entries
@@ -2460,7 +3895,7 @@ export class ImapService {
             return row;
           });
 
-        return { rows, scanned, truncated, scanLimit };
+        return { rows, scanned, truncated, scanLimit, excludedSelf };
       } finally {
         lock.release();
       }
@@ -2475,7 +3910,7 @@ export class ImapService {
    * acrossFolders=true walks DEFAULT_THREAD_FOLDERS; acrossFolders=false
    * scopes to the seed message's folder via firstFolderForMessageId.
    */
-  async previewThread(messageId: string, acrossFolders: boolean): Promise<MessageSummary[]> {
+  async previewThread(messageId: string, acrossFolders: boolean): Promise<ThreadMember[]> {
     const folders = acrossFolders ? undefined : await this.firstFolderForMessageId(messageId);
     const members = await this.getThreadByMessageId(messageId, 1000, folders);
     // Reroute All Mail-only orphans regardless of acrossFolders. The original
@@ -2487,7 +3922,16 @@ export class ImapService {
     // acrossFolders=true case the helper was originally added for. The
     // internal filter in rerouteAllMailOrphans (orphans only) is the actual
     // gate — calls with healthy INBOX/Sent rows short-circuit immediately.
-    return await this.rerouteAllMailOrphans(members);
+    const routed = await this.rerouteAllMailOrphans(members);
+    if (acrossFolders) return routed;
+    // The seed found only in All Mail means the walk ran in All Mail, which
+    // holds the whole thread; rerouting then spread it over every folder.
+    // Narrow scope means the seed's own folder (QA 2026-11-30: a reply in
+    // another folder was in the default delete_thread).
+    const want = messageId.replace(/^<|>$/g, "").toLowerCase();
+    const seed = routed.find((m) => (m.messageId ?? "").replace(/^<|>$/g, "").toLowerCase() === want);
+    const folder = (seed as { folder?: string } | undefined)?.folder;
+    return folder ? routed.filter((m) => (m as { folder?: string }).folder === folder) : routed;
   }
 
   /**
@@ -2507,8 +3951,8 @@ export class ImapService {
    * Pay the extra IMAP round-trips only when the standard walk missed —
    * threads whose members were in INBOX/Sent never trigger this branch.
    *
-   * Skipped folders: Labels/* (additive tags, not storage), Trash (deleting
-   * from Trash isn't what the caller asked for), and All Mail itself.
+   * Skipped folders: Labels/*, Starred and All Mail (views, not storage).
+   * Trash is tried last, for members that exist only there.
    */
   private async rerouteAllMailOrphans<T extends MessageSummary & { folder?: string; otherFolders?: string[] }>(
     members: T[],
@@ -2529,7 +3973,9 @@ export class ImapService {
     const orphans = members.filter(
       (m) =>
         /^all mail$/i.test(m.folder ?? "") &&
-        (!m.otherFolders || m.otherFolders.length === 0) &&
+        // Its only other copies (if any) are in All Mail too: alias copies
+        // used to be merged into one such row and never rerouted.
+        (m.otherFolders ?? []).every((f) => /^all mail$/i.test(f)) &&
         m.messageId &&
         !idsWithRealFolder.has(m.messageId),
     );
@@ -2539,15 +3985,18 @@ export class ImapService {
     try {
       await client.connect();
       const mailboxes = await client.list();
-      // Candidate folders: user-storage paths only. Drop Labels/* (additive),
-      // All Mail (virtual), and Trash (a delete against Trash means "expunge
-      // from Trash" — which is what the caller would have explicitly asked
-      // for if that's what they wanted).
-      const candidates = mailboxes
-        .map((mb) => mb.path)
-        .filter((p) => !/^all mail$/i.test(p))
-        .filter((p) => !/^trash$/i.test(p))
-        .filter((p) => !/^labels\//i.test(p));
+      // Candidate folders: user-storage paths only. Drop Labels/* (additive)
+      // and All Mail (virtual).
+      // Starred (\\Flagged) is a view too: picking it made get_thread report
+      // "@Starred" as a message's storage folder (QA 2026-11-25).
+      const candidates = mailboxes.filter((mb) => !isViewMailbox(mb)).map((mb) => mb.path);
+      // Trash last: a trashed thread exists nowhere else, and leaving it at
+      // All Mail made delete_thread / move_thread refuse it while the dry run
+      // promised to act (QA 2026-11-30). A copy in a real folder still wins.
+      const trash =
+        mailboxes.find((mb) => (mb.specialUse ?? "").toLowerCase() === "\\trash") ??
+        mailboxes.find((mb) => /^trash$/i.test(mb.path));
+      if (trash) candidates.push(trash.path);
 
       for (const orphan of orphans) {
         const mid = orphan.messageId!;
@@ -2557,8 +4006,14 @@ export class ImapService {
           try {
             const lock = await this.lockFolder(client, folder);
             try {
-              const result = await client.search({ header: { "Message-ID": mid } }, { uid: true });
-              if (result && result.length > 0) {
+              let result = (await client.search({ header: { "Message-ID": mid } }, { uid: true })) || [];
+              // Same Message-ID isn't the same message: keep the copy with
+              // this orphan's Internal-Id when Bridge provides one.
+              if (orphan.internalId && result.length > 0) {
+                const ids = await this.internalIds(client, result);
+                result = result.filter((u) => ids.get(u) === orphan.internalId);
+              }
+              if (result.length > 0) {
                 found = folder;
                 // Capture the UID *in this real folder* too. The orphan still
                 // carries its All Mail UID, which is invalid in `found` — leaving
@@ -2591,20 +4046,40 @@ export class ImapService {
   }
 
   async moveThread(messageId: string, destination: string, acrossFolders: boolean): Promise<ThreadOpResult> {
+    // Resolved once, before any folder is touched, so a missing destination
+    // fails up front and "archive" matches the Archive skip below (QA 2026-11-30 fx52).
+    destination = await this.resolveDestination(destination);
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       if (folder === destination) {
         // Skip self-move to avoid IMAP errors when one of the walked folders == destination.
-        return { folder, affected: 0, notFound: [] };
+        return { folder, affected: 0, notFound: [], skipped: `already in ${destination}` };
       }
       const r = await this.bulkMove(folder, uids, destination);
-      return { folder, affected: r.moved, notFound: r.notFound };
+      return {
+        folder,
+        affected: r.moved,
+        notFound: r.notFound,
+        failed: r.failed,
+        ...(r.newUids.length ? { newUids: r.newUids, newUidsIn: r.destination } : {}),
+      };
     });
   }
 
   async deleteThread(messageId: string, permanent: boolean, acrossFolders: boolean): Promise<ThreadOpResult> {
+    const trash = permanent ? undefined : ((await this.getSpecialFolders()).trash ?? "Trash");
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
+      // Already in Trash: nothing to move.
+      if (trash !== undefined && folder.toLowerCase() === trash.toLowerCase()) {
+        return { folder, affected: 0, notFound: [], skipped: `already in ${trash}` };
+      }
       const r = await this.bulkDelete(folder, uids, permanent);
-      return { folder, affected: r.deleted, notFound: r.notFound };
+      return {
+        folder,
+        affected: r.deleted,
+        notFound: r.notFound,
+        failed: r.failed,
+        ...(r.newUids?.length ? { newUids: r.newUids, newUidsIn: r.destination } : {}),
+      };
     });
   }
 
@@ -2614,18 +4089,20 @@ export class ImapService {
     remove: string[],
     acrossFolders: boolean,
   ): Promise<ThreadOpResult> {
+    assertNoFlagOverlap(add, remove);
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
       const r = await this.bulkUpdateFlags(folder, uids, add, remove);
-      return { folder, affected: r.affected, notFound: r.notFound };
+      return { folder, affected: r.affected, notFound: r.notFound, notApplied: r.notAppliedUids };
     });
   }
 
   /**
    * Re-resolve current UIDs in `folder` for any of the given Message-IDs. Used
    * by threadOp to sidestep stale-UID accounting on Proton's label model: when
-   * a thread member is moved out of one folder, Proton may cascade the change
-   * into another folder's view (e.g., moving from INBOX to Trash strips the
-   * `All Mail` label too, since All Mail excludes Trash). If we operated on
+   * a thread member is moved out of one folder, Proton applies the change to
+   * the message, so other folders' views change too, on Bridge's schedule
+   * (e.g. moving from INBOX to Trash drops the INBOX copy; All Mail, which
+   * includes Trash on Bridge, keeps listing it). If we operated on
    * upfront-snapshotted UIDs we'd see them as `notFound` even though the
    * underlying message did move. Re-resolving by Message-ID at the moment we
    * touch each folder produces accurate per-folder accounting.
@@ -2685,7 +4162,7 @@ export class ImapService {
         // a clean 0/0, not as spurious notFound entries.
         const currentUids = await this.resolveUidsByMessageIds(folder, [...messageIds]);
         if (currentUids.length === 0) {
-          perFolder.push({ folder, affected: 0, notFound: [] });
+          perFolder.push({ folder, affected: 0, notFound: [], gone: true });
           continue;
         }
         const r = await op(folder, currentUids);
@@ -2700,7 +4177,17 @@ export class ImapService {
         });
       }
     }
-    return { perFolder, total };
+    // Every copy outside the folders acted on: Proton applies the change to
+    // the message, so these change too. All Mail always holds a copy, so it
+    // says nothing.
+    const actedOn = new Set(messageIdsByFolder.keys());
+    const alsoAffected: MailboxCopy[] = [];
+    for (const m of members as ThreadMember[]) {
+      for (const c of m.copies ?? []) {
+        if (!actedOn.has(c.folder) && !/^all mail$/i.test(c.folder)) alsoAffected.push(c);
+      }
+    }
+    return { perFolder, total, alsoAffected };
   }
 
   private async firstFolderForMessageId(messageId: string): Promise<string[] | undefined> {
@@ -2735,7 +4222,7 @@ export class ImapService {
           raw = stripHtml(await this.downloadPart(client, msg.uid, htmlPart));
         }
         const collapsed = raw.replace(/\s+/g, " ").trim();
-        msg.snippet = collapsed.length > 200 ? collapsed.slice(0, 200) + "…" : collapsed;
+        msg.snippet = truncateText(collapsed, 200);
       } catch {
         msg.snippet = "";
       }

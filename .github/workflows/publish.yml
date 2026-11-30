@@ -1,4 +1,9 @@
-name: Publish to npm
+name: Publish
+
+# On a v* tag: check, publish to npm (with provenance), create the GitHub
+# Release with the MCP Bundle (.mcpb) attached, then publish server.json to
+# the MCP Registry. Each publishing step can be re-run: npm is skipped when
+# the version is already there, and the release is updated if it exists.
 
 on:
   push:
@@ -10,8 +15,13 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      contents: read
-      id-token: write
+      contents: write # create the GitHub Release and upload the bundle
+      id-token: write # npm provenance and MCP Registry login (GitHub OIDC)
+
+    env:
+      # Newest mcp-publisher at least two weeks old when pinned. If the
+      # registry answers "invalid audience", this is too old: raise it.
+      MCP_PUBLISHER_VERSION: v1.8.9
 
     steps:
       - uses: actions/checkout@v7
@@ -22,9 +32,76 @@ jobs:
           cache: npm
           registry-url: https://registry.npmjs.org
 
-      - run: npm install
+      - name: Tag matches package.json, manifest.json and server.json
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          for f in package.json manifest.json; do
+            v="$(node -p "require('./$f').version")"
+            [ "$v" = "$tag" ] || { echo "::error::$f version $v != tag $GITHUB_REF_NAME"; exit 1; }
+          done
+          for v in "$(node -p "require('./server.json').version")" "$(node -p "require('./server.json').packages[0].version")"; do
+            [ "$v" = "$tag" ] || { echo "::error::server.json version $v != tag $GITHUB_REF_NAME"; exit 1; }
+          done
+
+      - run: npm ci
       - run: npm run lint
       - run: npm run format:check
       - run: npm run build
       - run: npm test
-      - run: npm publish --provenance --access public
+      - run: npm run mcpb:validate
+      # Unsigned: mcpb 2.1.2's signing breaks the bundle (see scripts/pack-mcpb.mjs).
+      - run: npm run mcpb:pack
+
+      - name: Publish to npm
+        run: |
+          set -euo pipefail
+          name="$(node -p "require('./package.json').name")"
+          if npm view "$name@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then
+            echo "$name@${GITHUB_REF_NAME#v} is already on npm; skipping."
+          else
+            npm publish --provenance --access public
+          fi
+
+      - name: GitHub Release with the MCP Bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          bundle="dist/proton-mail-mcp-${version}.mcpb"
+          # Release notes: this version's CHANGELOG section.
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > release-notes.md
+          [ -s release-notes.md ] || echo "See CHANGELOG.md." > release-notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$bundle" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$bundle" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          fi
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Publish to the MCP Registry
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

@@ -8,13 +8,13 @@
     "url": "https://github.com/sethbang/proton-mail-mcp",
     "source": "github"
   },
-  "version": "1.0.2",
+  "version": "2.0.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "proton-mail-mcp",
-      "version": "1.0.2",
+      "version": "2.0.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -28,28 +28,39 @@
         },
         {
           "name": "PROTONMAIL_PASSWORD",
-          "description": "Your Proton Mail SMTP password (not your login password; generate one in Proton settings)",
-          "isRequired": true,
+          "description": "The Proton Mail Bridge password (not your login password); with smtp.protonmail.ch, an SMTP token. Set exactly one of PROTONMAIL_PASSWORD, PROTONMAIL_PASSWORD_FILE or PROTONMAIL_PASSWORD_COMMAND",
+          "isRequired": false,
           "isSecret": true
         },
         {
+          "name": "PROTONMAIL_PASSWORD_FILE",
+          "description": "Alternative to PROTONMAIL_PASSWORD: path to a file containing the password",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "PROTONMAIL_PASSWORD_COMMAND",
+          "description": "Alternative to PROTONMAIL_PASSWORD: shell command that prints the password, e.g. a macOS Keychain lookup",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
           "name": "PROTONMAIL_HOST",
-          "description": "SMTP host",
-          "default": "smtp.protonmail.ch",
+          "description": "SMTP host. Defaults to Proton Mail Bridge; use smtp.protonmail.ch for Proton's SMTP submission service (the default before 2.0.0)",
+          "default": "127.0.0.1",
           "isRequired": false,
           "isSecret": false
         },
         {
           "name": "PROTONMAIL_PORT",
-          "description": "SMTP port",
-          "default": "587",
+          "description": "SMTP port. When unset: 1025 (Bridge) for a host on this machine, 587 for any other host such as smtp.protonmail.ch",
           "format": "number",
           "isRequired": false,
           "isSecret": false
         },
         {
           "name": "PROTONMAIL_SECURE",
-          "description": "Use TLS for SMTP (true for port 465)",
+          "description": "false: STARTTLS (Bridge's default). true: TLS from the first byte (Bridge's SSL mode, or port 465)",
           "default": "false",
           "isRequired": false,
           "isSecret": false
@@ -105,6 +116,12 @@
         {
           "name": "ALLOW_FILE_DOWNLOAD_DIR",
           "description": "Allowlist directory enabling download_attachment.saveTo; when unset, attachments return as inline base64",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "ALLOW_FILE_ATTACH_DIR",
+          "description": "Folder send_email and save_draft may read attachments from by path; when unset, attachments must be passed as base64",
           "isRequired": false,
           "isSecret": false
         },

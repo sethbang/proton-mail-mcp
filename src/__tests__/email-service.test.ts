@@ -309,3 +309,24 @@ describe("EmailService", () => {
     });
   });
 });
+
+describe("EmailService.buildRawMessage", () => {
+  const message = { to: "a@example.com", bcc: "hidden@example.com", subject: "s", body: "b" };
+
+  it("leaves Bcc out of a message bound for the wire", async () => {
+    const raw = (await new EmailService(baseConfig).buildRawMessage(message)).toString();
+    expect(raw).not.toContain("hidden@example.com");
+  });
+
+  it("keeps Bcc in a draft, so send_draft still knows the recipients", async () => {
+    const raw = (await new EmailService(baseConfig).buildRawMessage(message, { keepBcc: true })).toString();
+    expect(raw).toMatch(/^Bcc: hidden@example\.com/m);
+  });
+
+  it("puts Reply-To in a saved draft (QA 2026-11-30 fx52: the draft read back had none)", async () => {
+    const raw = (
+      await new EmailService(baseConfig).buildRawMessage({ ...message, replyTo: "ops@example.com" }, { keepBcc: true })
+    ).toString();
+    expect(raw).toMatch(/^Reply-To: ops@example\.com/m);
+  });
+});
