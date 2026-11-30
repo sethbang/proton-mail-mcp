@@ -360,6 +360,19 @@ export function assertSinceBeforeNotIdentical(since?: string, before?: string): 
 }
 
 /**
+ * Refuse a size range nothing fits in (`larger` and `smaller` are both
+ * exclusive), so every search path errors instead of reporting "nothing
+ * found" (QA 2026-11-30).
+ */
+export function assertSizeRange(larger?: number, smaller?: number): void {
+  if (larger !== undefined && smaller !== undefined && larger >= smaller - 1) {
+    throw new Error(
+      `No size is larger than ${larger} and smaller than ${smaller} bytes. Pass larger < smaller to search a range.`,
+    );
+  }
+}
+
+/**
  * Check whether a string is a valid YYYY-MM-DD calendar date.
  * Used by Zod refinements on IMAP date filters.
  */

@@ -2607,11 +2607,6 @@ function registerTools(server: McpServer): void {
       try {
         if (larger !== undefined) validateSizeBound(larger);
         if (smaller !== undefined) validateSizeBound(smaller);
-        if (larger !== undefined && smaller !== undefined && larger >= smaller - 1) {
-          throw new Error(
-            `No size is larger than ${larger} and smaller than ${smaller} bytes. Pass larger < smaller to search a range.`,
-          );
-        }
         if (listId !== undefined) validateListId(listId);
 
         const page = await imapService.searchMessagePage(

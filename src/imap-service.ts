@@ -7,6 +7,7 @@ import {
   validateFolderPath,
   validatePartNumber,
   assertSinceBeforeNotIdentical,
+  assertSizeRange,
   tagMailError,
   assertMoveDestination,
   assertFolderDestination,
@@ -1171,6 +1172,7 @@ export class ImapService {
     // Throw at the query-build boundary so every caller (search, count, bulk,
     // top_senders) surfaces it the same way.
     assertSinceBeforeNotIdentical(criteria.since, criteria.before);
+    assertSizeRange(criteria.larger, criteria.smaller);
     const q: SearchObject = {};
     if (criteria.from) q.from = criteria.from;
     if (criteria.to) q.to = criteria.to;

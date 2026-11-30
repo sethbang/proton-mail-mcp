@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
   validateFolderPath,
   validatePartNumber,
+  assertSizeRange,
   sanitizeFilename,
   sanitizeFromName,
   isValidEmailAddress,
@@ -809,6 +810,23 @@ describe("isValidMimeContentType", () => {
 });
 
 import { assertSinceBeforeNotIdentical, looksLikeAddressInDisplayName } from "../validation.js";
+
+describe("assertSizeRange boundaries", () => {
+  it("accepts a one-byte range and single bounds", () => {
+    expect(() => assertSizeRange(5, 7)).not.toThrow();
+    expect(() => assertSizeRange(undefined, 5)).not.toThrow();
+    expect(() => assertSizeRange(5, undefined)).not.toThrow();
+  });
+  it("refuses ranges nothing fits in", () => {
+    for (const [l, s] of [
+      [5, 6],
+      [6, 5],
+      [5, 5],
+    ]) {
+      expect(() => assertSizeRange(l, s)).toThrow(/No size is larger than/);
+    }
+  });
+});
 
 describe("assertSinceBeforeNotIdentical", () => {
   it("throws when since equals before (IMAP BEFORE is exclusive — matches nothing)", () => {

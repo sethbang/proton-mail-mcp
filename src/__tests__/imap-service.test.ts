@@ -4193,6 +4193,14 @@ describe("ImapService", () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
+    it("refuses an empty size range before searching", async () => {
+      const service = makeService();
+      await expect(service.countMessages("INBOX", { larger: 50000, smaller: 1000 })).rejects.toThrow(
+        /No size is larger than/,
+      );
+      expect(mockSearch).not.toHaveBeenCalled();
+    });
+
     it("returns 0 on empty SEARCH result", async () => {
       mockSearch.mockResolvedValue([]);
       const service = makeService();
