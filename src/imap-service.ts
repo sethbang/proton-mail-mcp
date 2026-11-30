@@ -2113,7 +2113,11 @@ export class ImapService {
         lock.release();
       }
       if (copied === false) {
-        throw new Error(`Couldn't file UID ${uid} from ${folder} into ${destination}: the server refused the copy.`);
+        // Seen live (2026-11-30): a message deleted moments earlier stays
+        // listed in All Mail, but the server refuses to copy it.
+        throw new Error(
+          `Couldn't file UID ${uid} from ${folder} into ${destination}: the server refused the copy. If it was just deleted or moved, ${folder} can keep listing it for a minute or two; list ${folder} again before retrying.`,
+        );
       }
       const mapped = copied.uidMap?.get(uid);
       const destLock = await this.lockFolder(client, destination);

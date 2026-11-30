@@ -5477,6 +5477,14 @@ describe("ImapService message identity (X-Pm-Internal-Id)", () => {
     expect(mockMessageCopy).toHaveBeenCalledWith("136", "Archive", { uid: true });
   });
 
+  it("explains a refused copy of a message that may have just been deleted (live 2026-11-30)", async () => {
+    mockFetchOne.mockResolvedValueOnce(withId(372, "A"));
+    mockMessageCopy.mockResolvedValueOnce(false);
+    await expect(makeService().fileFromView("All Mail", 372, "Trash")).rejects.toThrow(
+      /refused the copy.*just deleted or moved.*minute or two/,
+    );
+  });
+
   it("doesn't claim success if what arrived is a different message", async () => {
     mockFetchOne.mockResolvedValueOnce(withId(136, "A"));
     mockMessageCopy.mockResolvedValueOnce({ uidMap: new Map([[136, 15]]) });
