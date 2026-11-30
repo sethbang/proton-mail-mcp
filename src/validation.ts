@@ -327,6 +327,11 @@ export function buildReplyAllRecipients(
  * lowercased literal so a malformed entry is treated as external (fail-closed),
  * never silently dropped from the guard's view.
  */
+/** Entries of recipient lists that aren't usable addresses, as typed. */
+export function unusableAddresses(recipientLists: (string | undefined)[]): string[] {
+  return recipientLists.flatMap((l) => (l ? parseAddressList(l).invalid : []));
+}
+
 /** Most unique recipients (To, Cc and Bcc together) one message may have. */
 export const MAX_RECIPIENTS = 50;
 
@@ -920,6 +925,14 @@ export async function resolveAllowlistedPath(
   if (escapesRoot(rel)) {
     throw new Error("saveTo escapes ALLOW_FILE_DOWNLOAD_DIR.");
   }
+  // A hidden name: with a broad download folder (e.g. the home folder) a
+  // download could create .zshrc, .npmrc or a file in .git/hooks (release
+  // review 2026-11-30). Reading such names as attachments stays allowed.
+  if (rel.split(/[\\/]/).some((seg) => seg.startsWith("."))) {
+    throw new Error(
+      'saveTo can\'t name a hidden file or folder (a name starting with "."). Pick a name without the leading dot.',
+    );
+  }
   // "." used to fall through to the symlink check (its parent is outside the
   // folder) and report a symlink escape that wasn't there (QA 2026-11-30).
   if (rel === "" || /[\\/]$/.test(saveTo)) {
@@ -984,6 +997,23 @@ export async function attachPathHint(savedPath: string, attachDir: string | unde
     // Fall through: not resolvable as inside the attach folder.
   }
   return "It isn't inside ALLOW_FILE_ATTACH_DIR, so it can't be attached by path; send it as base64 content, or save it under that folder.";
+}
+
+/**
+ * Read an attachment file the send will carry, refusing it before reading
+ * when it's larger than `remaining` bytes (a multi-GB file used to be read
+ * into memory first) and never following a symbolic link swapped in after
+ * resolveAttachmentFile checked the path (release review 2026-11-30).
+ */
+export async function readAttachmentFile(file: string, remaining: number): Promise<Buffer> {
+  const handle = await nodeFs.open(file, nodeFsConstants.O_RDONLY | nodeFsConstants.O_NOFOLLOW);
+  try {
+    const { size } = await handle.stat();
+    if (size > remaining) throw new Error("Attachments exceed Proton Mail's 25 MB limit for one message.");
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
 }
 
 export async function writeSavedFile(target: string, bytes: Buffer, overwrite: boolean): Promise<void> {

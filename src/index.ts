@@ -41,6 +41,8 @@ import {
   assertMoveDestination,
   resolveAllowlistedPath,
   writeSavedFile,
+  unusableAddresses,
+  readAttachmentFile,
   assertRecipientLimit,
   attachPathHint,
   replyRecipient,
@@ -672,7 +674,7 @@ async function loadAttachments(
     let filename = a.filename;
     if (a.path !== undefined) {
       const file = await resolveAttachmentFile(a.path, ALLOW_FILE_ATTACH_DIR);
-      const bytes = await fs.readFile(file);
+      const bytes = await readAttachmentFile(file, MAX_ATTACHMENT_BYTES - total);
       total += bytes.length;
       content = bytes.toString("base64");
       filename = filename || file.split(/[\\/]/).pop() || "attachment";
@@ -3384,6 +3386,14 @@ function registerTools(server: McpServer): void {
           ];
           if (recipients.length === 0) {
             throw new Error(`Draft UID ${uid} has no recipients. Add them with save_draft (replaceDraftUid: ${uid}).`);
+          }
+          // addressesIn keeps unparseable entries as typed, and they would go
+          // to the SMTP server as envelope recipients (release review 2026-11-30).
+          const unusable = unusableAddresses([draft.to, draft.cc, draft.bcc]);
+          if (unusable.length > 0) {
+            throw new Error(
+              `Draft UID ${uid} has recipient entries that aren't addresses: ${unusable.map((u) => JSON.stringify(oneLine(u))).join(", ")}. Fix them with save_draft (replaceDraftUid: ${uid}), then send it.`,
+            );
           }
           const outbound = evaluateOutbound([draft.to, draft.cc, draft.bcc]);
           // send_email requires a subject; a draft may be saved without one,

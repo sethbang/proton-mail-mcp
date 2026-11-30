@@ -29,6 +29,8 @@ import {
   validateListId,
   resolveAllowlistedPath,
   writeSavedFile,
+  unusableAddresses,
+  readAttachmentFile,
   assertRecipientLimit,
   MAX_RECIPIENTS,
   attachPathHint,
@@ -480,6 +482,13 @@ describe("resolveAllowlistedPath (download_attachment.saveTo safety)", () => {
     await expect(resolveAllowlistedPath("/etc/passwd", allowDir, identityRealpath)).rejects.toThrow(
       /must be a relative path/,
     );
+  });
+
+  it("refuses hidden file and folder names, which a broad download folder could turn into .zshrc or .git/hooks (release review 2026-11-30)", async () => {
+    for (const p of [".zshrc", "sub/.npmrc", ".git/hooks/pre-commit", "..notes.txt"]) {
+      await expect(resolveAllowlistedPath(p, allowDir, identityRealpath)).rejects.toThrow(/hidden/);
+    }
+    await expect(resolveAllowlistedPath("sub/file.v2.json", allowDir, identityRealpath)).resolves.toBeTruthy();
   });
 
   it("rejects '..' traversal attempts that escape the allow root", async () => {
@@ -1431,5 +1440,38 @@ describe("assertRecipientLimit (release review 2026-11-30)", () => {
     expect(() => assertRecipientLimit([list(30), undefined, list(21, 30)])).toThrow(
       /51 recipients.*at most 50.*split/i,
     );
+  });
+});
+
+describe("readAttachmentFile (release review 2026-11-30)", () => {
+  const dir = () => fsSync.mkdtempSync(path.join(os.tmpdir(), "pmcp-read-"));
+
+  it("reads a file within the remaining budget", async () => {
+    const f = path.join(dir(), "a.txt");
+    fsSync.writeFileSync(f, "hello");
+    expect((await readAttachmentFile(f, 10)).toString()).toBe("hello");
+  });
+
+  it("refuses a file over the budget before reading it", async () => {
+    const f = path.join(dir(), "big.bin");
+    fsSync.writeFileSync(f, Buffer.alloc(11));
+    await expect(readAttachmentFile(f, 10)).rejects.toThrow(/25 MB limit/);
+  });
+
+  it("refuses a symbolic link swapped in after the path was checked", async () => {
+    const d = dir();
+    fsSync.writeFileSync(path.join(d, "real.txt"), "x");
+    fsSync.symlinkSync(path.join(d, "real.txt"), path.join(d, "link.txt"));
+    await expect(readAttachmentFile(path.join(d, "link.txt"), 10)).rejects.toThrow();
+  });
+});
+
+describe("unusableAddresses (release review 2026-11-30)", () => {
+  it("lists the entries of To/Cc/Bcc that aren't addresses", () => {
+    expect(unusableAddresses(["a@x.com, not an address", undefined, "B <b@x.com>; @@"])).toEqual([
+      "not an address",
+      "@@",
+    ]);
+    expect(unusableAddresses(["a@x.com", "b@x.com"])).toEqual([]);
   });
 });

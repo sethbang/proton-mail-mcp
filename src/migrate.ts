@@ -176,11 +176,23 @@ export function writePins(
       changed++;
     }
   }
-  const backup = `${file}.pre-2.0.0-backup`;
-  if (changed === 0) return { backup, changed };
+  const base = `${file}.pre-2.0.0-backup`;
+  if (changed === 0) return { backup: base, changed };
 
   const mode = before.mode & 0o777;
-  fs.copyFileSync(file, backup);
+  // Never replace an earlier backup: a second --write (say, after adding an
+  // entry) would otherwise overwrite the original 1.x config with an already
+  // migrated one (release review 2026-11-30). COPYFILE_EXCL makes it atomic.
+  let backup = base;
+  for (let n = 1; ; n++) {
+    try {
+      fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      backup = `${base}.${n}`;
+    }
+  }
   fs.chmodSync(backup, mode);
   const tmp = `${file}.migrate-${process.pid}.tmp`;
   const indent = /^\{\n(\t| +)/.exec(text)?.[1] ?? "  ";

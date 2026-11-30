@@ -113,6 +113,17 @@ describe("runMigrateCli", () => {
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   });
 
+  it("never replaces an earlier backup (release review 2026-11-30)", async () => {
+    const file = writeConfig("mcp.json", { mcpServers: { pm: npxEntry } });
+    const first = `${file}.pre-2.0.0-backup`;
+    fs.writeFileSync(first, "original 1.x config");
+    const { code, text } = await run(["--write", "--config", file]);
+    expect(code).toBe(0);
+    expect(fs.readFileSync(first, "utf8")).toBe("original 1.x config");
+    expect(JSON.parse(fs.readFileSync(`${first}.1`, "utf8")).mcpServers.pm).toEqual(npxEntry);
+    expect(text).toContain(".pre-2.0.0-backup.1");
+  });
+
   it("finds entries in Claude Code's per-project maps", async () => {
     const file = writeConfig(".claude.json", { projects: { "/home/me/app": { mcpServers: { pm: npxEntry } } } });
     const { text } = await run(["--config", file]);
