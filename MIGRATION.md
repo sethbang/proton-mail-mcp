@@ -23,7 +23,7 @@ Then answer the questions below.
 
 | Your config | What happens in 2.0 | What to do |
 |---|---|---|
-| `PROTONMAIL_HOST` is set (e.g. `127.0.0.1` for Bridge) | Nothing changes. | Nothing. |
+| `PROTONMAIL_HOST` is set (e.g. `127.0.0.1` for Bridge, or `smtp.protonmail.ch`) | Nothing changes. With `PROTONMAIL_PORT` unset, the port is still 587 for a remote host such as `smtp.protonmail.ch`, as in 1.x; for a host on this machine (`127.0.0.1`, `localhost`) it is now Bridge's 1025. | Nothing, unless `PROTONMAIL_HOST` is this machine and `PROTONMAIL_PORT` is unset: then set the SMTP port Bridge shows. |
 | `PROTONMAIL_HOST` is **not** set | 1.x sent mail through `smtp.protonmail.ch:587` with an SMTP token. 2.0 sends through Proton Mail Bridge at `127.0.0.1:1025`, using the Bridge password. | Keep the 1.x behaviour: run `migrate --write`, which adds `PROTONMAIL_HOST=smtp.protonmail.ch` and `PROTONMAIL_PORT=587`. Or switch to Bridge: set `PROTONMAIL_HOST=127.0.0.1` and the SMTP port, security and password shown in Bridge. Bridge moves to another port when 1025 is taken, and "SSL" there means `PROTONMAIL_SECURE=true`. `proton-mail-mcp doctor` finds the right port and setting for you. |
 
 `migrate --write` backs each file up first, to `<file>.pre-2.0.0-backup`. Close the client before running it, and restart it afterwards.

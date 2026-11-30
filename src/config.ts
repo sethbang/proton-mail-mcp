@@ -34,6 +34,18 @@ export interface MailEndpoint {
  */
 export const DEFAULT_SMTP = { host: "127.0.0.1", port: 1025 } as const;
 export const DEFAULT_IMAP = { host: "127.0.0.1", port: 1143 } as const;
+/** Proton's SMTP submission port, the 1.x default for every host. */
+export const SUBMISSION_PORT = 587;
+
+/**
+ * The SMTP port when PROTONMAIL_PORT is unset: Bridge's 1025 for a host on
+ * this machine, 587 for any other. 1.x used 587 whatever the host, so a 1.x
+ * config naming only PROTONMAIL_HOST=smtp.protonmail.ch keeps working
+ * (release review 2026-11-30). Bridge on another machine needs its port set.
+ */
+export function defaultSmtpPort(host: string): number {
+  return isLoopbackHost(host) ? DEFAULT_SMTP.port : SUBMISSION_PORT;
+}
 
 /** Shown at startup and by the doctor while PROTONMAIL_HOST is unset. */
 export const SMTP_DEFAULT_NOTICE =
@@ -230,7 +242,7 @@ export function loadMailSettings(env: Env): MailSettings {
   return {
     smtp: {
       host: smtpHost,
-      port: parsePort(env.PROTONMAIL_PORT, DEFAULT_SMTP.port),
+      port: parsePort(env.PROTONMAIL_PORT, defaultSmtpPort(smtpHost)),
       secure: env.PROTONMAIL_SECURE === "true",
       user: env.PROTONMAIL_USERNAME,
       pass: password,

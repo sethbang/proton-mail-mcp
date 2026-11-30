@@ -11,7 +11,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 ### Breaking changes
 
-- **SMTP defaults to Proton Mail Bridge, `127.0.0.1:1025` with STARTTLS**, matching IMAP. 1.x defaulted to `smtp.protonmail.ch:587` (Proton's SMTP submission service, which takes an SMTP token, not the Bridge password). Configs that set `PROTONMAIL_HOST` are unaffected; `migrate --write` pins the old default for those that didn't. While `PROTONMAIL_HOST` is unset, the server says so at startup and in `check_connection`.
+- **SMTP defaults to Proton Mail Bridge, `127.0.0.1:1025` with STARTTLS**, matching IMAP. 1.x defaulted to `smtp.protonmail.ch:587` (Proton's SMTP submission service, which takes an SMTP token, not the Bridge password). Configs that set `PROTONMAIL_HOST` are unaffected: an unset `PROTONMAIL_PORT` still means 587 for a remote host, as in 1.x, and Bridge's 1025 only for a host on this machine. `migrate --write` pins the old default for configs that didn't set a host. While `PROTONMAIL_HOST` is unset, the server says so at startup and in `check_connection`.
 - **Credentials go only over TLS.** On a non-SSL port the server requires STARTTLS before logging in, so a program squatting on Bridge's port (Mailpit and MailHog default to 1025) is refused instead of receiving the password.
 - **Permanent deletes need `confirm: true`** in `delete_message` and `delete_thread`, as `bulk_delete` already did.
 - **`list_messages` pages with `cursor`** in date order. Bridge's UIDs aren't in date order, so the 1.x "smallest UID on the page" cursor skipped messages. `beforeUid` is now a UID filter, and the paging key only with `sortByUid`.

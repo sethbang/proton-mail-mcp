@@ -110,6 +110,20 @@ describe("loadMailSettings", () => {
     expect(s.smtpHostDefaulted).toBe(false);
   });
 
+  it("defaults the SMTP port by host: Bridge's 1025 on this machine, 587 elsewhere (release review 2026-11-30)", () => {
+    // 1.x defaulted the port to 587 whatever the host, so a 1.x config with
+    // only PROTONMAIL_HOST=smtp.protonmail.ch must keep working.
+    const port = (env: Record<string, string>) => loadMailSettings(env).smtp.port;
+    expect(port({})).toBe(1025);
+    expect(port({ PROTONMAIL_HOST: "127.0.0.1" })).toBe(1025);
+    expect(port({ PROTONMAIL_HOST: "localhost" })).toBe(1025);
+    expect(port({ PROTONMAIL_HOST: "::1" })).toBe(1025);
+    expect(port({ PROTONMAIL_HOST: "smtp.protonmail.ch" })).toBe(587);
+    expect(port({ PROTONMAIL_HOST: "192.168.1.20" })).toBe(587);
+    expect(port({ PROTONMAIL_HOST: "smtp.protonmail.ch", PROTONMAIL_PORT: "465" })).toBe(465);
+    expect(port({ PROTONMAIL_HOST: "127.0.0.1", PROTONMAIL_PORT: "1029" })).toBe(1029);
+  });
+
   it("lets IMAP_PASSWORD override the shared password for IMAP only", () => {
     const s = loadMailSettings({ PROTONMAIL_PASSWORD_COMMAND: "printf shared", IMAP_PASSWORD: "imap-only" });
     expect(s.smtp.pass).toBe("shared");
