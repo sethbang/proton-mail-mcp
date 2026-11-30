@@ -24,7 +24,7 @@ import {
 } from "./config.js";
 import type { MailSettings } from "./config.js";
 import { diagnose, formatReport } from "./doctor.js";
-import type { MailboxCopy, MessageSummary, SearchCriteria, ThreadMember, ThreadOpResult } from "./imap-service.js";
+import type { MailboxCopy, SearchCriteria, ThreadMember, ThreadOpResult } from "./imap-service.js";
 import { isAggregateView } from "./imap-service.js";
 import {
   validateImapFlag,
@@ -54,7 +54,8 @@ import {
   MAX_ATTACHMENT_BYTES,
   isTextContentType,
 } from "./validation.js";
-import { wellFormedDeep, fenceToken } from "./text.js";
+import { wellFormedDeep, fenceToken, plural } from "./text.js";
+import { formatMessageRows, listHeading, pageCountText } from "./message-rows.js";
 import { formatCopies, formatThreadPreview, threadMoveSkip } from "./thread-preview.js";
 
 // Treat settings a bundle host left as literal `${user_config.x}` text as unset,
@@ -187,35 +188,9 @@ function sanitizeError(error: unknown): string {
   return sanitizeErrorMessage(error);
 }
 
-/** "1 message", "2 messages". */
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
-}
-
 /** The account's own address, for showing To instead of From on mail it sent. */
 function selfAddress(): string {
   return (PROTONMAIL_USERNAME ?? "").toLowerCase();
-}
-
-/**
- * One line per message for list_messages and search_messages.
- *
- * Mail the account sent itself (Sent, Drafts, self-sent copies) shows To:
- * instead of a From: column that would always be the account. `\Recent` is
- * hidden: every new IMAP session sees it on new mail, so it carries no
- * information here.
- */
-function formatMessageRows(messages: MessageSummary[]): string {
-  const self = selfAddress();
-  return messages
-    .map((m) => {
-      const flags = m.flags.filter((f) => f !== "\\Recent");
-      const flagText = flags.length > 0 ? ` [${flags.join(", ")}]` : "";
-      const fromSelf = self !== "" && m.from.toLowerCase().includes(self);
-      const party = fromSelf ? `To: ${m.to || "(no recipients)"}` : `From: ${m.from}`;
-      return `UID ${m.uid} | ${m.date} | ${party} | ${m.subject}${flagText}${m.snippet ? ` — ${m.snippet}` : ""}`;
-    })
-    .join("\n");
 }
 
 /** One attachment row: part number, name, type, approximate size, and "(inline)" for embedded parts. */
@@ -356,7 +331,7 @@ async function previewRows(folder: string, uids: number[]): Promise<string> {
   try {
     const rows = await imapService.describeUids(folder, uids, 50);
     const more = uids.length > rows.length ? `\n  …and ${uids.length - rows.length} more` : "";
-    return `\n${formatMessageRows(rows)
+    return `\n${formatMessageRows(rows, selfAddress())
       .split("\n")
       .map((l) => `  ${l}`)
       .join("\n")}${more}`;
@@ -513,11 +488,6 @@ const confirmPermanentSchema = z
   .describe(
     "Required (true) together with `permanent: true`: a permanent delete can't be undone. Ignored for moves to Trash and dry runs.",
   );
-
-/** "Showing 20 of 128" when there are more pages, otherwise "128". */
-function pageCountText(shown: number, total: number, noun: string): string {
-  return shown < total ? `Showing ${shown} of ${plural(total, noun)}` : plural(total, noun);
-}
 
 // Create email service configuration
 const emailConfig: EmailConfig = {
@@ -2141,7 +2111,7 @@ function registerTools(server: McpServer): void {
     {
       title: "List messages",
       description:
-        "List messages in a folder, newest first by date. Returns subject, sender (recipient for mail the account sent), date and flags for each message, and the folder's total. A non-selectable namespace container (e.g. `Folders`/`Labels`) is rejected with an actionable error rather than returning an empty list.\n\n**Paging:** when there are more messages the result ends with a `cursor` value; pass it back unchanged to get the next page. Pages follow date order exactly, with nothing skipped or repeated. (UID order is not date order on Proton Bridge, which is why paging is not by UID.)",
+        "List messages in a folder, newest first by date. Returns subject, sender (recipient for mail the account sent to others), date and flags for each message, and the folder's total. A non-selectable namespace container (e.g. `Folders`/`Labels`) is rejected with an actionable error rather than returning an empty list.\n\n**Paging:** when there are more messages the result ends with a `cursor` value; pass it back unchanged to get the next page. Pages follow date order exactly, with nothing skipped or repeated. (UID order is not date order on Proton Bridge, which is why paging is not by UID.)",
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
       inputSchema: z.object({
         folder: z.string().optional().default("INBOX").describe("Folder path to list messages from (default: INBOX)"),
@@ -2211,7 +2181,7 @@ function registerTools(server: McpServer): void {
           content: [
             {
               type: "text" as const,
-              text: `${pageCountText(messages.length, page.total, "message")} in ${folder}:${snippetNote(includeSnippet, messages)}\n\n${formatMessageRows(messages)}${paginationHint}`,
+              text: `${listHeading(messages.length, page.total, folder, { beforeUid, sortByUid })}${snippetNote(includeSnippet, messages)}\n\n${formatMessageRows(messages, selfAddress())}${paginationHint}`,
             },
           ],
         };
@@ -2656,7 +2626,7 @@ function registerTools(server: McpServer): void {
           content: [
             {
               type: "text" as const,
-              text: `${pageCountText(messages.length, page.total, "message")} found:${snippetNote(includeSnippet, messages)}\n\n${formatMessageRows(messages)}${paginationHint}${notes}`,
+              text: `${pageCountText(messages.length, page.total, "message")} found:${snippetNote(includeSnippet, messages)}\n\n${formatMessageRows(messages, selfAddress())}${paginationHint}${notes}`,
             },
           ],
         };

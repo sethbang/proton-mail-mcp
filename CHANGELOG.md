@@ -50,6 +50,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **Email text could fake the end of the untrusted block.** `read_message` and `download_attachment(asText)` markers now carry a random token per call (`[BEGIN UNTRUSTED EMAIL BODY 9f3c2a1b]` … `[END UNTRUSTED EMAIL BODY 9f3c2a1b]`) that the fenced text doesn't contain.
 - **File paths.** An attachment `path` naming a folder passed the dry run and failed the send; it's refused up front. `saveTo: "."` (or any folder) is refused as a folder instead of reported as a symlink escape. Control characters are refused in both. Traversal and not-found errors no longer print the allowed folder's absolute path. A file name that merely starts with `..` is accepted.
 - **The sanitizer says everything it stripped.** With `sanitizeHtml`, the send result used to name only remote images. It now also counts removed `<script>`/`<style>` elements, other dropped tags, event-handler attributes, inline styles, links with a disallowed scheme such as `javascript:`, and other dropped attributes. Counts only: it never repeats the input's names or values (Gemini QA 2026-11-30).
+- **`list_messages` headings say what they count.** With `beforeUid` the heading names the bound ("Showing 3 of 30 messages with UID < 105 in INBOX"), so newer UIDs left out of the total don't look like lost mail, and with `sortByUid` it says the order is not date order.
 - **Search size bounds.** `larger`/`smaller` must be positive in the schema, and a range with nothing in it (`larger` ≥ `smaller`) is an error instead of an empty result, in `search_messages`, `count_messages` and the bulk tools' `match` alike.
 - **Date filters missed evening mail west of UTC.** Bridge compares `since` in local time and `before` in UTC, so a message at 03:22Z on Nov 30 (Nov 29 evening in MST) matched neither `since: 2026-11-30` nor `before: 2026-11-30`. `since`/`before` (search, count, bulk `match`, `top_senders`) and `mark_all_read.olderThan` are now UTC dates, the zone every timestamp is printed in: the server asks Bridge for a day more on each side and applies the exact range itself.
 - **HTML with backslash-quoted attributes is refused.** `href=\"…\"` (JSON-double-encoded quotes) made the sanitizer read a relative URL, so a remote image survived and every link broke. Like literal `\n` in `markdownBody`, it's now an error that says what went wrong.
@@ -80,6 +81,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 ### Changed
 
 - MCP TypeScript SDK 2.4.0.
+- **Message rows show From: on mail you sent only to yourself** (including your `+tag` addresses), so the display name it went out under stays visible. Mail you sent to anyone else still shows To: (Gemini QA 2026-11-30).
 
 ## [1.0.0] - 2026-05-29
 

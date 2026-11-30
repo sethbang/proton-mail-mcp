@@ -83,3 +83,8 @@ export function fenceToken(content: string): string {
   while (content.includes(token));
   return token;
 }
+
+/** "1 message", "2 messages". */
+export function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
