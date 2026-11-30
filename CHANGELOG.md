@@ -372,6 +372,7 @@ The first stable release. Folds the v0.6.0 work (bulk operations, labels, thread
 - Security hardening: input validation, credential sanitization in error messages, rate limiting (10 emails/min), attachment size limits.
 - Debug logging to stderr via `DEBUG=true`.
 
+[2.0.0]: https://github.com/sethbang/proton-mail-mcp/compare/v1.0.2...v2.0.0
 [1.0.0]: https://github.com/sethbang/proton-mail-mcp/compare/v0.5.0...v1.0.0
 [0.5.0]: https://github.com/sethbang/proton-mail-mcp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/sethbang/proton-mail-mcp/compare/v0.4.0...v0.4.1
