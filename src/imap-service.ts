@@ -2252,10 +2252,17 @@ export class ImapService {
    * (the default) gives up after ~5 s so a send doesn't hold the tool call for
    * the ~30 s Proton can take to file the copy (Mate run 2026-11-29: most of
    * every send was this wait); "wait" keeps the full ~30 s window.
+   *
+   * Live probe (2026-11-29, 3 self-sends): the copy appeared in Sent 14-25 s
+   * after SMTP accepted it, at the same moment on a held connection, after a
+   * NOOP and on a fresh connection, so the view isn't stale; Proton is just
+   * slow to file it. The old growing backoff (checks at 12.7, 20.2, 30.2 s)
+   * then found a copy up to 10 s late, which is why so many sends reported
+   * ~31 s. "wait" now checks every 2 s.
    */
   static readonly SENT_LOOKUP = {
     quick: [500, 1000, 1500, 2000],
-    wait: [500, 1000, 2000, 3500, 5500, 7500, 10000],
+    wait: Array.from({ length: 15 }, () => 2000),
   } as const;
 
   async findSentCopyMeta(

@@ -2409,7 +2409,7 @@ describe("ImapService", () => {
       }
     });
 
-    it('budget "wait" keeps the full ~30 s window (8 attempts)', async () => {
+    it('budget "wait" checks every 2 s for ~30 s (16 attempts)', async () => {
       vi.useFakeTimers();
       try {
         mockList.mockResolvedValueOnce([{ path: "Sent", name: "Sent", specialUse: "\\Sent" }]);
@@ -2419,7 +2419,7 @@ describe("ImapService", () => {
         const pending = makeService().findSentCopyMeta("<never@example.com>", { budget: "wait" });
         await vi.runAllTimersAsync();
         await pending;
-        expect(mockSearch).toHaveBeenCalledTimes(8);
+        expect(mockSearch).toHaveBeenCalledTimes(16);
         expect(Date.now() - started).toBe(30000);
       } finally {
         vi.useRealTimers();
