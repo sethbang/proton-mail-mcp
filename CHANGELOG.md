@@ -21,6 +21,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **`create_folder("Receipts")` creates `Folders/Receipts`**; label tools accept `Work` as well as `Labels/Work`.
 - **`save_draft` refuses to replace an unrelated draft** unless `replaceUnrelated: true`.
 - **Output formats**: IMAP refusals carry the server's reason instead of "Command failed"; bulk dry runs list one message per line; list headers read "Showing N of M messages"; mail the account sent shows `To:`; `\Recent` is hidden.
+- **The untrusted-content markers carry a token**: `[BEGIN UNTRUSTED EMAIL BODY 9f3c2a1b]` … `[END UNTRUSTED EMAIL BODY 9f3c2a1b]`, a new random token per call, and the same for `UNTRUSTED ATTACHMENT TEXT`. A template matching the literal `[END UNTRUSTED EMAIL BODY]` should match `\[END UNTRUSTED EMAIL BODY [0-9a-f]{8}\]` and take the END whose token matches BEGIN's.
 
 ### Added
 

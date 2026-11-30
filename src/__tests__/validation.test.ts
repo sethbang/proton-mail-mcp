@@ -1095,6 +1095,9 @@ describe("resolveAllowlistedPath folders and control characters (QA 2026-11-30)"
     const err = await resolveAllowlistedPath("../x.txt", root).catch((e: Error) => e);
     expect((err as Error).message).toMatch(/escapes ALLOW_FILE_DOWNLOAD_DIR/);
     expect((err as Error).message).not.toContain(root);
+    const missing = await resolveAllowlistedPath("nope/x.txt", root).catch((e: Error) => e);
+    expect((missing as Error).message).toMatch(/does not exist/);
+    expect((missing as Error).message).not.toContain(root);
   });
 
   it("still saves a plain file name", async () => {

@@ -761,7 +761,7 @@ export async function resolveAllowlistedPath(
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") {
       throw new Error(
-        `The target directory for saveTo does not exist under ALLOW_FILE_DOWNLOAD_DIR (${allowRoot}). Create the subdirectory first, or pass a saveTo path whose parent already exists.`,
+        `The target directory for saveTo does not exist under ALLOW_FILE_DOWNLOAD_DIR. Create the subdirectory first, or pass a saveTo path whose parent already exists.`,
       );
     }
     throw e;
