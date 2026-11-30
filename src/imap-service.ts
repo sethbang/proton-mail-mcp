@@ -383,6 +383,32 @@ export function isAggregateView(path: string): boolean {
 }
 
 /** Mailboxes that only show messages stored elsewhere: never a message's real folder. */
+/** A YYYY-MM-DD date moved by `days`. */
+function shiftDate(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * since/before as UTC calendar dates, the zone every listing prints: since
+ * D keeps INTERNALDATE >= D 00:00Z, before D keeps < D 00:00Z. Bridge's own
+ * SEARCH puts SINCE in local time and BEFORE in UTC, so an evening message
+ * west of UTC matched neither side of a boundary (QA 2026-11-30).
+ */
+export function utcDateFilter(
+  since: string | undefined,
+  before: string | undefined,
+): ((d: Date | string | undefined) => boolean) | undefined {
+  if (!since && !before) return undefined;
+  const lo = since ? Date.parse(`${since}T00:00:00Z`) : -Infinity;
+  const hi = before ? Date.parse(`${before}T00:00:00Z`) : Infinity;
+  return (d) => {
+    const t = d === undefined ? NaN : new Date(d).getTime();
+    return Number.isNaN(t) || (t >= lo && t < hi); // no date: keep, as the server matched it
+  };
+}
+
 function isViewMailbox(mb: { path: string; specialUse?: string }): boolean {
   const use = (mb.specialUse ?? "").toLowerCase();
   return (
@@ -1150,8 +1176,10 @@ export class ImapService {
     if (criteria.to) q.to = criteria.to;
     if (criteria.subject) q.subject = criteria.subject;
     if (criteria.body) q.body = criteria.body;
-    if (criteria.since) q.since = criteria.since;
-    if (criteria.before) q.before = criteria.before;
+    // One day wider than asked: Bridge compares SINCE in local time and
+    // BEFORE in UTC, so the exact range is applied afterwards (utcDateFilter).
+    if (criteria.since) q.since = shiftDate(criteria.since, -1);
+    if (criteria.before) q.before = shiftDate(criteria.before, 1);
     if (criteria.seen !== undefined) q.seen = criteria.seen;
     if (criteria.flagged !== undefined) q.flagged = criteria.flagged;
     if (criteria.larger !== undefined) q.larger = criteria.larger;
@@ -1194,7 +1222,11 @@ export class ImapService {
     const subject = criteria.subject?.trim();
     const base = this.buildSearchQuery({ ...criteria, subject: undefined });
     const query: SearchObject = Object.keys(base).length ? base : { all: true };
-    if (!subject) return (await client.search(query, { uid: true })) || [];
+    const inRange = utcDateFilter(criteria.since, criteria.before);
+    if (!subject) {
+      const found = (await client.search(query, { uid: true })) || [];
+      return inRange ? this.keepByInternalDate(client, found, inRange) : found;
+    }
 
     let candidates = (await client.search(query, { uid: true })) || [];
     if (candidates.length > ImapService.SUBJECT_CLIENT_FILTER_LIMIT) {
@@ -1213,10 +1245,29 @@ export class ImapService {
 
     const needle = ImapService.normalizeForMatch(subject);
     const matched: number[] = [];
-    for await (const msg of client.fetch(uidSet(candidates), { uid: true, envelope: true }, { uid: true })) {
+    for await (const msg of client.fetch(
+      uidSet(candidates),
+      { uid: true, envelope: true, internalDate: true },
+      { uid: true },
+    )) {
+      if (inRange && !inRange(msg.internalDate)) continue;
       if (ImapService.normalizeForMatch(msg.envelope?.subject ?? "").includes(needle)) matched.push(msg.uid);
     }
     return matched.sort((a, b) => a - b);
+  }
+
+  /** The UIDs whose INTERNALDATE passes `inRange`, ascending. */
+  private async keepByInternalDate(
+    client: ImapFlow,
+    uids: number[],
+    inRange: (d: Date | string | undefined) => boolean,
+  ): Promise<number[]> {
+    if (uids.length === 0) return [];
+    const kept: number[] = [];
+    for await (const msg of client.fetch(uidSet(uids), { uid: true, internalDate: true }, { uid: true })) {
+      if (inRange(msg.internalDate)) kept.push(msg.uid);
+    }
+    return kept.sort((a, b) => a - b);
   }
 
   /** Attachment filters are applied to at most this many candidates, newest first by date. */
@@ -2191,9 +2242,11 @@ export class ImapService {
       const lock = await this.lockFolder(client, folder);
       try {
         const query: SearchObject = { seen: false };
-        if (olderThan) query.before = olderThan;
+        if (olderThan) query.before = shiftDate(olderThan, 1);
 
-        const result = await client.search(query, { uid: true });
+        const found = (await client.search(query, { uid: true })) || [];
+        const inRange = utcDateFilter(undefined, olderThan);
+        const result = inRange ? await this.keepByInternalDate(client, found, inRange) : found;
         if (!result || result.length === 0) {
           // Same guard as list/search: "Labels" isn't a mailbox with nothing unread.
           await this.assertSelectableFolder(folder);

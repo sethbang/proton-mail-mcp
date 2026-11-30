@@ -999,6 +999,13 @@ describe("ImapService", () => {
         },
       ];
 
+      // The since filter first reads INTERNALDATEs (all inside the range).
+      mockFetch.mockReturnValueOnce(
+        (async function* () {
+          for (const uid of [69, 70, 71, 72, 73, 112, 113, 114, 115, 121])
+            yield { uid, internalDate: new Date("2026-03-01T12:00:00Z") };
+        })(),
+      );
       mockFetch.mockReturnValueOnce(
         (async function* () {
           for (const m of messages) yield m;
@@ -2271,6 +2278,36 @@ describe("ImapService", () => {
     });
   });
 
+  describe("since/before are UTC dates (QA 2026-11-30)", () => {
+    // 03:22Z on Nov 30 is the evening of Nov 29 in MST, where Bridge matched
+    // it on neither side of a since/before boundary.
+    const day = [
+      { uid: 1, internalDate: new Date("2026-11-29T22:10:00Z") },
+      { uid: 2, internalDate: new Date("2026-11-30T03:22:56Z") },
+      { uid: 3, internalDate: new Date("2026-11-28T23:59:59Z") },
+    ];
+    const countFor = async (criteria: Record<string, string>) => {
+      mockSearch.mockResolvedValueOnce(day.map((m) => m.uid));
+      mockFetch.mockReturnValueOnce(
+        (async function* () {
+          for (const m of day) yield m;
+        })(),
+      );
+      return makeService().countMessages("INBOX", criteria);
+    };
+
+    it("asks Bridge for a day more on each side", async () => {
+      await countFor({ since: "2026-11-29", before: "2026-11-30" });
+      expect(mockSearch).toHaveBeenCalledWith({ since: "2026-11-28", before: "2026-12-01" }, { uid: true });
+    });
+
+    it("puts every message on exactly one side of a boundary", async () => {
+      expect(await countFor({ since: "2026-11-30" })).toBe(1);
+      expect(await countFor({ before: "2026-11-30" })).toBe(2);
+      expect(await countFor({ since: "2026-11-29", before: "2026-11-30" })).toBe(1);
+    });
+  });
+
   describe("markAllRead", () => {
     it("marks all unread messages as read and returns count", async () => {
       mockSearch.mockResolvedValueOnce([10, 20, 30]);
@@ -2296,10 +2333,27 @@ describe("ImapService", () => {
     it("applies olderThan filter", async () => {
       mockSearch.mockResolvedValueOnce([5]);
 
+      mockFetch.mockReturnValueOnce(
+        (async function* () {
+          yield { uid: 5, internalDate: new Date("2026-03-31T23:00:00Z") };
+        })(),
+      );
       const service = new ImapService(baseConfig);
-      await service.markAllRead("INBOX", "2026-04-01");
+      expect(await service.markAllRead("INBOX", "2026-04-01")).toBe(1);
 
-      expect(mockSearch).toHaveBeenCalledWith({ seen: false, before: "2026-04-01" }, { uid: true });
+      // A day wider for Bridge, then cut at 2026-04-01 00:00 UTC.
+      expect(mockSearch).toHaveBeenCalledWith({ seen: false, before: "2026-04-02" }, { uid: true });
+    });
+
+    it("olderThan drops a message from the boundary day in UTC (QA 2026-11-30)", async () => {
+      mockSearch.mockResolvedValueOnce([5, 6]);
+      mockFetch.mockReturnValueOnce(
+        (async function* () {
+          yield { uid: 5, internalDate: new Date("2026-11-29T22:00:00Z") };
+          yield { uid: 6, internalDate: new Date("2026-11-30T03:22:56Z") };
+        })(),
+      );
+      expect(await makeService().markAllRead("INBOX", "2026-11-30", { dryRun: true })).toBe(1);
     });
   });
 

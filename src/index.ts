@@ -818,6 +818,14 @@ function resolveBody(input: { body?: string; isHtml?: boolean; markdownBody?: st
     body = input.body ?? "";
     isHtml = Boolean(input.isHtml);
   }
+  // Same mistake for HTML: `href=\"https://…\"` keeps the backslashes, so
+  // the sanitizer reads a relative URL and lets the "beacon" through, and
+  // every link breaks (QA 2026-11-30).
+  if (isHtml && /<[a-z][^>]*\s[\w-]+\s*=\s*\\["']/i.test(body)) {
+    throw new Error(
+      'The HTML body has attributes quoted with backslashes (like href=\\"…\\"); the quotes look JSON-double-encoded. Pass the HTML with plain quotes: href="https://…".',
+    );
+  }
   let sanitized = false;
   let sanitizeNotes: string[] = [];
   if (input.sanitizeHtml && isHtml && body) {
@@ -942,7 +950,7 @@ async function verifySentCopy(input: { messageId?: string; replyTo?: string; wai
     // Anti-duplicate guard: agents read a missing confirmation as a failed
     // send and resend, producing duplicate mail. Say plainly that it went out.
     const confirm = input.messageId
-      ? ` To confirm later, call get_thread with messageId "${input.messageId}" (it searches Sent too).`
+      ? ` To confirm later, wait a minute (Proton can take up to ~30 s to file it), then call get_thread with messageId "${input.messageId}" (it searches Sent too); "not found" right after a send means not filed yet, not lost.`
       : "";
     sentUidInfo = input.wait
       ? ` The message WAS accepted by the SMTP server; \`unverified\` only means the Sent-folder copy didn't appear within the lookup window (gave up after ${seconds()}; Proton indexing lag, common under load). Do NOT resend.${confirm}`
@@ -1326,7 +1334,15 @@ function registerTools(server: McpServer): void {
           const bccSet = parseAddrSet(dedupedBcc);
           let bccCount = 0;
           for (const addr of bccSet) if (!toSet.has(addr) && !ccSet.has(addr)) bccCount++;
-          const bccInfo = bccCount > 0 ? ` and BCC to ${bccCount} recipient${bccCount === 1 ? "" : "s"}` : "";
+          // A BCC already in To/CC used to vanish from the line, so it read as
+          // if BCC was dropped (QA 2026-11-30).
+          const overlap = bccSet.size - bccCount;
+          const bccInfo =
+            bccCount > 0
+              ? ` and BCC to ${bccCount} recipient${bccCount === 1 ? "" : "s"}${overlap ? ` (${overlap} more already in To/CC)` : ""}`
+              : overlap
+                ? ` (BCC: ${overlap} address${overlap === 1 ? " was" : "es were"} already in To/CC, so sent once)`
+                : "";
           const sanitizedInfo = sanitizedText(resolved, "HTML body");
           const leadingVerb = sentVerified
             ? "Email sent successfully (Sent-copy verified)"
@@ -2103,7 +2119,7 @@ function registerTools(server: McpServer): void {
         // The footer travels with the output (an agent acts on the number, not the
         // tool description) so a stale total isn't mistaken for ground truth.
         const stalenessFooter =
-          "\n\nNote: counts are from a cached IMAP STATUS and may lag the live mailbox on Proton Bridge. For an exact count (e.g. before deleting/emptying), use count_messages or folder_stats.";
+          "\n\nNote: counts are from a cached IMAP STATUS and may lag the live mailbox on Proton Bridge, and for a minute after a create, rename or delete the names can lag too. For an exact count (e.g. before deleting/emptying), use count_messages or folder_stats.";
 
         return {
           content: [
@@ -2512,10 +2528,10 @@ function registerTools(server: McpServer): void {
         body: z.string().optional().describe("Filter by body content (substring match)"),
         since: dateString
           .optional()
-          .describe("Messages since this date (YYYY-MM-DD, inclusive — includes messages on this date)"),
+          .describe("Messages since this date (YYYY-MM-DD in UTC, the zone of the timestamps shown; inclusive)"),
         before: dateString
           .optional()
-          .describe("Messages before this date (YYYY-MM-DD, exclusive — messages strictly before this date)"),
+          .describe("Messages before this date (YYYY-MM-DD in UTC, the zone of the timestamps shown; exclusive)"),
         seen: z.boolean().optional().describe("Filter by read status: true=read, false=unread"),
         flagged: z.boolean().optional().describe("Filter by flagged/starred status"),
         larger: z.number().int().positive().optional().describe("Match messages larger than this many bytes"),
@@ -3000,9 +3016,7 @@ function registerTools(server: McpServer): void {
           folder: z.string().optional().default("INBOX").describe("Folder to mark as read (default: INBOX)"),
           olderThan: dateString
             .optional()
-            .describe(
-              "Only mark messages before this date as read (YYYY-MM-DD, exclusive — messages strictly before this date)",
-            ),
+            .describe("Only mark messages before this date as read (YYYY-MM-DD in UTC, exclusive)"),
           dryRun: z
             .boolean()
             .optional()
@@ -4280,11 +4294,13 @@ function registerTools(server: McpServer): void {
           ),
         since: dateString
           .optional()
-          .describe("Only count messages on or after this date (`YYYY-MM-DD`, inclusive). Omit for no lower bound."),
+          .describe(
+            "Only count messages on or after this date (`YYYY-MM-DD` in UTC, inclusive). Omit for no lower bound.",
+          ),
         before: dateString
           .optional()
           .describe(
-            "Only count messages strictly before this date (`YYYY-MM-DD`, exclusive). Omit for no upper bound.",
+            "Only count messages strictly before this date (`YYYY-MM-DD` in UTC, exclusive). Omit for no upper bound.",
           ),
         limit: z
           .number()

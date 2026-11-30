@@ -573,6 +573,26 @@ describe("MCP server surface (stdio, end-to-end)", () => {
       SPAWN_TIMEOUT_MS,
     );
 
+    // QA 2026-11-30: backslash-quoted attributes slipped a remote image past the sanitizer.
+    it(
+      "send_email refuses HTML whose attribute quotes are JSON-double-encoded",
+      async () => {
+        const base = { to: "smoke@example.com", subject: "s", isHtml: true, dryRun: true };
+        const bad = await callTool("send_email", {}, undefined, {
+          ...base,
+          body: '<p>Hi</p><img src=\\"https://example.com/b.png\\"><a href=\\"https://example.com\\">x</a>',
+        });
+        expect(bad.isError).toBe(true);
+        expect(bad.text).toMatch(/double-encoded/);
+        const good = await callTool("send_email", {}, undefined, {
+          ...base,
+          body: '<p>Hi</p><a href="https://example.com">x</a> and a literal \\" in text',
+        });
+        expect(good.isError).toBeFalsy();
+      },
+      SPAWN_TIMEOUT_MS * 2,
+    );
+
     // QA 2026-11-27: the dry run skipped the attachment checks a live send runs.
     it(
       "send_email dryRun checks attachment paths like a live send",
