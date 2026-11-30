@@ -28,11 +28,14 @@ In scope and useful to report:
 
 - Credential leakage (e.g. secrets written to logs, error messages, or tool
   responses).
-- Path-traversal or arbitrary file read/write via the attachment download tools.
+- Path-traversal or arbitrary file read/write via `download_attachment` `saveTo`
+  (confined to `ALLOW_FILE_DOWNLOAD_DIR`) or the attachment `path` of
+  `send_email` / `save_draft` (confined to `ALLOW_FILE_ATTACH_DIR`).
 - Prompt-injection paths where untrusted email content can drive the server into
   an unintended action (beyond the known, documented surface).
 - Bypasses of the safety controls (`READONLY`, `RESTRICT_OUTBOUND_TO_SELF`, the
-  `fromName` spoofing guard, HTML sanitization).
+  `fromName` spoofing guard, HTML sanitization, the send rate limit of 10 a
+  minute, the limit of 50 recipients per message).
 
 ## Out of scope
 
@@ -45,6 +48,9 @@ In scope and useful to report:
 
 ## Handling your own credentials
 
-A reminder for operators, not a vulnerability class: use a Proton **SMTP
-password** (the app-specific one), not your main login password; keep it in your
-MCP client's env config, not in source control.
+A reminder for operators, not a vulnerability class: use the **Bridge
+password** from Proton Mail Bridge's mailbox details (or an SMTP token, only when
+`PROTONMAIL_HOST` points at `smtp.protonmail.ch`), never your Proton login
+password. Prefer `PROTONMAIL_PASSWORD_COMMAND` (e.g. a Keychain lookup) or
+`PROTONMAIL_PASSWORD_FILE` over putting the password in MCP client configs, and
+keep it out of source control.

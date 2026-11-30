@@ -48,9 +48,9 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that gi
 
 The server is also packaged as an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (`.mcpb`). With a bundle, Claude Desktop installs the server and shows a settings form for your address, Bridge password and ports, so there is no JSON to edit.
 
-1. Get `proton-mail-mcp-<version>.mcpb`. Build it from a clone with `npm install && npm run build && npm run mcpb:pack`; it is written to `dist/`.
+1. Download `proton-mail-mcp-<version>.mcpb` from the [Releases page](https://github.com/sethbang/proton-mail-mcp/releases). Or build it from a clone with `npm install && npm run build && npm run mcpb:pack`; it is written to `dist/`.
 2. Double-click the file, or drag it into Claude Desktop's **Settings → Extensions**.
-3. Fill in the settings from Proton Mail Bridge's mailbox details. To send through Bridge, set **SMTP host** to `127.0.0.1` and **SMTP port** to Bridge's SMTP port.
+3. Fill in the settings from Proton Mail Bridge's mailbox details: your address, the Bridge password, and the **IMAP port** and **SMTP port**. If Bridge shows SSL for a protocol, turn on **IMAP uses SSL** or **SMTP uses SSL** (`IMAP_SECURE` / `PROTONMAIL_SECURE`). The hosts already point at Bridge (`127.0.0.1`).
 
 If something doesn't connect, ask Claude to run `check_connection`.
 
@@ -109,13 +109,13 @@ Then use this MCP config instead:
 
 All send tools return the Message-ID of the sent message in their response. The five send tools (`send_email`, `reply_email`, `reply_all_email`, `forward_email`, `send_draft`) then look for the sent copy in the resolved `\Sent` folder and lead the response with a machine-parseable token: `[sent-copy:verified]` (found, with a `Sent copy UID: N in Sent` clause), or `[sent-copy:pending]` when it hasn't appeared within about 5 s. Proton can take 30 s or more to file it, and SMTP accepting the message is what counts, so the call doesn't wait for it. Pass `verifySent: "wait"` to look for up to about 30 s instead; a miss then reports `[sent-copy:unverified]`. None of the three means the send failed: every send result also carries `smtp:accepted` right after the `sent-copy` token, e.g. `[sent-copy:pending smtp:accepted]`. To confirm a pending copy later, call `get_thread` with the Message-ID. When `replyTo` was requested, `[reply-to:preserved|rewritten|stripped|pending|unverified]` reports whether Proton kept it.
 
-> 🛡️ **HTML sanitization defaults to ON** (since v1.0.0). Send / reply / forward / save_draft tools strip `<script>`, event handlers, inline `style` attributes, and remote `<img>` beacons via a conservative allowlist before delivery. Pass `sanitizeHtml: false` to preserve full-fidelity HTML for trusted-content workflows. The success response notes when sanitization ran.
+> 🛡️ **HTML sanitization defaults to ON.** Send / reply / forward / save_draft tools strip `<script>`, event handlers, inline `style` attributes, and remote `<img>` beacons via a conservative allowlist before delivery. Pass `sanitizeHtml: false` to preserve full-fidelity HTML for trusted-content workflows. The success response notes when sanitization ran.
 >
-> ⚠️ **Display-name spoofing partially defended.** As of v1.0.0, `fromName` rejects values containing `@` by default — without this guard, a `fromName` like `"Anthropic Security <security@anthropic.com>"` reaches the wire as `Anthropic Security security@anthropic.com` after angle-bracket sanitization, which mail clients render as a forged sender. Pass `allowAddressLikeFromName: true` to override for legitimate product names. SMTP itself still prevents *address-level* spoofing (the envelope `From:` is bound to your authenticated identity), and arbitrary display names without `@` are still allowed (e.g. `"CEO of Acme"`) — treat `fromName` like any other user-controllable string.
+> ⚠️ **Display-name spoofing partially defended.** `fromName` rejects values containing `@` by default — without this guard, a `fromName` like `"Anthropic Security <security@anthropic.com>"` reaches the wire as `Anthropic Security security@anthropic.com` after angle-bracket sanitization, which mail clients render as a forged sender. Pass `allowAddressLikeFromName: true` to override for legitimate product names. SMTP itself still prevents *address-level* spoofing (the envelope `From:` is bound to your authenticated identity), and arbitrary display names without `@` are still allowed (e.g. `"CEO of Acme"`) — treat `fromName` like any other user-controllable string.
 
 All send/reply/forward/save_draft tools accept an alternative `markdownBody` parameter (rendered to HTML via [marked](https://github.com/markedjs/marked)) — mutually exclusive with `body`+`isHtml`. `sanitizeHtml` applies after Markdown rendering.
 
-> 🛡️ **Outbound preview + self-only lock.** `send_email`, `reply_email`, `reply_all_email`, and `forward_email` accept `dryRun: true` — it runs all validation and resolves the complete recipient set (To/CC/BCC, including the reply-all fan-out) and returns it **without sending**, leading with an `[outbound:*]` token and an explicit list of any external (non-self) recipients. Use it to confirm exactly who would receive the mail before a live call. For throwaway/QA accounts, set `RESTRICT_OUTBOUND_TO_SELF=true` (see [Environment variables](#environment-variables)) to *refuse* any live send to a non-self recipient — preventing an agent from fanning real mail out to external addresses embedded in seed data. (Preview is caller-opt-in; the env lock is enforced server-side with no per-call override.)
+> 🛡️ **Outbound preview + self-only lock.** `send_email`, `reply_email`, `reply_all_email`, `forward_email` and `send_draft` accept `dryRun: true` — it runs all validation and resolves the complete recipient set (To/CC/BCC, including the reply-all fan-out) and returns it **without sending**, leading with an `[outbound:*]` token and an explicit list of any external (non-self) recipients. Use it to confirm exactly who would receive the mail before a live call. For throwaway/QA accounts, set `RESTRICT_OUTBOUND_TO_SELF=true` (see [Environment variables](#environment-variables)) to *refuse* any live send to a non-self recipient — preventing an agent from fanning real mail out to external addresses embedded in seed data. (Preview is caller-opt-in; the env lock is enforced server-side with no per-call override.)
 
 #### `send_email`
 
@@ -128,7 +128,7 @@ Send an email using Proton Mail SMTP.
 | `body` | Conditional | Plain text or HTML content. Required unless `markdownBody` is provided |
 | `isHtml` | No | Whether `body` is HTML (default: `false`) |
 | `markdownBody` | No | Markdown source — rendered to HTML before sending. Mutually exclusive with `body`/`isHtml`. Proton stores only the HTML, so the message reads back as HTML |
-| `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true` as of v1.0.0**. Pass `false` to preserve full-fidelity HTML. No-op on plain-text |
+| `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true`**. Pass `false` to preserve full-fidelity HTML. No-op on plain-text |
 | `cc` | No | CC recipient(s), same formats as `to` |
 | `bcc` | No | BCC recipient(s), same formats as `to` |
 | `replyTo` | No | Reply-To address. Proton can rewrite it to the From address (in live tests, even a `+alias` of the account's own address), reported as `[reply-to:rewritten]`; don't count on it reaching the recipient |
@@ -136,6 +136,7 @@ Send an email using Proton Mail SMTP.
 | `allowAddressLikeFromName` | No | Opt-in escape valve for `fromName` containing `@`. Default `false` |
 | `attachments` | No | Array of `{filename, content, contentType}` or `{path, filename?, contentType?}`. `content` is base64 (validated). `path` is a file relative to `ALLOW_FILE_ATTACH_DIR`, read by the server, so large files don't pass through the model; absolute paths, `..` and symlinks out of the folder are refused. `contentType` is inferred from the filename when omitted. 25 MB in total (Proton's limit) |
 | `dryRun` | No | Validate and resolve the full recipient set (To/CC/BCC) + subject + body **without sending**. Returns a preview leading with an `[outbound:*]` token and an explicit list of any external (non-self) recipients (default: `false`) |
+| `verifySent` | No | How long to look for the Sent copy: `"quick"` (default: about 5 s, then `[sent-copy:pending]`) or `"wait"` (about 30 s; a miss is `[sent-copy:unverified]`). Either way the message was sent |
 
 #### `reply_email`
 
@@ -148,12 +149,13 @@ Reply to a message with proper threading headers (In-Reply-To, References). Incl
 | `folder` | No | Folder containing the original message (default: `INBOX`) |
 | `isHtml` | No | Whether `body` is HTML (default: `false`) |
 | `markdownBody` | No | Markdown source. Mutually exclusive with `body`/`isHtml` |
-| `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true` as of v1.0.0**. Pass `false` to preserve full-fidelity HTML. No-op on plain-text |
-| `cc` | No | Additional CC recipients, comma-separated |
-| `bcc` | No | BCC recipients, comma-separated |
+| `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true`**. Pass `false` to preserve full-fidelity HTML. No-op on plain-text |
+| `cc` | No | Additional CC recipients, same formats as `send_email`'s `to` |
+| `bcc` | No | BCC recipients, same formats as `send_email`'s `to` |
 | `replyAll` | No | Reply to all recipients instead of just sender (default: `false`). Prefer the dedicated `reply_all_email` tool for discoverability |
 | `includeQuote` | No | Include quoted original message below reply (default: `true`) |
 | `dryRun` | No | Resolve the reply recipients (incl. reply-all fan-out) + subject **without sending**; returns a preview of who would receive it (default: `false`) |
+| `verifySent` | No | How long to look for the Sent copy: `"quick"` (default: about 5 s, then `[sent-copy:pending]`) or `"wait"` (about 30 s; a miss is `[sent-copy:unverified]`). Either way the message was sent |
 | `saveAsDraft` | No | Save the message to Drafts (threading headers included) instead of sending it, for a person to review; send it later with [`send_draft`](#send_draft) (default: `false`) |
 
 #### `reply_all_email`
@@ -167,11 +169,12 @@ Reply to all original recipients (sender + TO + CC), excluding the authenticated
 | `folder` | No | Folder containing the original message (default: `INBOX`) |
 | `isHtml` | No | Whether `body` is HTML (default: `false`) |
 | `markdownBody` | No | Markdown source. Mutually exclusive with `body`/`isHtml` |
-| `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true` as of v1.0.0**. Pass `false` to preserve full-fidelity HTML. No-op on plain-text |
-| `cc` | No | Additional CC recipients beyond original to+cc, comma-separated |
-| `bcc` | No | BCC recipients, comma-separated |
+| `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true`**. Pass `false` to preserve full-fidelity HTML. No-op on plain-text |
+| `cc` | No | Additional CC recipients beyond original to+cc, same formats as `send_email`'s `to` |
+| `bcc` | No | BCC recipients, same formats as `send_email`'s `to` |
 | `includeQuote` | No | Include quoted original message below reply (default: `true`) |
 | `dryRun` | No | Resolve the full reply-all fan-out (sender + original To + CC, minus self) **without sending**; returns a preview of every recipient. Recommended before a live reply-all on unfamiliar mail (default: `false`) |
+| `verifySent` | No | How long to look for the Sent copy: `"quick"` (default: about 5 s, then `[sent-copy:pending]`) or `"wait"` (about 30 s; a miss is `[sent-copy:unverified]`). Either way the message was sent |
 | `saveAsDraft` | No | Save the message to Drafts (threading headers included) instead of sending it, for a person to review; send it later with [`send_draft`](#send_draft) (default: `false`) |
 
 #### `forward_email`
@@ -181,35 +184,36 @@ Forward a message to new recipients. Original attachments are carried forward by
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `uid` | Yes | UID of the message to forward |
-| `to` | Yes | Recipient address(es), comma-separated |
+| `to` | Yes | Recipient address(es), same formats as `send_email`'s `to` |
 | `folder` | No | Folder containing the original message (default: `INBOX`) |
 | `body` | No | Optional message to prepend above the forwarded content |
 | `isHtml` | No | Whether `body` is HTML (default: `false`) |
 | `markdownBody` | No | Markdown source for the prepended message. Mutually exclusive with `body`/`isHtml` |
-| `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons in the prepended HTML body. Does NOT sanitize the forwarded original content. **Default `true` as of v1.0.0**; pass `false` to preserve full-fidelity HTML |
-| `cc` | No | CC recipients, comma-separated |
-| `bcc` | No | BCC recipients, comma-separated |
+| `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons in the prepended HTML body. Does NOT sanitize the forwarded original content. **Default `true`**; pass `false` to preserve full-fidelity HTML |
+| `cc` | No | CC recipients, same formats as `to` |
+| `bcc` | No | BCC recipients, same formats as `to` |
 | `includeAttachments` | No | Include the original's attached files in the forward (default: `true`). Images embedded in its body aren't included; name them in `attachmentParts` to add them. Pass `false` to strip all attachments |
 | `attachmentParts` | No | Forward only the listed MIME part numbers (e.g. `["2", "3.1"]`). Discover parts via `list_attachments`. Mutually exclusive with `includeAttachments: false` |
 | `dryRun` | No | Resolve recipients (To/CC/BCC) + subject + attachment count **without sending or downloading attachment bytes**; returns a recipient preview (default: `false`) |
+| `verifySent` | No | How long to look for the Sent copy: `"quick"` (default: about 5 s, then `[sent-copy:pending]`) or `"wait"` (about 30 s; a miss is `[sent-copy:unverified]`). Either way the message was sent |
 | `saveAsDraft` | No | Save the message to Drafts (threading headers included) instead of sending it, for a person to review; send it later with [`send_draft`](#send_draft) (default: `false`) |
 
 #### `save_draft`
 
 Save an email as a draft without sending it. The draft is placed in the user's `\Drafts` special-use folder (resolved at runtime; falls back to literal `Drafts` if no annotation). Returns the draft UID when available.
 
-> ⓘ **Destination changed in v1.0.0** — the `folder` parameter is gone. Previously callers could land a `\Draft`-flagged message in any folder, including INBOX, which was confusing for anyone scanning the mailbox.
+> ⓘ Drafts always go to the Drafts folder; there is no `folder` parameter.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `to` | Yes | Recipient address(es), comma-separated |
+| `to` | Yes | Recipient address(es), same formats as `send_email`'s `to` |
 | `subject` | Yes | Subject line |
 | `body` | Conditional | Plain text or HTML content. Required unless `markdownBody` is provided |
 | `isHtml` | No | Whether `body` is HTML (default: `false`) |
 | `markdownBody` | No | Markdown source — rendered to HTML before saving. Mutually exclusive with `body`/`isHtml` |
 | `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true`**. No-op on plain-text |
-| `cc` | No | CC recipient(s), comma-separated |
-| `bcc` | No | BCC recipient(s), comma-separated |
+| `cc` | No | CC recipient(s), same formats as `to` |
+| `bcc` | No | BCC recipient(s), same formats as `to` |
 | `replyTo` | No | Reply-To address. The saved draft is checked; if the server didn't keep it, the result says `[reply-to:dropped]` and `send_draft` would send without one. `send_email` sets one and reports a rewrite, but can't make Proton keep it |
 | `fromName` | No | Display name for the From field. Rejects values containing `@` by default (display-name-as-address spoofing defense — see warning above). Pass `allowAddressLikeFromName: true` to override for legitimate cases (product names with `@`) |
 | `allowAddressLikeFromName` | No | Opt-in escape valve for `fromName` containing `@`. Default `false` |
@@ -228,6 +232,7 @@ Send a draft from the Drafts folder, then remove it from Drafts. It goes to the 
 | `uid` | Yes | UID of the draft in the Drafts folder (`save_draft` returns it) |
 | `threadWith` | No | For a reply: `{folder, uid}` of the message it answers. Bridge drops a saved draft's threading headers, so they're rebuilt from this message; a `saveAsDraft` result gives the exact value |
 | `dryRun` | No | Show the recipients and subject without sending (default: `false`) |
+| `verifySent` | No | How long to look for the Sent copy: `"quick"` (default: about 5 s, then `[sent-copy:pending]`) or `"wait"` (about 30 s; a miss is `[sent-copy:unverified]`). Either way the message was sent |
 
 ### Reading
 
@@ -243,7 +248,7 @@ Non-selectable namespace containers (Proton's top-level `Folders` / `Labels` nod
 
 #### `list_messages`
 
-List messages in a folder, newest first by date, with the folder's total. Mail the account sent shows `To:` instead of `From:`.
+List messages in a folder, newest first by date, with the folder's total. Mail the account sent to someone else shows `To:` instead of `From:`; mail it sent only to itself shows `From:`.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -318,13 +323,13 @@ When the `ALLOW_FILE_DOWNLOAD_DIR` env var is set, the optional `saveTo` paramet
 | `folder` | No | Folder containing the message (default: `INBOX`) |
 | `saveTo` | No | Relative path inside `ALLOW_FILE_DOWNLOAD_DIR` to write the decoded attachment to. Requires the env var to be set |
 | `overwrite` | No | With `saveTo`: replace a file that already exists at that path (default `false`) |
-| `asText` | No | Return a text, JSON, XML or CSV attachment as text (fenced as untrusted) instead of base64 (default: `false`) |
+| `asText` | No | Return a text, JSON, XML or CSV attachment as text (fenced as untrusted) instead of base64 (default: `false`). Ignored with `saveTo`; the ~40 KB inline cap still applies |
 
 #### `search_messages`
 
-Search messages by various criteria. Date filters use IMAP semantics: `since` is inclusive, `before` is exclusive.
+Search messages by various criteria. `since` is inclusive, `before` is exclusive.
 
-> ⓘ **Timezone gotcha:** IMAP `SINCE` / `BEFORE` compare each message's `INTERNALDATE` against the **server's local-date interpretation** of the YYYY-MM-DD value, not strict UTC. On Proton Mail Bridge this is typically the host's local timezone. A message timestamped `03:14 UTC` on May 26 may still register as May 25 if the server's clock is west of UTC — pad the date range by a day if precision matters.
+> ⓘ **Dates are UTC calendar days**, the zone every timestamp in the results is shown in. The server widens Bridge's search by a day on each side and applies the exact range itself, so a message at `03:14 UTC` on May 26 matches `since: "2026-05-26"` wherever the server runs.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -333,8 +338,8 @@ Search messages by various criteria. Date filters use IMAP semantics: `since` is
 | `to` | No | Filter by recipient |
 | `subject` | No | Case-insensitive substring of the decoded subject; emoji, accents and multi-word phrases work |
 | `body` | No | Filter by body content (substring match) |
-| `since` | No | Messages on or after this date (`YYYY-MM-DD`, inclusive) |
-| `before` | No | Messages strictly before this date (`YYYY-MM-DD`, exclusive) |
+| `since` | No | Messages on or after this date (`YYYY-MM-DD`, UTC, inclusive) |
+| `before` | No | Messages strictly before this date (`YYYY-MM-DD`, UTC, exclusive) |
 | `seen` | No | `true` = read, `false` = unread |
 | `flagged` | No | Filter by flagged/starred status |
 | `larger` | No | Messages larger than this many bytes (maps to IMAP `LARGER`) |
@@ -347,7 +352,7 @@ Search messages by various criteria. Date filters use IMAP semantics: `since` is
 | `cursor` | No | Continue from a previous page, as for `list_messages` |
 | `includeSnippet` | No | Include a collapsed ~200-char body preview per row (default: `false`) |
 
-> ⓘ For subject/body queries on freshly-sent mail, results may lag by 30–60 seconds (Proton's index updates asynchronously). The response surfaces a staleness footer pointing at `list_messages` or `findByMessageId` when applicable.
+> ⓘ For subject/body queries on freshly-sent mail, results may lag by 30–60 seconds (Proton's index updates asynchronously). The response surfaces a staleness footer pointing at `list_messages`, or `get_thread` with the Message-ID, when applicable.
 
 #### `get_thread`
 
@@ -369,13 +374,14 @@ Prefer `messageId` — Message-IDs are globally unique, so this sidesteps the UI
 
 #### `move_message`
 
-Move a message to a different folder. Returns the new UID in the destination folder when available (requires UIDPLUS server support). The destination must be a folder: moving into `Labels/…` is refused (use `update_message_labels`), as is moving into the folder the message is already in. Moving the A UID from All Mail or Starred is resolved to the message's real folder first (Bridge refuses moves out of those views). If the same message is also shown in INBOX or Sent, the result says it leaves there too; the Sent copy of mail you sent yourself is a separate message and stays.
+Move a message to a different folder. Returns the new UID in the destination folder when available (requires UIDPLUS server support). The destination must be a folder: moving into `Labels/…` is refused (use `update_message_labels`), as is moving into the folder the message is already in. Moving a UID from All Mail or Starred is resolved to the message's real folder first (Bridge refuses moves out of those views). If the same message is also shown in INBOX or Sent, the result says it leaves there too; the Sent copy of mail you sent yourself is a separate message and stays.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `uid` | Yes | Message UID |
 | `destination` | Yes | Destination folder (e.g. `Archive`, `Spam`, `Folders/Work`; `Work` resolves to `Folders/Work`) |
 | `folder` | No | Source folder (default: `INBOX`) |
+| `dryRun` | No | Preview the move, with the message's date, sender and subject, without changing anything (default: `false`) |
 
 #### `delete_message`
 
@@ -387,6 +393,7 @@ Delete a message. By default moves to Trash for safety (resolved via special-use
 | `folder` | No | Folder containing the message (default: `INBOX`) |
 | `permanent` | No | If `true`, permanently expunge instead of moving to Trash (default: `false`). Requires `confirm: true` |
 | `confirm` | No | Must be `true` with `permanent: true`: a permanent delete can't be undone (default: `false`) |
+| `dryRun` | No | Preview the delete, with the message's date, sender and subject, without changing anything; needs no `confirm` (default: `false`) |
 
 #### `update_message_flags`
 
@@ -424,7 +431,7 @@ Mark all unread messages in a folder as read. Optionally limit to messages older
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `folder` | No | Folder to mark as read (default: `INBOX`) |
-| `olderThan` | No | Only mark messages strictly before this date (`YYYY-MM-DD`, exclusive) |
+| `olderThan` | No | Only mark messages strictly before this date (`YYYY-MM-DD`, UTC, exclusive) |
 | `dryRun` | No | Preview the count of unread messages that would be marked, without flipping any flags (default: `false`) |
 
 #### `bulk_move`
@@ -474,8 +481,8 @@ Add or remove Proton labels on many messages in a single IMAP operation. Same XO
 | `folder` | No | Source folder containing the messages (default: `INBOX`) |
 | `uids` | No | Explicit array of UIDs (max 1000; XOR with `match`) |
 | `match` | No | Search criteria to select messages (XOR with `uids`) |
-| `labelsToAdd` | No | Full label paths to add (must start with `Labels/`) |
-| `labelsToRemove` | No | Full label paths to remove |
+| `labelsToAdd` | No | Labels to add, by name or path, any case (e.g. `["Work"]`, `["Labels/Work"]`). Each must already exist (create it with `create_label`) |
+| `labelsToRemove` | No | Labels to remove, by name or path |
 | `dryRun` | No | Preview without updating (default: `false`) |
 
 #### `create_folder`
@@ -507,7 +514,7 @@ Rename an existing folder or label. **Restricted to the `Folders/` and `Labels/`
 
 Delete a folder or label container. Restricted to the `Folders/` and `Labels/` namespaces so system mailboxes (INBOX, Sent, Trash, etc.) cannot be removed.
 
-> ⓘ **Path-segment guard relaxed in v1.0.0.** `delete_folder` accepts `.`/`..` segments (e.g. `Folders/../Escape`) — IMAP treats paths as opaque literal names with no parent-dir semantics, so the previous guard provided no security but blocked legitimate cleanup of adversarial paths created by other IMAP clients or older versions of this MCP. `create_folder` / `rename_folder` still reject those segments where keeping confusable paths out of existence is the point.
+> ⓘ **`.` and `..` segments are allowed here.** `delete_folder` accepts them (e.g. `Folders/../Escape`): IMAP treats paths as opaque literal names with no parent-dir semantics, so rejecting them would add no security and would block cleanup of such paths created by other IMAP clients or older versions of this MCP. `create_folder` / `rename_folder` still reject those segments where keeping confusable paths out of existence is the point.
 
 What happens to the mail:
 - Deleting a `Folders/...` path doesn't delete its messages, but takes them out of every folder: they remain only in `All Mail`, which is easy to lose track of. Pass `moveContentsTo` (e.g. `Archive` or `INBOX`) to move the mail there first; if a move fails, nothing is deleted.
@@ -557,55 +564,52 @@ Return a sender frequency table over a configurable date range, sorted by messag
 
 > 🛡️ **Display names are attacker-controlled.** Buckets are keyed by email address; the row label uses the *most frequently observed* display name for that address, so a single email with a spoofed `From` name (e.g. `"Your Bank" <attacker@x>`) can't poison the label for an address. The email address is always shown alongside the name — treat the name as untrusted and key any trust decision on the address.
 
-> ⚠️ **Breaking change in v1.0.0:** `excludeSelf` now defaults to `true`. The authenticated user's own outgoing messages are dropped from the table unless you opt in with `excludeSelf: false`.
+> ⓘ `excludeSelf` defaults to `true`: the authenticated user's own outgoing messages are left out of the table unless you pass `excludeSelf: false`.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `folder` | No | Folder to analyze (default: `INBOX`) |
-| `since` | No | Count messages on or after this date (`YYYY-MM-DD`, inclusive) |
-| `before` | No | Count messages strictly before this date (`YYYY-MM-DD`, exclusive) |
-| `limit` | No | Max senders to return (default: `20`) |
-| `scanLimit` | No | Max envelopes to scan (default: `5000`) |
-| `excludeSelf` | No | Drop rows whose address matches `PROTONMAIL_USERNAME` (default: `true` as of v1.0.0) |
+| `since` | No | Count messages on or after this date (`YYYY-MM-DD`, UTC, inclusive) |
+| `before` | No | Count messages strictly before this date (`YYYY-MM-DD`, UTC, exclusive) |
+| `limit` | No | Max senders to return, 1-200 (default: `20`) |
+| `scanLimit` | No | Max envelopes to scan, 1-20000 (default: `5000`) |
+| `excludeSelf` | No | Drop rows whose address matches `PROTONMAIL_USERNAME` (default: `true`) |
 
 When the table comes back empty but envelopes were scanned, the response explains that `excludeSelf: true` filtered everything (the usual cause on a self-to-self or outbound-only folder) and points at `excludeSelf: false` — so an empty table isn't misread as "folder empty" or a tool failure.
 
 #### `move_thread`
 
-Move all messages in a thread to a destination folder. Identified by Message-ID. Per-folder by default; set `acrossFolders: true` to walk INBOX + Sent + All Mail. When the walk surfaces a thread member only via All Mail (e.g. the message actually lives in `Folders/Archive`), the server expands the search across user folders to find the real storage location before mutating — without that step the operation would no-op against All Mail under Proton's label model. Dry-runs include an `acrossFolders` scope hint when the default `false` is in effect.
+Move all messages in a thread to a destination folder. Identified by Message-ID. By default it acts only in the seed message's own folder; set `acrossFolders: true` to walk INBOX + Sent + All Mail. When the walk surfaces a thread member only via All Mail (e.g. the message actually lives in `Folders/Archive`), the server expands the search across user folders to find the real storage location before mutating — without that step the operation would no-op against All Mail under Proton's label model. Dry-runs include an `acrossFolders` scope hint when the default `false` is in effect.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `messageId` | Yes | RFC 5322 Message-ID of any message in the thread |
 | `destination` | Yes | Destination folder path |
-| `folder` | No | Folder to search when `acrossFolders` is false (default: `INBOX`) |
-| `acrossFolders` | No | Walk INBOX + Sent + All Mail (default: `false`) |
+| `acrossFolders` | No | `false` (default): act only in the seed message's own folder. `true`: walk INBOX + Sent + All Mail |
 | `dryRun` | No | Preview without moving (default: `false`) |
 
 #### `delete_thread`
 
-Delete all messages in a thread. Per-folder by default; set `acrossFolders: true` for cross-folder walk.
+Delete all messages in a thread. By default it acts only in the seed message's own folder; set `acrossFolders: true` to walk INBOX + Sent + All Mail.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `messageId` | Yes | RFC 5322 Message-ID of any message in the thread |
-| `folder` | No | Folder to search when `acrossFolders` is false (default: `INBOX`) |
 | `permanent` | No | Permanently expunge instead of moving to Trash (default: `false`). Requires `confirm: true` |
 | `confirm` | No | Must be `true` with `permanent: true` (default: `false`) |
-| `acrossFolders` | No | Walk INBOX + Sent + All Mail (default: `false`) |
+| `acrossFolders` | No | `false` (default): act only in the seed message's own folder. `true`: walk INBOX + Sent + All Mail |
 | `dryRun` | No | Preview each message's folder, UID, date and subject, and its other copies, without deleting (default: `false`) |
 
 #### `flag_thread`
 
-Add or remove flags on all messages in a thread. Per-folder by default; set `acrossFolders: true` for cross-folder walk.
+Add or remove flags on all messages in a thread. By default it acts only in the seed message's own folder; set `acrossFolders: true` to walk INBOX + Sent + All Mail.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `messageId` | Yes | RFC 5322 Message-ID of any message in the thread |
-| `folder` | No | Folder to search when `acrossFolders` is false (default: `INBOX`) |
 | `flagsToAdd` | No | Flags to add (e.g. `["\\Seen", "\\Flagged"]`) |
 | `flagsToRemove` | No | Flags to remove (e.g. `["\\Seen"]`) |
-| `acrossFolders` | No | Walk INBOX + Sent + All Mail (default: `false`) |
+| `acrossFolders` | No | `false` (default): act only in the seed message's own folder. `true`: walk INBOX + Sent + All Mail |
 | `dryRun` | No | Preview without updating (default: `false`) |
 
 ### Inbox cleanup workflows
@@ -628,7 +632,7 @@ Add or remove flags on all messages in a thread. Per-folder by default; set `acr
 
 ### Environment Variables
 
-**SMTP (required):**
+**SMTP** (the username and a password are required):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -648,7 +652,7 @@ Set exactly one of `PROTONMAIL_PASSWORD`, `PROTONMAIL_PASSWORD_FILE`, `PROTONMAI
 |----------|---------|-------------|
 | `IMAP_HOST` | `127.0.0.1` | Proton Mail Bridge host |
 | `IMAP_PORT` | `1143` | Bridge IMAP port |
-| `IMAP_SECURE` | `false` | Use TLS |
+| `IMAP_SECURE` | `false` | `false`: STARTTLS (Bridge's default). `true` for Bridge's SSL mode |
 | `IMAP_USERNAME` | _falls back to SMTP username_ | Bridge username |
 | `IMAP_PASSWORD` | _falls back to `PROTONMAIL_PASSWORD`_ | Bridge password, if it differs |
 
@@ -657,8 +661,8 @@ Set exactly one of `PROTONMAIL_PASSWORD`, `PROTONMAIL_PASSWORD_FILE`, `PROTONMAI
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DEBUG` | `false` | Enable verbose logging to stderr |
-| `READONLY` | `false` | Disable all mutating tools (send/reply/forward, drafts, move/delete/flags/labels, bulk_*, create/rename/delete folders + labels, empty_folder, thread mutations) |
-| `RESTRICT_OUTBOUND_TO_SELF` | `false` | Lock the send-family tools to self-sends only: a live `send_email`/`reply_email`/`reply_all_email`/`forward_email` to any recipient other than `PROTONMAIL_USERNAME` is refused (with the blocked external addresses named). No per-call override. Off by default (blocking external mail is wrong for a general-purpose server); independent of `READONLY`. Use `dryRun: true` to preview the would-block outcome. Intended for throwaway/QA accounts to stop agents fanning real mail to external addresses in seed data. |
+| `READONLY` | `false` | Disable all mutating tools (send/reply/forward, drafts, move/delete/flags/labels, bulk_*, create/rename/delete folders + labels, empty_folder, thread mutations). `download_attachment` stays available and can still write files with `saveTo`; leave `ALLOW_FILE_DOWNLOAD_DIR` unset to prevent disk writes |
+| `RESTRICT_OUTBOUND_TO_SELF` | `false` | Lock the send-family tools to self-sends only: a live `send_email`/`reply_email`/`reply_all_email`/`forward_email`/`send_draft` to any recipient other than `PROTONMAIL_USERNAME` is refused (with the blocked external addresses named). No per-call override. Off by default (blocking external mail is wrong for a general-purpose server); independent of `READONLY`. Use `dryRun: true` to preview the would-block outcome. Intended for throwaway/QA accounts to stop agents fanning real mail to external addresses in seed data. |
 | `ALLOW_EMPTY_FOLDER` | `false` | Register the `empty_folder` tool. **Not recommended** — see the [`empty_folder`](#empty_folder) section for why. Independent of `READONLY` (which still disables it). |
 | `ALLOW_FILE_DOWNLOAD_DIR` | _unset_ | Allowlist directory enabling `download_attachment.saveTo`. When unset, the `saveTo` parameter is rejected and attachments always return as inline base64. When set to an existing directory, `saveTo` paths resolve inside it; absolute paths, `..` traversal, and symlink escapes are rejected. |
 | `ALLOW_FILE_ATTACH_DIR` | _unset_ | Folder `send_email` and `save_draft` may read attachments from, given as a `path` relative to it. Absolute paths, `..` and symlinks out of it are refused. When unset, attachments must be passed as base64 `content`. |
@@ -686,6 +690,7 @@ When tools fail, or a tool call seems to hang, run the doctor with the same envi
 ```sh
 npx -y proton-mail-mcp doctor                  # from a source checkout: node build/index.js doctor
 npx -y proton-mail-mcp doctor --print-config   # plus a ready-to-paste client config
+npx -y proton-mail-mcp doctor --no-scan        # skip scanning for Bridge on other ports
 ```
 
 It checks, for IMAP and SMTP separately:
@@ -699,7 +704,7 @@ It checks, for IMAP and SMTP separately:
 
 The probes only read each server's greeting. Credentials go only to the configured endpoint, and scan results are suggestions, never applied automatically. `--print-config` replaces a literal password with a placeholder and prints the config in three shapes: a single server object (for clients with a "paste config" box), a full `mcpServers` file, and `KEY=VALUE` lines. The JSON is generated, so it never contains the curly quotes that copying from a rendered page can introduce.
 
-The same checks are available inside a client as the [`check_connection`](#check_connection) tool, and connection errors from every other tool now say which endpoint failed and how to fix it.
+The same checks are available inside a client as the [`check_connection`](#check_connection) tool, and connection errors from every other tool say which endpoint failed and how to fix it.
 
 ## Proton Mail Bridge quirks
 

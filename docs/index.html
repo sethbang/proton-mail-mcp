@@ -61,11 +61,11 @@
           </article>
           <article class="card">
             <h2>Drafts</h2>
-            <p>Save to <code>\Drafts</code> via IMAP APPEND, ready to send from the Proton client.</p>
+            <p>Save to Drafts for review, then send with <code>send_draft</code> or from the Proton apps.</p>
           </article>
           <article class="card">
             <h2>Safe by default</h2>
-            <p><code>READONLY</code> mode, sanitized HTML, BCC masking, validated inputs.</p>
+            <p><code>READONLY</code> mode, sanitized HTML, dry-run previews of every send, validated inputs.</p>
           </article>
         </div>
       </div>
@@ -80,22 +80,15 @@
           <pre id="mcp-config"><code>{
   "mcpServers": {
     "protonmail": {
-      "command": "node",
-      "args": ["/path/to/proton-mail-mcp/build/index.js"]
+      "command": "npx",
+      "args": ["-y", "proton-mail-mcp"],
+      "env": {
+        "PROTONMAIL_USERNAME": "your-email@protonmail.com",
+        "PROTONMAIL_PASSWORD": "your-bridge-password"
+      }
     }
   }
 }</code></pre>
-        </div>
-
-        <p class="muted">Environment variables:</p>
-        <div class="code-block">
-          <button class="copy-btn" type="button" data-copy="env-vars" aria-label="Copy environment variables">Copy</button>
-          <pre id="env-vars"><code>PROTONMAIL_USERNAME=your-email@pm.me
-PROTONMAIL_PASSWORD=your-bridge-password
-PROTONMAIL_HOST=127.0.0.1
-PROTONMAIL_PORT=1025
-IMAP_HOST=127.0.0.1
-IMAP_PORT=1143</code></pre>
         </div>
 
         <p>

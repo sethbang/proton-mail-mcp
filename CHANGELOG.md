@@ -13,7 +13,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 - **SMTP defaults to Proton Mail Bridge, `127.0.0.1:1025` with STARTTLS**, matching IMAP. 1.x defaulted to `smtp.protonmail.ch:587` (Proton's SMTP submission service, which takes an SMTP token, not the Bridge password). Configs that set `PROTONMAIL_HOST` are unaffected: an unset `PROTONMAIL_PORT` still means 587 for a remote host, as in 1.x, and Bridge's 1025 only for a host on this machine. `migrate --write` pins the old default for configs that didn't set a host. While `PROTONMAIL_HOST` is unset, the server says so at startup and in `check_connection`.
 - **Credentials go only over TLS.** On a non-SSL port the server requires STARTTLS before logging in, so a program squatting on Bridge's port (Mailpit and MailHog default to 1025) is refused instead of receiving the password.
-- **Permanent deletes need `confirm: true`** in `delete_message` and `delete_thread`, as `bulk_delete` already did.
+- **Permanent deletes need `confirm: true`** in `delete_message` and `delete_thread`, as `bulk_delete` already did, **and really delete**: messages are moved to Trash and removed there, the only way Proton deletes for good. 1.x expunged in place, which only removed the folder's label and left the message alive in All Mail and its labels. Failures are reported, not counted as deleted.
 - **`list_messages` pages with `cursor`** in date order. Bridge's UIDs aren't in date order, so the 1.x "smallest UID on the page" cursor skipped messages. `beforeUid` is now a UID filter, and the paging key only with `sortByUid`.
 - **Moves into `Labels/…` or into the message's own folder are refused** (Bridge only added the label, or gave the message a new UID, while the tool reported a move).
 - **`\Recent` and `\Deleted` are refused as flags**; near misses (`Seen`, `\seen`) get "Did you mean `\Seen`?".
@@ -25,13 +25,16 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **`download_attachment` `saveTo` no longer replaces an existing file** unless `overwrite: true`, and never writes through a symbolic link.
 - **Message rows quote the subject** as a JSON string (`| "Re: Q3 plan" [\Seen]`) and keep the subject, sender and snippet on one line, so a subject can't pass for flags, a snippet or another row. `read_message` keeps Subject, From, To, CC and BCC to one line each.
 - **Output formats**: IMAP refusals carry the server's reason instead of "Command failed"; bulk dry runs list one message per line; list headers read "Showing N of M messages"; mail the account sent shows `To:`; `\Recent` is hidden.
+- **Sends return without waiting ~30 s for the Sent copy.** SMTP accepting the message is the success condition. The five send tools look for the Sent copy for about 5 s, then return `[sent-copy:pending]` (with the Message-ID to confirm with `get_thread` later); 1.x returned only `verified` or `unverified`. Every send result adds `smtp:accepted` after the `sent-copy` token (`[sent-copy:pending smtp:accepted]`), so parse `sent-copy:*` as the first word inside the brackets. `verifySent: "wait"` keeps the old ~30 s window, whose miss is still `[sent-copy:unverified]`. A Reply-To check that needs the copy reports `reply-to:pending`.
+- **Date filters are UTC calendar days.** Bridge compares `since` in local time and `before` in UTC, so a message at 03:22Z on Nov 30 (Nov 29 evening in MST) matched neither `since: 2026-11-30` nor `before: 2026-11-30`. `since`/`before` (search, count, bulk `match`, `top_senders`) and `mark_all_read.olderThan` are now UTC dates, the zone every timestamp is printed in: the server asks Bridge for a day more on each side and applies the exact range itself.
+- **Thread tools with `acrossFolders: false` (the default) act only in the seed message's own folder.** A seed stored in a custom folder was found through All Mail, which holds the whole thread, so `delete_thread`, `move_thread` and `flag_thread` also acted on replies in other folders, in the dry run and the live run alike.
+- **Duplicate recipients across To, CC and BCC are sent once**, compared case-insensitively (To wins over CC, CC over BCC); before, `a@x` in To and `A@x` in CC were delivered twice. `+tag` addresses stay: Proton delivers each separately. The send result and the dry run say how many duplicates were dropped (Neon QA 2026-11-30).
 - **The untrusted-content markers carry a token**: `[BEGIN UNTRUSTED EMAIL BODY 9f3c2a1b]` … `[END UNTRUSTED EMAIL BODY 9f3c2a1b]`, a new random token per call, and the same for `UNTRUSTED ATTACHMENT TEXT`. A template matching the literal `[END UNTRUSTED EMAIL BODY]` should match `\[END UNTRUSTED EMAIL BODY [0-9a-f]{8}\]` and take the END whose token matches BEGIN's.
 
 ### Added
 
 - **`move_thread` and a soft `delete_thread` return the messages' new UIDs** in the destination ("INBOX: 2 affected; now UIDs 51, 52 in Archive"), so the next call doesn't wait on Bridge's views to catch up (field QA 2026-11-30).
 - **`dryRun` on `move_message` and `delete_message`.** The preview shows the message's date, sender and subject and where it would go, and runs the live path's checks: a UID that isn't there, a label destination or a move into its own folder fails the same way, and All Mail / Starred UIDs are resolved to their real folder. A permanent delete's dry run needs no `confirm` (pace and field QA 2026-11-30).
-- **`smtp:accepted` token on send results**, right after the `sent-copy` token (`[sent-copy:pending smtp:accepted]`), so "the message went out" and "its Sent copy is visible" are separate machine-readable facts. `sent-copy:*` stays first (field QA 2026-11-30).
 - **Send dry runs show more of what would go out:** the From line (with `fromName`), Reply-To, the first 300 characters of the text you wrote (never the quoted or forwarded original), and "Attachments: none" when there are none. A forward whose original has attachments also says how to include them (Gemini, pace and field QA 2026-11-30).
 - **`top_senders` says how many self-sent messages it left out** ("cap 10; 8 self-sent excluded"), so a small `scanLimit` spent mostly on your own mail is easy to spot (Gemini QA 2026-11-30).
 - **`send_draft`** sends a saved draft (Bcc stripped from the headers, fresh Message-ID) and removes it from Drafts; **`saveAsDraft`** on `reply_email`, `reply_all_email` and `forward_email` saves for review instead of sending. Drafts now keep their Bcc.
@@ -42,7 +45,7 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **`download_attachment` `asText`** returns text attachments as text; send results report how long the Sent-copy check took.
 - **Recipient lists** accept `Name <addr>`, `"Doe, Jane" <addr>` and `;` separators, and errors name the bad entry. The account's plus-addresses count as the account.
 - **`proton-mail-mcp migrate`** reports what 2.0 changes in each MCP client config; `--write` pins the 1.x SMTP default.
-- **MCP Bundle (`.mcpb`)** for one-click install in Claude Desktop, with a settings form. Build it with `npm run mcpb:pack`.
+- **MCP Bundle (`.mcpb`)** for one-click install in Claude Desktop, with a settings form. It is attached to each GitHub Release, or build it with `npm run mcpb:pack`.
 - **`check_connection` tool and `proton-mail-mcp doctor` CLI**: check each port, protocol, TLS mode and login, scan Bridge's usual ports, and print the setting to change; `doctor --print-config` prints a paste-ready config.
 - **`PROTONMAIL_PASSWORD_FILE` and `PROTONMAIL_PASSWORD_COMMAND`**, to keep the password out of client configs.
 - **Serves the 2026-07-28 MCP protocol revision** alongside the 2025 revisions.
@@ -50,19 +53,15 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 ### Fixed
 
-- **Sends no longer hold the call for ~30 s confirming the Sent copy.** SMTP accepting the message is the success condition. The five send tools now look for the Sent copy for about 5 s, then return `[sent-copy:pending]` (still with the "do not resend" wording, and the Message-ID to confirm with `get_thread` later). `verifySent: "wait"` keeps the old ~30 s window, whose miss is still `[sent-copy:unverified]`. A Reply-To check that needs the copy reports `reply-to:pending`.
 - **Replies that strict JSON parsers reject.** Snippets, bodies and error texts were cut by UTF-16 length, so an emoji at the cut left half a surrogate pair. Node and Claude Desktop accept the resulting `\ud83d`, but the Python MCP SDK (pydantic-core) rejects the whole line and the call's result is lost. Cuts now end on a character (grapheme) boundary, and every message written on stdio has any remaining lone surrogate replaced with U+FFFD. That also covers the SDK's own validation errors, which echo the client's input back. `maxBodyLength` and `originalLength` count UTF-16 code units.
-- **Thread tools acted on the whole thread by default.** With `acrossFolders: false` (the default), a seed message stored in a custom folder is found only through All Mail, which holds the whole thread, and rerouting then spread it over every folder: `delete_thread`, `move_thread` and `flag_thread` targeted a reply in another folder too, in the dry run and the live run alike. Narrow scope now means the seed's own folder.
 - **`bulk_update_flags` said "Updated flags" when nothing changed.** When the server drops every requested flag (custom keywords on Bridge), the result now says no requested flag was applied.
 - **Threads already in Trash.** `get_thread` left trashed members at their All Mail copy, so `delete_thread` and `move_thread` failed on them ("0 affected") while the dry run promised to act. Members found only in Trash now resolve to Trash; a copy in a real folder still wins. A soft `delete_thread` skips members already in Trash, and thread dry runs list members the live run can't act on as skipped, outside the count.
 - **Self-sent mail arrived read.** Finding the Sent copy marks it read, and for mail addressed to the account Proton keeps one message for the Sent and INBOX copies, so the arrival was marked read too. The Sent copy is now left alone when the account (or a `+tag` address) is in To, Cc or Bcc.
-- **Email text could fake the end of the untrusted block.** `read_message` and `download_attachment(asText)` markers now carry a random token per call (`[BEGIN UNTRUSTED EMAIL BODY 9f3c2a1b]` … `[END UNTRUSTED EMAIL BODY 9f3c2a1b]`) that the fenced text doesn't contain.
 - **File paths.** An attachment `path` naming a folder passed the dry run and failed the send; it's refused up front. `saveTo: "."` (or any folder) is refused as a folder instead of reported as a symlink escape. Control characters are refused in both. Traversal and not-found errors no longer print the allowed folder's absolute path. An attachment `path` whose name merely starts with `..` is accepted; `saveTo` refuses hidden names (any segment starting with `.`), so a broad download folder can't gain a `.zshrc` or a file in `.git/hooks`.
 - **The sanitizer says everything it stripped.** With `sanitizeHtml`, the send result used to name only remote images. It now also counts removed `<script>`/`<style>` elements, other dropped tags, event-handler attributes, inline styles, links with a disallowed scheme such as `javascript:`, and other dropped attributes. It names only standard HTML elements (an unknown tag counts as "other tags") and never repeats attribute names, values or URLs from the input (Gemini QA 2026-11-30).
 - **`list_messages` headings say what they count.** With `beforeUid` the heading names the bound ("Showing 3 of 30 messages with UID < 105 in INBOX"), so newer UIDs left out of the total don't look like lost mail, and with `sortByUid` it says the order is not date order.
 - **Thread results say why a folder shows 0.** A folder left alone reads "skipped (already in Archive)", and one whose messages were already gone when it was reached (Bridge's views lag after a move) reads "nothing left to act on" with a note that counts can lag, instead of a bare "0 affected" (live probe 2026-11-30).
 - **Hints are prose, not JSON.** The `saveAsDraft` hint names `threadWith` as `folder "INBOX", uid 116` instead of an object literal, which some MCP hosts lifted out of the text as structured data and dropped the rest (Gemini QA 2026-11-30).
-- **Duplicate recipients across To, CC and BCC** are dropped case-insensitively (To wins, then CC); before, `a@x` in To and `A@x` in CC were delivered twice. `+tag` addresses stay: Proton delivers each separately. The send result and the dry run say how many duplicates were dropped (Neon QA 2026-11-30).
 - **`delete_folder` dry run fails on a folder or label that doesn't exist**, as the live delete does, instead of previewing it with "(message counts unavailable)". `delete_folder`/`rename_folder` on `Folders` or `Labels` explain that these are namespace containers.
 - **`top_senders` refuses `Folders`/`Labels`** like the other scanning tools, instead of reporting no senders.
 - **`list_messages` paging:** `cursor` with `sortByUid: true` is an error instead of being ignored, and a cursor from a `beforeUid` listing only works with the same `beforeUid` (the hint repeats it).
@@ -81,13 +80,11 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - **`save_draft` checks that the draft kept its Reply-To** and says `[reply-to:dropped]` when the server didn't keep it.
 - **Send dry runs show attachment names as sent** (`../../a.txt` as `a.txt`), and `rename_folder` to the same name says so instead of returning the server's bare error.
 - **Search size bounds.** `larger`/`smaller` must be positive in the schema, and a range with nothing in it (`larger` ≥ `smaller`) is an error instead of an empty result, in `search_messages`, `count_messages` and the bulk tools' `match` alike.
-- **Date filters missed evening mail west of UTC.** Bridge compares `since` in local time and `before` in UTC, so a message at 03:22Z on Nov 30 (Nov 29 evening in MST) matched neither `since: 2026-11-30` nor `before: 2026-11-30`. `since`/`before` (search, count, bulk `match`, `top_senders`) and `mark_all_read.olderThan` are now UTC dates, the zone every timestamp is printed in: the server asks Bridge for a day more on each side and applies the exact range itself.
 - **HTML with backslash-quoted attributes is refused.** `href=\"…\"` (JSON-double-encoded quotes) made the sanitizer read a relative URL, so a remote image survived and every link broke. Like literal `\n` in `markdownBody`, it's now an error that says what went wrong.
 - The `pending` hint says to wait a minute before `get_thread` (right after a send it says "not found"); the BCC part of the success line counts addresses already in To/CC instead of dropping them; `list_folders` notes that names, not only counts, can lag a minute after a create, rename or delete.
 - Wording: permanently deleting from Trash no longer says "moved to Trash and removed from there"; `create_label` says bare names work; `reply_all_email` says it drops `+tag` copies of the account too.
 - **IMAP over STARTTLS rejected Bridge's certificate** ("Host: localhost. is not cert's CN: 127.0.0.1"). It is now verified against the configured IP and, on loopback, the system certificate store. `NODE_TLS_REJECT_UNAUTHORIZED=0` is no longer needed, and the server warns while it is set.
 - **Subject search** matches the decoded subject: Bridge compares against the encoded header, so multi-word, emoji and accented subjects never matched. The same check guards the bulk `match` paths.
-- **Permanent delete really deletes**: messages are moved to Trash and removed there, the only way Proton deletes for good; 1.x expunged in place, which only removed the folder's label and left the message alive in All Mail and its labels. Failures are reported, not counted as deleted.
 - **Message identity**: Bridge's `X-Pm-Internal-Id`, not the Message-ID, decides what is "the same message". Alias deliveries and a self-sent message's Sent and received copies are separate messages; threads count and act on them separately, and copies only reachable through All Mail are rerouted to their real folder. Partial thread results are flagged `[partial]`.
 - **All Mail and Starred UIDs** passed to a move or delete are resolved to the real folder (Bridge refuses moves out of those views). `\Deleted` can be removed, to clear flags left by such refused deletes.
 - **`send_draft`** strips Bridge's internal `X-Pm-*` headers before sending (they reached recipients) and no longer warns that a draft is still in Drafts when it isn't.
@@ -113,8 +110,28 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 
 ### Changed
 
-- MCP TypeScript SDK 2.4.0.
+- MCP TypeScript SDK 2.4.0. No action needed; Node.js 24 or later is still required.
+- `NODE_TLS_REJECT_UNAUTHORIZED=0` still works but is no longer needed, and the server prints a warning at startup (and in `check_connection`) while it is set.
 - **Message rows show From: on mail you sent only to yourself** (including your `+tag` addresses), so the display name it went out under stays visible. Mail you sent to anyone else still shows To: (Gemini QA 2026-11-30).
+
+## [1.0.2] - 2026-05-30
+
+### Fixed
+
+- `download_attachment` was annotated read-only although `saveTo` writes to disk; it is now annotated as a non-destructive write. Parameter descriptions were completed on the remaining tools.
+
+### Changed
+
+- Directory listings: `smithery.yaml` and `glama.json` added, and the `server.json` description shortened to the MCP Registry's 100-character limit.
+
+## [1.0.1] - 2026-05-30
+
+No code changes.
+
+### Changed
+
+- Prepared for the MCP Registry: `mcpName`, keywords and `server.json`.
+- Docs: a note that this project is unofficial and not affiliated with Proton, a demo GIF, `CONTRIBUTING.md` and `SECURITY.md`.
 
 ## [1.0.0] - 2026-05-29
 
@@ -375,6 +392,8 @@ The first stable release. Folds the v0.6.0 work (bulk operations, labels, thread
 - Debug logging to stderr via `DEBUG=true`.
 
 [2.0.0]: https://github.com/sethbang/proton-mail-mcp/compare/v1.0.2...v2.0.0
+[1.0.2]: https://github.com/sethbang/proton-mail-mcp/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/sethbang/proton-mail-mcp/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/sethbang/proton-mail-mcp/compare/v0.5.0...v1.0.0
 [0.5.0]: https://github.com/sethbang/proton-mail-mcp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/sethbang/proton-mail-mcp/compare/v0.4.0...v0.4.1
