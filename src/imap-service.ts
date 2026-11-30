@@ -2269,11 +2269,17 @@ export class ImapService {
       const folder = folders.sent ?? "Sent";
 
       let uid: number | undefined;
+      const started = Date.now();
+      const attemptLog = (attempt: number, path: string, hit: boolean) =>
+        this.log(
+          `[IMAP] Sent lookup attempt ${attempt + 1}/${retries} at ${((Date.now() - started) / 1000).toFixed(1)} s: ${path} ${hit ? "hit" : "miss"} (EXISTS ${client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists : "?"})`,
+        );
       for (let attempt = 0; attempt < retries; attempt++) {
         try {
           const lock = await this.lockFolder(client, folder);
           try {
             const result = await client.search({ header: { "Message-ID": messageId } }, { uid: true });
+            attemptLog(attempt, "SEARCH", !!result && result.length > 0);
             if (result && result.length > 0) {
               uid = result[result.length - 1];
               break;
@@ -2283,6 +2289,7 @@ export class ImapService {
             // unverified). A just-sent copy is among the last messages added
             // to Sent, so read their Message-IDs directly.
             uid = await this.findAmongRecent(client, messageId, 20);
+            attemptLog(attempt, "recent-scan", uid !== undefined);
             if (uid !== undefined) break;
           } finally {
             lock.release();
