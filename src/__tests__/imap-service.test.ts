@@ -2325,6 +2325,39 @@ describe("ImapService", () => {
   });
 
   describe("findSentCopyMeta", () => {
+    it("marks the Sent copy read when the account isn't a recipient", async () => {
+      mockList.mockResolvedValueOnce([{ path: "Sent", name: "Sent", specialUse: "\\Sent" }]);
+      mockSearch.mockResolvedValueOnce([7]);
+      mockFetchOne.mockResolvedValueOnce({
+        uid: 7,
+        envelope: { to: [{ address: "friend@example.com" }] },
+        headers: Buffer.from(""),
+      });
+      mockMessageFlagsAdd.mockClear();
+
+      await makeService().findSentCopyMeta("<a@example.com>", { backoffMs: [0] });
+
+      expect(mockMessageFlagsAdd).toHaveBeenCalledWith("7", ["\\Seen"], { uid: true });
+    });
+
+    for (const [label, envelope, headers] of [
+      ["To", { to: [{ address: "Test@pm.me" }] }, ""],
+      ["Cc with a +tag", { to: [{ address: "friend@example.com" }], cc: [{ address: "test+cc@pm.me" }] }, ""],
+      ["Bcc header", { to: [{ address: "friend@example.com" }] }, "Bcc: Me <test@pm.me>\r\n"],
+    ] as const) {
+      it(`leaves it unread when the account is a recipient (${label}): one message is also the INBOX copy (QA 2026-11-30)`, async () => {
+        mockList.mockResolvedValueOnce([{ path: "Sent", name: "Sent", specialUse: "\\Sent" }]);
+        mockSearch.mockResolvedValueOnce([7]);
+        mockFetchOne.mockResolvedValueOnce({ uid: 7, envelope, headers: Buffer.from(headers) });
+        mockMessageFlagsAdd.mockClear();
+
+        const meta = await makeService().findSentCopyMeta("<a@example.com>", { backoffMs: [0] });
+
+        expect(meta.uid).toBe(7);
+        expect(mockMessageFlagsAdd).not.toHaveBeenCalled();
+      });
+    }
+
     it("resolves \\Sent via specialUse and finds the sent copy on the first SEARCH attempt", async () => {
       mockList.mockResolvedValueOnce([{ path: "Sent", name: "Sent", specialUse: "\\Sent" }]);
       mockSearch.mockResolvedValueOnce([99]);
@@ -4651,6 +4684,93 @@ describe("ImapService", () => {
       expect(result[0].folder).toBe("Folders/Archive");
       // UID rewritten to Archive's UID (42), not the All Mail UID (120).
       expect(result[0].uid).toBe(42);
+    });
+
+    it("reroutes a member found only in Trash to Trash, tried last (QA 2026-11-30)", async () => {
+      const service = makeService();
+      vi.spyOn(service, "getThreadByMessageId").mockResolvedValue([
+        {
+          uid: 120,
+          folder: "All Mail",
+          messageId: "<trashed@id>",
+          subject: "S",
+          from: "x@y",
+          to: "",
+          date: "2026-05-20T00:00:00Z",
+          flags: [],
+          otherFolders: [],
+        },
+      ] as never);
+      mockList.mockResolvedValueOnce([
+        { path: "INBOX", name: "INBOX", specialUse: "" },
+        { path: "Trash", name: "Trash", specialUse: "\\Trash" },
+        { path: "Folders/Archive", name: "Archive", specialUse: "" },
+        { path: "All Mail", name: "All Mail", specialUse: "\\All" },
+      ]);
+      // INBOX miss, Folders/Archive miss, then Trash hit.
+      mockSearch.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([68]);
+
+      const result = await service.previewThread("<trashed@id>", true);
+
+      expect(result[0].folder).toBe("Trash");
+      expect(result[0].uid).toBe(68);
+    });
+
+    it("prefers a real folder over Trash when both hold the message", async () => {
+      const service = makeService();
+      vi.spyOn(service, "getThreadByMessageId").mockResolvedValue([
+        {
+          uid: 120,
+          folder: "All Mail",
+          messageId: "<trashed@id>",
+          subject: "S",
+          from: "x@y",
+          to: "",
+          date: "2026-05-20T00:00:00Z",
+          flags: [],
+          otherFolders: [],
+        },
+      ] as never);
+      mockList.mockResolvedValueOnce([
+        { path: "Trash", name: "Trash", specialUse: "\\Trash" },
+        { path: "Folders/Archive", name: "Archive", specialUse: "" },
+      ]);
+      mockSearch.mockResolvedValueOnce([42]);
+
+      const result = await service.previewThread("<trashed@id>", true);
+
+      expect(result[0].folder).toBe("Folders/Archive");
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+    });
+
+    it("a soft delete_thread leaves members already in Trash alone", async () => {
+      const service = makeService();
+      vi.spyOn(service, "getSpecialFolders").mockResolvedValue({ trash: "Trash" } as never);
+      vi.spyOn(service, "previewThread").mockResolvedValue([
+        {
+          ...{
+            uid: 120,
+            folder: "All Mail",
+            messageId: "<trashed@id>",
+            subject: "S",
+            from: "x@y",
+            to: "",
+            date: "2026-05-20T00:00:00Z",
+            flags: [],
+            otherFolders: [],
+          },
+          folder: "Trash",
+          uid: 68,
+        },
+      ] as never);
+      mockSearch.mockResolvedValueOnce([68]);
+      const bulkMove = vi.spyOn(service, "bulkMove");
+
+      const result = await service.deleteThread("<trashed@id>", false, true);
+
+      expect(bulkMove).not.toHaveBeenCalled();
+      expect(result.total).toBe(0);
+      expect(result.perFolder).toEqual([{ folder: "Trash", affected: 0, notFound: [] }]);
     });
   });
 });

@@ -11,6 +11,7 @@ import {
   assertMoveDestination,
   assertFolderDestination,
   assertNoFlagOverlap,
+  isSelfAddress,
 } from "./validation.js";
 import { SpecialFolderResolver, type SpecialFolders } from "./special-folders.js";
 import {
@@ -2329,14 +2330,22 @@ export class ImapService {
       try {
         const lock = await this.lockFolder(client, folder);
         try {
-          const msg = await client.fetchOne(String(uid), { uid: true, headers: ["reply-to"] }, { uid: true });
+          const msg = await client.fetchOne(
+            String(uid),
+            { uid: true, envelope: true, headers: ["reply-to", "bcc"] },
+            { uid: true },
+          );
           const headersStr = msg && msg.headers ? msg.headers.toString("utf-8") : "";
           const match = headersStr.match(/^Reply-To:\s*(.+(?:\r?\n[ \t]+.+)*)/im);
           if (match) replyTo = match[1].replace(/\r?\n[ \t]+/g, " ").trim();
           // Your own sent mail is read; Proton leaves the Sent copy unread,
           // which piled up unread counts and "Still unread" hints (QA
-          // 2026-11-27). Best-effort.
-          await client.messageFlagsAdd(String(uid), ["\\Seen"], { uid: true }).catch(() => {});
+          // 2026-11-27). Best-effort. Not when the account is a recipient:
+          // Proton keeps one message for the Sent and INBOX copies, so this
+          // would mark the arrival read too (QA 2026-11-30).
+          if (!this.addressedToSelf(msg || undefined, headersStr)) {
+            await client.messageFlagsAdd(String(uid), ["\\Seen"], { uid: true }).catch(() => {});
+          }
         } finally {
           lock.release();
         }
@@ -2348,6 +2357,18 @@ export class ImapService {
     } finally {
       await client.logout().catch(() => {});
     }
+  }
+
+  /** Whether the account itself is among a sent message's To, Cc or Bcc (`+tag` included). */
+  private addressedToSelf(msg: FetchMessageObject | undefined, headers: string): boolean {
+    const self = this.config.auth.user;
+    if (!self) return false;
+    const listed = [...(msg?.envelope?.to ?? []), ...(msg?.envelope?.cc ?? []), ...(msg?.envelope?.bcc ?? [])]
+      .map((a) => a.address ?? "")
+      .filter(Boolean);
+    const bcc = /^Bcc:\s*(.+(?:\r?\n[ \t]+.+)*)/im.exec(headers)?.[1] ?? "";
+    for (const m of bcc.matchAll(/[^\s<>,;"]+@[^\s<>,;"]+/g)) listed.push(m[0]);
+    return listed.some((a) => isSelfAddress(a, self));
   }
 
   /**
@@ -3650,8 +3671,8 @@ export class ImapService {
    * Pay the extra IMAP round-trips only when the standard walk missed —
    * threads whose members were in INBOX/Sent never trigger this branch.
    *
-   * Skipped folders: Labels/* (additive tags, not storage), Trash (deleting
-   * from Trash isn't what the caller asked for), and All Mail itself.
+   * Skipped folders: Labels/*, Starred and All Mail (views, not storage).
+   * Trash is tried last, for members that exist only there.
    */
   private async rerouteAllMailOrphans<T extends MessageSummary & { folder?: string; otherFolders?: string[] }>(
     members: T[],
@@ -3684,13 +3705,18 @@ export class ImapService {
     try {
       await client.connect();
       const mailboxes = await client.list();
-      // Candidate folders: user-storage paths only. Drop Labels/* (additive),
-      // All Mail (virtual), and Trash (a delete against Trash means "expunge
-      // from Trash" — which is what the caller would have explicitly asked
-      // for if that's what they wanted).
+      // Candidate folders: user-storage paths only. Drop Labels/* (additive)
+      // and All Mail (virtual).
       // Starred (\\Flagged) is a view too: picking it made get_thread report
       // "@Starred" as a message's storage folder (QA 2026-11-25).
       const candidates = mailboxes.filter((mb) => !isViewMailbox(mb)).map((mb) => mb.path);
+      // Trash last: a trashed thread exists nowhere else, and leaving it at
+      // All Mail made delete_thread / move_thread refuse it while the dry run
+      // promised to act (QA 2026-11-30). A copy in a real folder still wins.
+      const trash =
+        mailboxes.find((mb) => (mb.specialUse ?? "").toLowerCase() === "\\trash") ??
+        mailboxes.find((mb) => /^trash$/i.test(mb.path));
+      if (trash) candidates.push(trash.path);
 
       for (const orphan of orphans) {
         const mid = orphan.messageId!;
@@ -3752,7 +3778,12 @@ export class ImapService {
   }
 
   async deleteThread(messageId: string, permanent: boolean, acrossFolders: boolean): Promise<ThreadOpResult> {
+    const trash = permanent ? undefined : ((await this.getSpecialFolders()).trash ?? "Trash");
     return this.threadOp(messageId, acrossFolders, async (folder, uids) => {
+      // Already in Trash: nothing to move.
+      if (trash !== undefined && folder.toLowerCase() === trash.toLowerCase()) {
+        return { folder, affected: 0, notFound: [] };
+      }
       const r = await this.bulkDelete(folder, uids, permanent);
       return { folder, affected: r.deleted, notFound: r.notFound, failed: r.failed };
     });

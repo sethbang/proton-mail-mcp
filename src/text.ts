@@ -6,6 +6,7 @@
  * the lone half as "\ud83d", which strict JSON parsers (pydantic-core, used by
  * the official Python MCP SDK) reject, losing the whole reply.
  */
+import { randomBytes } from "node:crypto";
 
 /** Unpaired surrogates: a high not followed by a low, or a low not preceded by a high. */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
@@ -70,4 +71,15 @@ export function cutText(s: string, max: number): string {
 /** cutText plus "…" when anything was cut. */
 export function truncateText(s: string, max: number, suffix = "…"): string {
   return s.length <= max ? s : cutText(s, max) + suffix;
+}
+
+/**
+ * A random token for the BEGIN/END UNTRUSTED markers around sender text, one
+ * the text doesn't contain, so the text can't fake the END marker.
+ */
+export function fenceToken(content: string): string {
+  let token: string;
+  do token = randomBytes(4).toString("hex");
+  while (content.includes(token));
+  return token;
 }

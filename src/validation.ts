@@ -627,6 +627,29 @@ export function detectActiveHtml(html: string): boolean {
   );
 }
 
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/** True when a path relative to a root leaves it ("..", "../x", or another drive). */
+function escapesRoot(rel: string): boolean {
+  return rel === ".." || rel.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(rel);
+}
+
+async function isFile(p: string): Promise<boolean> {
+  try {
+    return (await nodeFs.stat(p)).isFile();
+  } catch {
+    return true; // let the read report its own error
+  }
+}
+
+async function isDirectory(p: string): Promise<boolean> {
+  try {
+    return (await nodeFs.stat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** Proton Mail's limit for the attachments of one message. */
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
@@ -646,13 +669,18 @@ export async function resolveAttachmentFile(
       "Attaching by path requires ALLOW_FILE_ATTACH_DIR to be set to a folder; files are only read from inside it. Disabled by default. Pass base64 `content` instead, or ask the user to set it.",
     );
   }
+  if (CONTROL_CHARS.test(path)) {
+    throw new Error("Attachment path contains a control character.");
+  }
   if (nodePath.isAbsolute(path)) {
     throw new Error("Attachment path must be relative to ALLOW_FILE_ATTACH_DIR.");
   }
   const root = nodePath.resolve(allowDir);
   const candidate = nodePath.resolve(root, path);
-  if (nodePath.relative(root, candidate).startsWith("..")) {
-    throw new Error(`Attachment path escapes ALLOW_FILE_ATTACH_DIR (${root}).`);
+  // Errors name the folder by its variable, not its path: the path shows the
+  // user's home folder layout to whoever wrote the prompt (QA 2026-11-30).
+  if (escapesRoot(nodePath.relative(root, candidate))) {
+    throw new Error("Attachment path escapes ALLOW_FILE_ATTACH_DIR.");
   }
   let realRoot: string;
   let realFile: string;
@@ -661,13 +689,16 @@ export async function resolveAttachmentFile(
     realFile = await realpath(candidate);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error(`No file "${path}" in ALLOW_FILE_ATTACH_DIR (${root}).`);
+      throw new Error(`No file "${path}" in ALLOW_FILE_ATTACH_DIR.`);
     }
     throw e;
   }
-  const rel = nodePath.relative(realRoot, realFile);
-  if (rel.startsWith("..") || nodePath.isAbsolute(rel)) {
+  if (escapesRoot(nodePath.relative(realRoot, realFile))) {
     throw new Error(`Attachment path escapes ALLOW_FILE_ATTACH_DIR via a symlink (${path}).`);
+  }
+  // A dry run only stats the file, so a folder used to pass it and fail the send.
+  if (!(await isFile(realFile))) {
+    throw new Error(`"${path}" is a folder, not a file. Name a file inside ALLOW_FILE_ATTACH_DIR.`);
   }
   return realFile;
 }
@@ -692,14 +723,22 @@ export async function resolveAllowlistedPath(
       "saveTo requires ALLOW_FILE_DOWNLOAD_DIR to be set in the environment to an existing directory. Disabled by default for safety.",
     );
   }
+  if (CONTROL_CHARS.test(saveTo)) {
+    throw new Error("saveTo contains a control character.");
+  }
   if (nodePath.isAbsolute(saveTo)) {
     throw new Error("saveTo must be a relative path inside ALLOW_FILE_DOWNLOAD_DIR.");
   }
   const allowRoot = nodePath.resolve(allowDir);
   const candidate = nodePath.resolve(allowRoot, saveTo);
   const rel = nodePath.relative(allowRoot, candidate);
-  if (rel.startsWith("..") || nodePath.isAbsolute(rel)) {
-    throw new Error(`saveTo escapes ALLOW_FILE_DOWNLOAD_DIR (${allowRoot}).`);
+  if (escapesRoot(rel)) {
+    throw new Error("saveTo escapes ALLOW_FILE_DOWNLOAD_DIR.");
+  }
+  // "." used to fall through to the symlink check (its parent is outside the
+  // folder) and report a symlink escape that wasn't there (QA 2026-11-30).
+  if (rel === "" || /[\\/]$/.test(saveTo)) {
+    throw new Error("saveTo must name a file inside ALLOW_FILE_DOWNLOAD_DIR, not a folder.");
   }
   // Symlink defense: realpath the allowlist root and the target's parent dir.
   // The file itself need not exist yet, so we only resolve the dir. Resolve the
@@ -727,10 +766,14 @@ export async function resolveAllowlistedPath(
     }
     throw e;
   }
-  if (nodePath.relative(realRoot, parentReal).startsWith("..")) {
+  if (escapesRoot(nodePath.relative(realRoot, parentReal))) {
     throw new Error(`saveTo escapes ALLOW_FILE_DOWNLOAD_DIR via symlink.`);
   }
-  return nodePath.join(parentReal, nodePath.basename(candidate));
+  const target = nodePath.join(parentReal, nodePath.basename(candidate));
+  if (await isDirectory(target)) {
+    throw new Error(`saveTo "${saveTo}" is a folder. Name a file inside it.`);
+  }
+  return target;
 }
 
 /**

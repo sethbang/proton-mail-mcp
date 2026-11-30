@@ -1058,6 +1058,48 @@ describe("resolveAttachmentFile (QA 2026-11-25 pain point 13)", () => {
     await expect(resolveAttachmentFile("sub/report.pdf", undefined)).rejects.toThrow(/ALLOW_FILE_ATTACH_DIR/);
     await expect(resolveAttachmentFile("nope.pdf", root)).rejects.toThrow(/No file "nope.pdf"/);
   });
+
+  it("refuses a folder, so a dry run can't pass what the send rejects (QA 2026-11-30)", async () => {
+    await expect(resolveAttachmentFile(".", root)).rejects.toThrow(/is a folder, not a file/);
+    await expect(resolveAttachmentFile("sub", root)).rejects.toThrow(/is a folder, not a file/);
+  });
+
+  it("refuses control characters and keeps the folder's path out of errors", async () => {
+    await expect(resolveAttachmentFile("a\u0000b.txt", root)).rejects.toThrow(/control character/);
+    for (const p of ["../secret.txt", "nope.pdf"]) {
+      const err = await resolveAttachmentFile(p, root).catch((e: Error) => e);
+      expect((err as Error).message).not.toContain(base);
+    }
+  });
+
+  it("accepts a name that only starts with two dots", async () => {
+    fsSync.writeFileSync(path.join(root, "..notes.txt"), "n");
+    expect(await resolveAttachmentFile("..notes.txt", root)).toBe(fsSync.realpathSync(path.join(root, "..notes.txt")));
+  });
+});
+
+describe("resolveAllowlistedPath folders and control characters (QA 2026-11-30)", () => {
+  const root = fsSync.mkdtempSync(path.join(os.tmpdir(), "pmm-save-"));
+  fsSync.mkdirSync(path.join(root, "sub"));
+
+  it('refuses "." and other folders as a target, without blaming a symlink', async () => {
+    for (const p of [".", "sub", "sub/", "./"]) {
+      const err = await resolveAllowlistedPath(p, root).catch((e: Error) => e);
+      expect((err as Error).message).toMatch(/folder/);
+      expect((err as Error).message).not.toMatch(/symlink/);
+    }
+  });
+
+  it("refuses control characters and keeps the folder's path out of the traversal error", async () => {
+    await expect(resolveAllowlistedPath("a\u0000b.txt", root)).rejects.toThrow(/control character/);
+    const err = await resolveAllowlistedPath("../x.txt", root).catch((e: Error) => e);
+    expect((err as Error).message).toMatch(/escapes ALLOW_FILE_DOWNLOAD_DIR/);
+    expect((err as Error).message).not.toContain(root);
+  });
+
+  it("still saves a plain file name", async () => {
+    expect(await resolveAllowlistedPath("out.json", root)).toBe(path.join(fsSync.realpathSync(root), "out.json"));
+  });
 });
 
 describe("sanitizeEmailHtml: no empty image stubs (QA 2026-11-25)", () => {

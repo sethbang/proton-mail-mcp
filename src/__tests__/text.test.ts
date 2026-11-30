@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { cutText, truncateText, wellFormed, wellFormedDeep, isWellFormedText } from "../text.js";
+import { cutText, truncateText, wellFormed, wellFormedDeep, isWellFormedText, fenceToken } from "../text.js";
 
 describe("cutText / truncateText", () => {
   it("drops an emoji that straddles the limit instead of splitting its pair", () => {
@@ -67,5 +67,20 @@ describe("wellFormed / wellFormedDeep", () => {
     expect(Object.keys(out.result)).toContain("k�");
     expect(out.result.n).toBe(5);
     expect(JSON.stringify(out)).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/i);
+  });
+});
+
+describe("fenceToken (QA 2026-11-30: a body faked the END marker)", () => {
+  it("is 8 hex characters and differs between calls", () => {
+    const a = fenceToken("body");
+    expect(a).toMatch(/^[0-9a-f]{8}$/);
+    const seen = new Set(Array.from({ length: 50 }, () => fenceToken("body")));
+    expect(seen.size).toBeGreaterThan(45);
+  });
+
+  it("never picks a token the fenced text contains", () => {
+    // Text holding 2000 tokens: whatever is picked must not be among them.
+    const text = Array.from({ length: 2000 }, () => fenceToken("")).join(" ");
+    for (let i = 0; i < 200; i++) expect(text.includes(fenceToken(text))).toBe(false);
   });
 });
