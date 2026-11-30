@@ -1875,6 +1875,69 @@ export class ImapService {
   }
 
   /**
+   * findCounterpartCopy for a bulk selection, on one connection: the same
+   * messages' copies in the other of INBOX and Sent. Checks the first `cap`
+   * UIDs (`checked` says how many). Advisory; never blocks the action
+   * (QA 2026-11-30 Pace: bulk_move from INBOX silently took a Sent copy along).
+   */
+  async findCounterpartCopies(
+    folder: string,
+    uids: number[],
+    cap = 50,
+  ): Promise<{ copies: MailboxCopy[]; checked: number }> {
+    const none = { copies: [], checked: 0 };
+    try {
+      const sent = (await this.getSpecialFolders()).sent ?? "Sent";
+      const other = folder.toUpperCase() === "INBOX" ? sent : folder === sent ? "INBOX" : undefined;
+      if (!other || uids.length === 0) return none;
+      const checked = uids.slice(0, cap);
+      const client = this.createClient();
+      try {
+        await client.connect();
+        const ids = new Set<string>();
+        const messageIds = new Set<string>();
+        const lock = await this.lockFolder(client, folder);
+        try {
+          for await (const msg of client.fetch(
+            uidSet(checked),
+            { uid: true, envelope: true, headers: ["x-pm-internal-id"] },
+            { uid: true },
+          )) {
+            const id = parseInternalId(msg.headers);
+            if (id && msg.envelope?.messageId) {
+              ids.add(id);
+              messageIds.add(msg.envelope.messageId);
+            }
+          }
+        } finally {
+          lock.release();
+        }
+        const copies: MailboxCopy[] = [];
+        if (messageIds.size === 0) return { copies, checked: checked.length };
+        const otherLock = await client.getMailboxLock(other);
+        try {
+          const hits = new Set<number>();
+          for (const messageId of messageIds) {
+            for (const u of (await client.search({ header: { "Message-ID": messageId } }, { uid: true })) || []) {
+              hits.add(u);
+            }
+          }
+          for (const [u, id] of await this.internalIds(client, [...hits])) {
+            if (ids.has(id)) copies.push({ folder: other, uid: u });
+          }
+        } finally {
+          otherLock.release();
+        }
+        return { copies, checked: checked.length };
+      } finally {
+        await client.logout().catch(() => {});
+      }
+    } catch {
+      return none;
+    }
+  }
+
+  /**
    * The real folder and UID of a message seen through All Mail or Starred,
    * or undefined when it is in no folder at all (only in All Mail, which
    * 1.x's folder deletes and permanent deletes left behind). Bridge refuses
@@ -2710,8 +2773,10 @@ export class ImapService {
       list.push(row);
       byMsgId.set(key, list);
     }
+    // Views last, even when the seed was found through one: a real folder's
+    // UID is the one every tool can act on (QA 2026-11-30 Pace).
     const rank = (folder: string) =>
-      folder === seedFolder ? 0 : folder.toUpperCase() === "INBOX" ? 1 : /^all mail$/i.test(folder) ? 3 : 2;
+      isAggregateView(folder) ? 3 : folder === seedFolder ? 0 : folder.toUpperCase() === "INBOX" ? 1 : 2;
     const deduped: ThreadMember[] = [];
     for (const group of byMsgId.values()) {
       group.sort((a, b) => rank(a.folder) - rank(b.folder) || a.uid - b.uid);

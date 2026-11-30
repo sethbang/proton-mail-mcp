@@ -41,6 +41,7 @@ import {
   assertMoveDestination,
   resolveAllowlistedPath,
   writeSavedFile,
+  attachPathHint,
   replyRecipient,
   validateSubject,
   sanitizeEmailHtmlWithReport,
@@ -481,6 +482,26 @@ function noReplyNotes(lists: (string | undefined)[]): string[] {
 /** A note on its own paragraph, or nothing. */
 function noteLine(note: string | undefined): string {
   return note ? `\n\n${note}` : "";
+}
+
+/**
+ * counterpartNote for a bulk move or delete: the selected messages that are
+ * also shown in the other of INBOX and Sent leave there too (QA 2026-11-30
+ * Pace). Looked up before a live action, as the copies are gone after it.
+ */
+async function bulkCounterpartNote(folder: string, uids: number[], dryRun: boolean): Promise<string> {
+  const { copies, checked } = await imapService.findCounterpartCopies(folder, uids);
+  if (copies.length === 0) return "";
+  const one = copies.length === 1;
+  const list =
+    copies
+      .slice(0, 20)
+      .map((c) => c.uid)
+      .join(", ") + (copies.length > 20 ? ", …" : "");
+  const partial = checked < uids.length ? ` (checked the first ${checked} of ${uids.length})` : "";
+  return noteLine(
+    `Note: ${copies.length} of these messages ${one ? "is" : "are"} also shown in ${copies[0].folder} (UID${one ? "" : "s"} ${list})${partial}, the same message${one ? "" : "s"}, so ${one ? "it" : "they"} ${dryRun ? "would leave" : "leave"} there too.${dryRun ? "" : " Bridge can take a minute or two to show that."}`,
+  );
 }
 
 /** The refusal every permanent-delete tool returns without `confirm: true`. */
@@ -1099,7 +1120,7 @@ function registerTools(server: McpServer): void {
             .superRefine(addressCheck("replyTo"))
             .optional()
             .describe(
-              "Reply-To address. Only addresses that belong to this Proton account survive: Proton rewrites any other Reply-To, which the result reports as `[reply-to:rewritten]`.",
+              "Reply-To address. Proton can rewrite it to the From address: it did for unrelated addresses and, in live tests, even for a +alias of the account's own address. The result checks the Sent copy and reports `[reply-to:rewritten]`; don't count on the requested address reaching the recipient.",
             ),
           fromName: z
             .string()
@@ -2394,7 +2415,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `Saved ${sanitizeFilename(attachment.filename)} (${attachment.contentType}, ${bytes.length} bytes) to ${finalPath}`,
+                text: `Saved ${sanitizeFilename(attachment.filename)} (${attachment.contentType}, ${bytes.length} bytes) to ${finalPath}. ${await attachPathHint(finalPath, ALLOW_FILE_ATTACH_DIR)}`,
               },
             ],
           };
@@ -2473,7 +2494,7 @@ function registerTools(server: McpServer): void {
           .boolean()
           .optional()
           .describe(
-            "true: messages with at least one attached file. false: messages without one. Images embedded in an HTML body (logos, banners) don't count; find those with attachmentName or attachmentType. Checks the newest 500 candidates by date.",
+            "true: messages with at least one attached file. false: messages without one. Images embedded in an HTML body (logos, banners) don't count; find those with attachmentName or attachmentType. All filters must hold, so false with attachmentName or attachmentType finds only embedded parts by that name or type, not attached files. Checks the newest 500 candidates by date.",
           ),
         attachmentName: z
           .string()
@@ -2572,7 +2593,13 @@ function registerTools(server: McpServer): void {
         const scanNote = page.scanLimited
           ? "\n\nNote: attachment filters checked the newest 500 candidates by date; add since/before or another filter to reach older mail."
           : "";
-        const notes = `${stalenessNote}${scanNote}`;
+        // hasAttachment:false keeps only embedded parts for a name or type
+        // filter, which reads as a broken search when there are none (QA 2026-11-30 Pace).
+        const comboNote =
+          hasAttachment === false && (attachmentName || attachmentType) && messages.length === 0 && cursor === undefined
+            ? "\n\nNote: hasAttachment: false leaves only embedded parts (inline images) for the attachmentName/attachmentType filter; drop hasAttachment to match attached files too."
+            : "";
+        const notes = `${stalenessNote}${scanNote}${comboNote}`;
         if (messages.length === 0) {
           const text =
             cursor !== undefined ? "No more matching messages." : "No messages found matching your criteria.";
@@ -2684,7 +2711,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Delete message",
         description:
-          "Delete an email message. By default moves to Trash for safety; set permanent=true together with confirm=true to permanently expunge. Pass `dryRun: true` to preview either (no `confirm` needed). Note: moving to Trash assigns a new UID in the Trash folder — the original UID is no longer valid.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. Always pair a UID with the folder it came from; the same integer can refer to different messages in INBOX, Sent, Trash, and All Mail.",
+          "Delete an email message. By default moves to Trash for safety; set permanent=true together with confirm=true to permanently expunge. Pass `dryRun: true` to preview either (no `confirm` needed). Note: moving to Trash assigns a new UID in the Trash folder — the original UID is no longer valid. Proton removes the star (\\\\Flagged) from messages moved to Trash (seen live); star them again after restoring if needed.\n\n**UID + folder pair caveat**: IMAP UIDs are per-folder. Always pair a UID with the folder it came from; the same integer can refer to different messages in INBOX, Sent, Trash, and All Mail.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         inputSchema: z.object({
           uid: z.number().int().min(1).describe("Message UID (use list_messages or search_messages to find UIDs)"),
@@ -3083,7 +3110,7 @@ function registerTools(server: McpServer): void {
             .superRefine(addressCheck("replyTo"))
             .optional()
             .describe(
-              "Reply-To address for the draft. The saved draft is checked: if the server didn't keep it, the result says `[reply-to:dropped]`, and send_draft would send without one. For a Reply-To that must hold, use send_email.",
+              "Reply-To address for the draft. The saved draft is checked: if the server didn't keep it (Bridge has dropped it in live tests), the result says `[reply-to:dropped]`, and send_draft would send without one. send_email sets it and reports whether Proton rewrote it, but can't make Proton keep it.",
             ),
           fromName: z
             .string()
@@ -3274,7 +3301,7 @@ function registerTools(server: McpServer): void {
               });
               if (!saved.extraHeaders?.["reply-to"]) {
                 replyToInfo =
-                  " [reply-to:dropped] The saved draft has no Reply-To: the server didn't keep it, so send_draft would send without one. To set a Reply-To, use send_email.";
+                  " [reply-to:dropped] The saved draft has no Reply-To: the server didn't keep it, so send_draft would send without one. send_email sets one and reports `[reply-to:rewritten]` if Proton changes it to your From address, which it can do even for your own +alias.";
               }
             } catch {
               // Advisory only.
@@ -3518,19 +3545,20 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `[Dry-run] Would move ${existing.length} message(s) from ${folder} to ${target}.${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                  text: `[Dry-run] Would move ${existing.length} message(s) from ${folder} to ${target}.${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}${await bulkCounterpartNote(folder, existing, true)}`,
                 },
               ],
             };
           }
           const resolvedUids = uids ?? (await imapService.resolveUidsFromCriteria(folder, match as SearchCriteria));
+          const counterparts = await bulkCounterpartNote(folder, resolvedUids, false);
           const result = await imapService.bulkMove(folder, resolvedUids, destination);
           const notFoundInfo = formatBulkNotFound(result.notFound, !!uids, true);
           return {
             content: [
               {
                 type: "text" as const,
-                text: `Moved ${plural(result.moved, "message")} from ${folder} to ${result.destination}.${notFoundInfo}${newUidsSentence(result.destination, result.newUids)}${result.failed?.length ? `\n[partial] ${plural(result.failed.length, "message")} could not be moved: UIDs ${result.failed.slice(0, 50).join(", ")}.` : ""}${bulkContentMatchWarning(match as SearchCriteria | undefined)}${noteLine(labelSourceMoveNote(folder))}`,
+                text: `Moved ${plural(result.moved, "message")} from ${folder} to ${result.destination}.${notFoundInfo}${newUidsSentence(result.destination, result.newUids)}${result.failed?.length ? `\n[partial] ${plural(result.failed.length, "message")} could not be moved: UIDs ${result.failed.slice(0, 50).join(", ")}.` : ""}${bulkContentMatchWarning(match as SearchCriteria | undefined)}${noteLine(labelSourceMoveNote(folder))}${result.moved > 0 ? counterparts : ""}`,
               },
             ],
           };
@@ -3550,7 +3578,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Delete messages (bulk)",
         description:
-          "Delete multiple messages in one operation. Provide EITHER `uids` OR `match`. By default soft-deletes to Trash; pass `permanent: true` to expunge. `permanent: true` ALSO requires `confirm: true` (the expunge is irreversible — there is no Trash to recover from). `dryRun: true` previews without deleting and needs no confirmation.",
+          "Delete multiple messages in one operation. Provide EITHER `uids` OR `match`. By default soft-deletes to Trash; pass `permanent: true` to expunge. `permanent: true` ALSO requires `confirm: true` (the expunge is irreversible — there is no Trash to recover from). `dryRun: true` previews without deleting and needs no confirmation. Proton removes the star (\\\\Flagged) from messages moved to Trash (seen live); star them again after restoring if needed.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         inputSchema: z.object({
           folder: z.string().optional().default("INBOX").describe("Folder containing the messages (default: INBOX)."),
@@ -3620,12 +3648,13 @@ function registerTools(server: McpServer): void {
               content: [
                 {
                   type: "text" as const,
-                  text: `[Dry-run] Would delete ${existing.length} message(s) from ${folder} (${permanent ? "permanent" : "to Trash"}).${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                  text: `[Dry-run] Would delete ${existing.length} message(s) from ${folder} (${permanent ? "permanent" : "to Trash"}).${notFoundInfo}${await previewRows(folder, existing)}${bulkContentMatchWarning(match as SearchCriteria | undefined)}${permanent ? "" : await bulkCounterpartNote(folder, existing, true)}`,
                 },
               ],
             };
           }
           const resolvedUids = uids ?? (await imapService.resolveUidsFromCriteria(folder, match as SearchCriteria));
+          const counterparts = permanent ? "" : await bulkCounterpartNote(folder, resolvedUids, false);
           const result = await imapService.bulkDelete(folder, resolvedUids, permanent);
           const dest = permanent
             ? `permanently deleted from ${folder}${result.destination && result.destination.toLowerCase() !== folder.toLowerCase() ? ` (via ${result.destination})` : ""}`
@@ -3639,7 +3668,7 @@ function registerTools(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: `${plural(result.deleted, "message")} ${dest}.${permanent ? "" : newUidsSentence(result.destination ?? "Trash", result.newUids ?? [])}${notFoundInfo}${failedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}`,
+                text: `${plural(result.deleted, "message")} ${dest}.${permanent ? "" : newUidsSentence(result.destination ?? "Trash", result.newUids ?? [])}${notFoundInfo}${failedInfo}${bulkContentMatchWarning(match as SearchCriteria | undefined)}${result.deleted > 0 ? counterparts : ""}`,
               },
             ],
             ...(failed.length ? { isError: true } : {}),
@@ -4362,7 +4391,11 @@ function registerTools(server: McpServer): void {
         let emptyHint = "(no senders found)";
         if (result.rows.length === 0) {
           if (result.scanned > 0 && excludeSelf) {
-            emptyHint = `(no senders found — excludeSelf=true filtered out all ${result.scanned} scanned message(s), which appear to be self-sent. Pass excludeSelf=false to include your own outgoing address.)`;
+            // Only the newest scanLimit were looked at: older mail can still
+            // have other senders (QA 2026-11-30 Pace, scanLimit 30 on All Mail).
+            emptyHint = result.truncated
+              ? `(no other senders among the ${result.scanned} newest message(s) scanned: excludeSelf=true dropped them all as your own. Older mail wasn't scanned; raise scanLimit or set since/before to reach it, or pass excludeSelf=false to count your own address.)`
+              : `(no senders found — excludeSelf=true filtered out all ${result.scanned} scanned message(s), which appear to be self-sent. Pass excludeSelf=false to include your own outgoing address.)`;
           } else if (result.scanned === 0) {
             emptyHint = "(no senders found — the folder/date-range scan returned 0 envelopes)";
           }
@@ -4449,7 +4482,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Delete thread",
         description:
-          "Delete every message in a thread. Default soft-deletes to Trash; permanent:true with confirm:true expunges. acrossFolders:false by default for safety. dryRun:true previews.",
+          "Delete every message in a thread. Default soft-deletes to Trash; permanent:true with confirm:true expunges. acrossFolders:false by default for safety. dryRun:true previews. Proton removes the star (\\\\Flagged) from messages moved to Trash (seen live); star them again after restoring if needed.",
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         inputSchema: z.object({
           messageId: z

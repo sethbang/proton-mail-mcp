@@ -29,7 +29,9 @@ describe("sendDryRunText (QA 2026-11-30)", () => {
     });
     const from = out.indexOf("  From: Alert Ops <me@proton.me>");
     const to = out.indexOf("  To: a@x.com");
-    const replyTo = out.indexOf("  Reply-To: ops@x.com");
+    const replyTo = out.findIndex((l) => l.startsWith("  Reply-To: ops@x.com"));
+    // Proton rewrote even a +alias of the account's own address (QA 2026-11-30 Pace).
+    expect(out[replyTo]).toMatch(/may be rewritten.*\[reply-to:rewritten\]/);
     const subject = out.indexOf("  Subject: Hi");
     const body = out.findIndex((l) => l.startsWith("  Body: "));
     const own = out.indexOf("  Your text (first 300 chars): Hello there");

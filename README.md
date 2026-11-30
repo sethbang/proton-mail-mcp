@@ -131,7 +131,7 @@ Send an email using Proton Mail SMTP.
 | `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true` as of v1.0.0**. Pass `false` to preserve full-fidelity HTML. No-op on plain-text |
 | `cc` | No | CC recipient(s), same formats as `to` |
 | `bcc` | No | BCC recipient(s), same formats as `to` |
-| `replyTo` | No | Reply-To address. Only addresses of this Proton account survive; Proton rewrites others, reported as `[reply-to:rewritten]` |
+| `replyTo` | No | Reply-To address. Proton can rewrite it to the From address (in live tests, even a `+alias` of the account's own address), reported as `[reply-to:rewritten]`; don't count on it reaching the recipient |
 | `fromName` | No | Display name for the From field. Rejects values containing `@` by default (display-name-as-address spoofing defense — see warning above). Pass `allowAddressLikeFromName: true` to override for legitimate cases (product names with `@`) |
 | `allowAddressLikeFromName` | No | Opt-in escape valve for `fromName` containing `@`. Default `false` |
 | `attachments` | No | Array of `{filename, content, contentType}` or `{path, filename?, contentType?}`. `content` is base64 (validated). `path` is a file relative to `ALLOW_FILE_ATTACH_DIR`, read by the server, so large files don't pass through the model; absolute paths, `..` and symlinks out of the folder are refused. `contentType` is inferred from the filename when omitted. 25 MB in total (Proton's limit) |
@@ -210,7 +210,7 @@ Save an email as a draft without sending it. The draft is placed in the user's `
 | `sanitizeHtml` | No | Strip scripts, event handlers, inline styles, and remote `<img>` beacons via a conservative allowlist when the body is HTML. **Default `true`**. No-op on plain-text |
 | `cc` | No | CC recipient(s), comma-separated |
 | `bcc` | No | BCC recipient(s), comma-separated |
-| `replyTo` | No | Reply-To address. The saved draft is checked; if the server didn't keep it, the result says `[reply-to:dropped]` and `send_draft` would send without one. For a Reply-To that must hold, use `send_email` |
+| `replyTo` | No | Reply-To address. The saved draft is checked; if the server didn't keep it, the result says `[reply-to:dropped]` and `send_draft` would send without one. `send_email` sets one and reports a rewrite, but can't make Proton keep it |
 | `fromName` | No | Display name for the From field. Rejects values containing `@` by default (display-name-as-address spoofing defense — see warning above). Pass `allowAddressLikeFromName: true` to override for legitimate cases (product names with `@`) |
 | `allowAddressLikeFromName` | No | Opt-in escape valve for `fromName` containing `@`. Default `false` |
 | `attachments` | No | Same as `send_email` |

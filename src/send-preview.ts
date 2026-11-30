@@ -79,7 +79,12 @@ export function sendDryRunText(opts: SendDryRunOptions, env: SendDryRunEnv): str
   // they're shown; the live send keeps them out of the headers others see.
   if (bccSet.size > 0) lines.push(`  BCC: ${[...bccSet].join(", ")} (hidden from the other recipients)`);
   lines.push(`  Subject: ${opts.subject}`);
-  if (opts.replyTo) lines.push(`  Reply-To: ${opts.replyTo}`);
+  // Proton rewrote a Reply-To to the account's address in live sends, even a
+  // +alias of it (QA 2026-11-30 Pace), so the preview can't promise it.
+  if (opts.replyTo)
+    lines.push(
+      `  Reply-To: ${opts.replyTo} (may be rewritten to your From address on send; the result says [reply-to:rewritten] if so)`,
+    );
   lines.push(
     opts.messageBytes !== undefined
       ? `  Message: ${opts.messageBytes} bytes as saved in Drafts (headers, body and attachments)`

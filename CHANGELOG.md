@@ -105,6 +105,9 @@ A major release: sending moves to Proton Mail Bridge by default, and a hands-on 
 - `rename_folder` and `delete_folder` accept bare names; `read_message` shows Bcc on drafts; bulk results list the UIDs they changed; cursors are tied to their folder and search; `since` after `before` and overlapping flag lists are refused; `fromName` rejects control characters; `save_draft` accepts a draft without a body.
 - Quote and forward headers use mail-style dates; one separator on HTML forwards; no blank lines from newsletter layouts; no empty `<img />` after sanitizing; `addr <addr>` printed once.
 - `delete_folder` is annotated `destructiveHint: true`.
+- **`bulk_move` and `bulk_delete` name Sent copies they take along.** Moving a message out of INBOX also takes its Sent copy when both show the same message; `move_message` said so, but the bulk tools didn't, in the dry run or the result. Both now list those UIDs (Pace QA 2026-11-30).
+- **`get_thread` showed an All Mail UID when it knew a real one.** A thread looked up through All Mail listed members under their All Mail copy even when they were also in INBOX or Sent. A real folder's copy is now always listed first.
+- Reply-To wording: send previews say Proton may rewrite it, and the docs no longer promise that the account's own addresses survive (a `+alias` of the account was rewritten live). `download_attachment` with `saveTo` says whether the file can be attached by `path`. `hasAttachment: false` with a name or type filter is documented (it keeps only embedded parts) and explained on an empty result. `top_senders` says when only the newest messages were scanned. The delete tools note that Proton unstars messages moved to Trash.
 
 ### Changed
 

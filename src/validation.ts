@@ -948,6 +948,25 @@ export async function resolveAllowlistedPath(
  * unrelated file), and never through a symbolic link: the path checks
  * resolve the folder, not the file, so a link there could point anywhere.
  */
+/**
+ * After a saveTo: whether send_email can attach the saved file by `path`.
+ * The download and attach folders are separate settings, so a saved file
+ * isn't attachable unless it is inside ALLOW_FILE_ATTACH_DIR (QA 2026-11-30 Pace).
+ */
+export async function attachPathHint(savedPath: string, attachDir: string | undefined): Promise<string> {
+  if (!attachDir)
+    return "Attaching it by path needs ALLOW_FILE_ATTACH_DIR, which isn't set; send it as base64 content instead.";
+  try {
+    const rel = nodePath.relative(await nodeFs.realpath(attachDir), await nodeFs.realpath(savedPath));
+    if (rel && !rel.startsWith("..") && !nodePath.isAbsolute(rel)) {
+      return `To attach it, pass path: ${JSON.stringify(rel.split(nodePath.sep).join("/"))}.`;
+    }
+  } catch {
+    // Fall through: not resolvable as inside the attach folder.
+  }
+  return "It isn't inside ALLOW_FILE_ATTACH_DIR, so it can't be attached by path; send it as base64 content, or save it under that folder.";
+}
+
 export async function writeSavedFile(target: string, bytes: Buffer, overwrite: boolean): Promise<void> {
   if (overwrite) {
     const st = await nodeFs.lstat(target).catch(() => undefined);

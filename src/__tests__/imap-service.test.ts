@@ -5259,6 +5259,13 @@ describe("ImapService thread copies", () => {
     expect(other).toMatchObject({ folder: "INBOX", uid: 20 });
   });
 
+  it("never keeps an All Mail or Starred copy over a real folder, even as the seed's folder (QA 2026-11-30 Pace)", () => {
+    const { deduped } = ImapService.mergeThreadCopies([row("All Mail", 50), row("INBOX", 20)], "All Mail");
+    expect(deduped[0]).toMatchObject({ folder: "INBOX", uid: 20 });
+    const starred = ImapService.mergeThreadCopies([row("Starred", 7), row("Sent", 19)], "Starred").deduped[0];
+    expect(starred).toMatchObject({ folder: "Sent", uid: 19 });
+  });
+
   it("lists every other copy with its UID, once each", () => {
     const { deduped } = ImapService.mergeThreadCopies(
       [row("INBOX", 20), row("Sent", 19), row("All Mail", 33), row("All Mail", 33), row("All Mail", 34)],
@@ -5415,6 +5422,30 @@ describe("ImapService message identity (X-Pm-Internal-Id)", () => {
     mockSearch.mockResolvedValueOnce([9]);
     mockFetch.mockImplementation(fetchFrom([withId(5, "A"), withId(9, "B")]));
     expect(await makeService().findCounterpartCopy("INBOX", 5)).toBeUndefined();
+  });
+
+  it("finds Sent copies for a bulk selection in one pass (QA 2026-11-30 Pace)", async () => {
+    mockList.mockResolvedValue([{ path: "Sent", specialUse: "\\Sent" }]);
+    const msg = (uid: number, id: string, mid: string) => ({
+      uid,
+      envelope: { messageId: mid },
+      headers: Buffer.from(`X-Pm-Internal-Id: ${id}\r\n`),
+    });
+    // 201 has a same-message Sent copy (160); 202's Sent hit is a different message.
+    mockSearch.mockResolvedValueOnce([160]).mockResolvedValueOnce([161]);
+    mockFetch.mockImplementation(
+      fetchFrom([msg(201, "A", "<a@x>"), msg(202, "B", "<b@x>"), msg(160, "A", "<a@x>"), msg(161, "Z", "<b@x>")]),
+    );
+    expect(await makeService().findCounterpartCopies("INBOX", [201, 202])).toEqual({
+      copies: [{ folder: "Sent", uid: 160 }],
+      checked: 2,
+    });
+  });
+
+  it("checks no counterparts outside INBOX and Sent", async () => {
+    mockList.mockResolvedValue([{ path: "Sent", specialUse: "\\Sent" }]);
+    expect(await makeService().findCounterpartCopies("Folders/Work", [1, 2])).toEqual({ copies: [], checked: 0 });
+    expect(mockSearch).not.toHaveBeenCalled();
   });
 
   it("resolves an All Mail UID to the same message in its real folder", async () => {

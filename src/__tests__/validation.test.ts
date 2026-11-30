@@ -29,6 +29,7 @@ import {
   validateListId,
   resolveAllowlistedPath,
   writeSavedFile,
+  attachPathHint,
   replyRecipient,
   validateSubject,
   sanitizeEmailHtml,
@@ -1316,6 +1317,25 @@ describe("dedupeRecipients across To/CC/BCC (QA 2026-11-30)", () => {
   it("empties a list whose addresses were all duplicates", () => {
     const r = dedupeRecipients("a@x.com", "A@x.com", undefined);
     expect(r.cc).toBeUndefined();
+  });
+});
+
+describe("attachPathHint (QA 2026-11-30 Pace)", () => {
+  const dir = () => fsSync.realpathSync(fsSync.mkdtempSync(path.join(os.tmpdir(), "pmcp-hint-")));
+
+  it("gives the attach path when the saved file is inside the attach folder", async () => {
+    const d = dir();
+    fsSync.mkdirSync(path.join(d, "in"));
+    fsSync.writeFileSync(path.join(d, "in", "a.json"), "{}");
+    expect(await attachPathHint(path.join(d, "in", "a.json"), d)).toMatch(/path: "in\/a\.json"/);
+  });
+
+  it("says when the saved file can't be attached by path", async () => {
+    const d = dir();
+    const other = dir();
+    fsSync.writeFileSync(path.join(d, "a.json"), "{}");
+    expect(await attachPathHint(path.join(d, "a.json"), other)).toMatch(/isn't inside ALLOW_FILE_ATTACH_DIR/);
+    expect(await attachPathHint(path.join(d, "a.json"), undefined)).toMatch(/ALLOW_FILE_ATTACH_DIR, which isn't set/);
   });
 });
 
