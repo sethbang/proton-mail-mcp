@@ -302,8 +302,8 @@ When the `ALLOW_FILE_DOWNLOAD_DIR` env var is set, the optional `saveTo` paramet
 > {
 >   "mcpServers": {
 >     "proton-mail": {
->       "command": "node",
->       "args": ["/path/to/proton-mail-mcp/build/index.js"],
+>       "command": "npx",
+>       "args": ["-y", "proton-mail-mcp"],
 >       "env": {
 >         "ALLOW_FILE_DOWNLOAD_DIR": "/Users/you/proton-attachments"
 >       }

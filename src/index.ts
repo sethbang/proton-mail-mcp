@@ -1071,7 +1071,7 @@ function registerTools(server: McpServer): void {
       {
         title: "Send email",
         description:
-          'Send an email using Proton Mail SMTP. HTML bodies are sanitized through a conservative allowlist by default (v1.0.0: `sanitizeHtml` defaults to true) — scripts, event handlers, inline styles, and remote `<img>` beacons are stripped. Pass `sanitizeHtml: false` to send full-fidelity HTML in trusted-content workflows. Plain-text bodies pass through unchanged.\n\nThe response leads with `[sent-copy:verified]` (its copy was found in Sent), `[sent-copy:pending]` (not there yet after about 5 s; Proton can take 30 s or more) or, with `verifySent: "wait"`, `[sent-copy:unverified]` (not there after about 30 s). All three mean SMTP accepted the message: do not resend. To confirm a pending copy later, call get_thread with the returned Message-ID.',
+          'Send an email using Proton Mail SMTP. HTML bodies are sanitized through a conservative allowlist by default (`sanitizeHtml` defaults to true) — scripts, event handlers, inline styles, and remote `<img>` beacons are stripped. Pass `sanitizeHtml: false` to send full-fidelity HTML in trusted-content workflows. Plain-text bodies pass through unchanged.\n\nThe response leads with `[sent-copy:verified]` (its copy was found in Sent), `[sent-copy:pending]` (not there yet after about 5 s; Proton can take 30 s or more) or, with `verifySent: "wait"`, `[sent-copy:unverified]` (not there after about 30 s). All three mean SMTP accepted the message: do not resend. To confirm a pending copy later, call get_thread with the returned Message-ID.',
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         inputSchema: z.object({
           to: z
@@ -1079,7 +1079,9 @@ function registerTools(server: McpServer): void {
             .min(1, "Recipient is required")
             .max(10_000, "To field too long")
             .superRefine(addressCheck("to"))
-            .describe("Recipient email address(es). Multiple addresses can be separated by commas."),
+            .describe(
+              'Recipient email address(es), separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           subject: z
             .string()
             .min(1, "Subject is required")
@@ -1104,20 +1106,24 @@ function registerTools(server: McpServer): void {
             .optional()
             .default(true)
             .describe(
-              "When the body is HTML (either via `isHtml: true` or `markdownBody`), strip scripts, event handlers, inline styles, disallowed tags, and remote `<img>` beacons through a conservative allowlist. **Defaults to true as of v1.0.0** for safer-by-default agent-driven sending. Pass `false` to preserve full-fidelity HTML for trusted-content workflows. No-op on plain-text bodies.",
+              "When the body is HTML (either via `isHtml: true` or `markdownBody`), strip scripts, event handlers, inline styles, disallowed tags, and remote `<img>` beacons through a conservative allowlist. **Defaults to true** for safer-by-default agent-driven sending. Pass `false` to preserve full-fidelity HTML for trusted-content workflows. No-op on plain-text bodies.",
             ),
           cc: z
             .string()
             .max(10_000, "CC field too long")
             .superRefine(addressCheck("cc"))
             .optional()
-            .describe("CC recipient(s), separated by commas"),
+            .describe(
+              'CC recipient(s), separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           bcc: z
             .string()
             .max(10_000, "BCC field too long")
             .superRefine(addressCheck("bcc"))
             .optional()
-            .describe("BCC recipient(s), separated by commas"),
+            .describe(
+              'BCC recipient(s), separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           replyTo: z
             .string()
             .max(10_000, "Reply-To field too long")
@@ -1335,20 +1341,24 @@ function registerTools(server: McpServer): void {
             .optional()
             .default(true)
             .describe(
-              "Run the HTML body through a conservative allowlist (strips scripts, event handlers, inline styles, remote `<img>` beacons). **Defaults to true as of v1.0.0**; pass `false` to preserve full-fidelity HTML. No-op on plain-text bodies.",
+              "Run the HTML body through a conservative allowlist (strips scripts, event handlers, inline styles, remote `<img>` beacons). **Defaults to true**; pass `false` to preserve full-fidelity HTML. No-op on plain-text bodies.",
             ),
           cc: z
             .string()
             .max(10_000)
             .superRefine(addressCheck("cc"))
             .optional()
-            .describe("Additional CC recipients, separated by commas"),
+            .describe(
+              'Additional CC recipients, separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           bcc: z
             .string()
             .max(10_000)
             .superRefine(addressCheck("bcc"))
             .optional()
-            .describe("BCC recipients, separated by commas"),
+            .describe(
+              'BCC recipients, separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           replyAll: z
             .boolean()
             .optional()
@@ -1556,20 +1566,24 @@ function registerTools(server: McpServer): void {
             .optional()
             .default(true)
             .describe(
-              "Run the HTML body through a conservative allowlist (strips scripts, event handlers, inline styles, remote `<img>` beacons). **Defaults to true as of v1.0.0**; pass `false` to preserve full-fidelity HTML. No-op on plain-text bodies.",
+              "Run the HTML body through a conservative allowlist (strips scripts, event handlers, inline styles, remote `<img>` beacons). **Defaults to true**; pass `false` to preserve full-fidelity HTML. No-op on plain-text bodies.",
             ),
           cc: z
             .string()
             .max(10_000)
             .superRefine(addressCheck("cc"))
             .optional()
-            .describe("Additional CC recipients beyond the original to+cc, separated by commas"),
+            .describe(
+              'Additional CC recipients beyond the original to+cc, separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           bcc: z
             .string()
             .max(10_000)
             .superRefine(addressCheck("bcc"))
             .optional()
-            .describe("BCC recipients, separated by commas"),
+            .describe(
+              'BCC recipients, separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           includeQuote: z
             .boolean()
             .optional()
@@ -1737,7 +1751,9 @@ function registerTools(server: McpServer): void {
             .min(1, "Recipient is required")
             .max(10_000)
             .superRefine(addressCheck("to"))
-            .describe("Recipient email address(es), separated by commas"),
+            .describe(
+              'Recipient email address(es), separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           body: z
             .string()
             .max(500_000)
@@ -1755,20 +1771,24 @@ function registerTools(server: McpServer): void {
             .optional()
             .default(true)
             .describe(
-              "Run the prepended HTML body through a conservative allowlist (strips scripts, event handlers, inline styles, remote `<img>` beacons). Does NOT sanitize the forwarded original content. **Defaults to true as of v1.0.0**; pass `false` to preserve full-fidelity HTML for trusted-content workflows. No-op on plain-text bodies.",
+              "Run the prepended HTML body through a conservative allowlist (strips scripts, event handlers, inline styles, remote `<img>` beacons). Does NOT sanitize the forwarded original content. **Defaults to true**; pass `false` to preserve full-fidelity HTML for trusted-content workflows. No-op on plain-text bodies.",
             ),
           cc: z
             .string()
             .max(10_000)
             .superRefine(addressCheck("cc"))
             .optional()
-            .describe("CC recipients, separated by commas"),
+            .describe(
+              'CC recipients, separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           bcc: z
             .string()
             .max(10_000)
             .superRefine(addressCheck("bcc"))
             .optional()
-            .describe("BCC recipients, separated by commas"),
+            .describe(
+              'BCC recipients, separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           includeAttachments: z
             .boolean()
             .optional()
@@ -3076,7 +3096,9 @@ function registerTools(server: McpServer): void {
             .min(1, "Recipient is required")
             .max(10_000)
             .superRefine(addressCheck("to"))
-            .describe("Recipient email address(es), comma-separated"),
+            .describe(
+              'Recipient email address(es), separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           subject: z
             .string()
             .max(998, "Subject exceeds RFC 5322 line length limit")
@@ -3105,13 +3127,17 @@ function registerTools(server: McpServer): void {
             .max(10_000)
             .superRefine(addressCheck("cc"))
             .optional()
-            .describe("CC recipient(s), comma-separated"),
+            .describe(
+              'CC recipient(s), separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           bcc: z
             .string()
             .max(10_000)
             .superRefine(addressCheck("bcc"))
             .optional()
-            .describe("BCC recipient(s), comma-separated"),
+            .describe(
+              'BCC recipient(s), separated by commas or semicolons, each name@example.com or "Name" <name@example.com>',
+            ),
           replyTo: z
             .string()
             .max(10_000, "Reply-To field too long")
@@ -4336,7 +4362,7 @@ function registerTools(server: McpServer): void {
     {
       title: "Top senders",
       description:
-        'Return a frequency table of top senders for a folder, optionally filtered by date range. Buckets are keyed by lowercased email address. Default limit 20, scanLimit 5000 (max 20000). Each row carries a `direction` of "self" or "received" so callers can distinguish messages from the authenticated user (typical when scanning "All Mail", which spans Sent). **v1.0.0 default change**: `excludeSelf` now defaults to `true` — set it to `false` to include the user\'s own outgoing mail in the table. Response also includes scanned/truncated indicators.',
+        'Return a frequency table of top senders for a folder, optionally filtered by date range. Buckets are keyed by lowercased email address. Default limit 20, scanLimit 5000 (max 20000). Each row carries a `direction` of "self" or "received" so callers can distinguish messages from the authenticated user (typical when scanning "All Mail", which spans Sent). `excludeSelf` defaults to `true`; set it to `false` to include the user\'s own outgoing mail in the table. Response also includes scanned/truncated indicators.',
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
       inputSchema: z.object({
         folder: z
@@ -4381,7 +4407,7 @@ function registerTools(server: McpServer): void {
           .optional()
           .default(true)
           .describe(
-            "Drop rows whose address matches PROTONMAIL_USERNAME. Defaults to true (changed in v1.0.0). Set false to include your own outgoing address (e.g. when analyzing Sent or All Mail).",
+            "Drop rows whose address matches PROTONMAIL_USERNAME. Defaults to true. Set false to include your own outgoing address (e.g. when analyzing Sent or All Mail).",
           ),
       }),
     },
