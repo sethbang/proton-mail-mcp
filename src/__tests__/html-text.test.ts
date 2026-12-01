@@ -86,16 +86,18 @@ describe("htmlToText: hostile input", () => {
     expect(out).toContain("after");
   });
 
-  it("converts deep nesting inside a table cell in linear time", () => {
+  // About 2 s when linear, so the budget leaves room for a busy machine (it
+  // missed 3 s at a load average of 72); the quadratic version takes minutes.
+  it("converts deep nesting inside a table cell in linear time", { timeout: 30_000 }, () => {
     const d = 40_000;
     const { out, ms } = timed(
       `<table><tr><td>a</td><td>${"<span>".repeat(d)}x${"</span>".repeat(d)}</td></tr></table>`,
     );
     expect(out).toMatch(/^a/);
-    expect(ms).toBeLessThan(3000);
+    expect(ms).toBeLessThan(15_000);
   });
 
-  it("cuts oversized HTML and says so", () => {
+  it("cuts oversized HTML and says so", { timeout: 30_000 }, () => {
     const { out, ms } = timed(`<p>${"word ".repeat(1_000_000)}</p>`);
     expect(out).toMatch(/\[HTML over 2,000,000 characters; the rest was not converted\]$/);
     expect(ms).toBeLessThan(5000);
