@@ -197,11 +197,14 @@ describe("IMAP against a Bridge-shaped certificate", () => {
     expect(err.authenticationFailed, err.message).toBe(true);
   });
 
-  it("is the bug without the identity fix: STARTTLS checks the certificate against localhost", async () => {
+  it("imapflow 2 checks the STARTTLS certificate against the configured IP even without our identity fix", async () => {
+    // imapflow 1.x checked it against "localhost", which tlsOptionsFor's
+    // checkServerIdentity works around; 2.x passes the host itself. The
+    // workaround stays for older imapflow and costs nothing here.
     const port = await imapServer("starttls", certs.good);
     const err = await failure(() => imapService(port, false, { ca: [certs.good.cert] }).verifyConnection());
-    expect(err.code).toBe("ERR_TLS_CERT_ALTNAME_INVALID");
-    expect(err.message).toContain("localhost");
+    expect(err.code).toBeUndefined();
+    expect(err.authenticationFailed, err.message).toBe(true);
   });
 
   it("still rejects a certificate issued for a different IP", async () => {

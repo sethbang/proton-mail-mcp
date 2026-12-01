@@ -209,11 +209,12 @@ let loopbackCa: string[] | undefined;
  * TLS options for one endpoint, shared by IMAP and SMTP so they verify alike.
  *
  * Identity: when the host is an IP address, check the certificate against
- * that address. imapflow's STARTTLS upgrade passes neither a host nor (for an
- * IP) a servername to tls.connect, so Node falls back to checking the
+ * that address. imapflow 1.x's STARTTLS upgrade passed neither a host nor
+ * (for an IP) a servername to tls.connect, so Node fell back to checking the
  * certificate against "localhost" — and Bridge's certificate is issued for
- * IP 127.0.0.1 only. This keeps full verification; it only supplies the name
- * Node should have used.
+ * IP 127.0.0.1 only. imapflow 2 passes the host; this stays as a guard for
+ * any client that doesn't. It keeps full verification; it only supplies the
+ * name Node should use.
  *
  * Trust: Bridge's certificate is self-signed. Bridge adds it to the macOS
  * keychain on install, and Electron hosts (Claude Desktop's built-in Node)
