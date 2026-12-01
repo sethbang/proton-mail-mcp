@@ -453,6 +453,22 @@ function isViewMailbox(mb: { path: string; specialUse?: string }): boolean {
   );
 }
 
+/**
+ * A message date as a Date, or undefined. imapflow returns the raw header
+ * text when it can't parse a date, so `envelope.date` can be a string; calling
+ * Date methods on it threw (imapflow 2's types surfaced this).
+ */
+function toDate(value: Date | string | undefined): Date | undefined {
+  if (value === undefined) return undefined;
+  const d = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+}
+
+/** A message date as ISO 8601, or "" when it is missing or unparseable. */
+function isoDate(value: Date | string | undefined): string {
+  return toDate(value)?.toISOString() ?? "";
+}
+
 function formatAddress(addr?: MessageAddressObject[]): string {
   if (!addr || addr.length === 0) return "";
   // Bridge often repeats the address as the display name; print it once.
@@ -896,10 +912,8 @@ export class ImapService {
    * May mail at UIDs 7–19 and November mail at UIDs 1 and 21–30 — so every
    * "newest" decision goes through this key, never through UID order.
    */
-  private static dateKey(msg: { internalDate?: Date | string; envelope?: { date?: Date } }): number {
-    const internal = msg.internalDate ? new Date(msg.internalDate).getTime() : NaN;
-    if (!Number.isNaN(internal)) return internal;
-    return msg.envelope?.date?.getTime?.() ?? 0;
+  private static dateKey(msg: { internalDate?: Date | string; envelope?: { date?: Date | string } }): number {
+    return (toDate(msg.internalDate) ?? toDate(msg.envelope?.date))?.getTime() ?? 0;
   }
 
   /** Newest first by date key, ties broken by higher UID first. */
@@ -1051,7 +1065,7 @@ export class ImapService {
       try {
         // No UID is below 1, so there is nothing before it (and "1:0" is not a valid range).
         if (beforeUid !== undefined && beforeUid <= 1) return { messages: [], total: 0 };
-        let result: number[] | false;
+        let result: number[] | false | undefined;
         if (beforeUid) {
           result = await client.search({ uid: `1:${beforeUid - 1}` }, { uid: true });
         } else {
@@ -1179,7 +1193,7 @@ export class ImapService {
           to: formatAddress(msg.envelope?.to),
           cc: formatAddress(msg.envelope?.cc),
           bcc: formatAddress(msg.envelope?.bcc),
-          date: msg.envelope?.date?.toISOString() || "",
+          date: isoDate(msg.envelope?.date),
           messageId: msg.envelope?.messageId || "",
           flags: msg.flags ? [...msg.flags] : [],
           body,
@@ -1202,6 +1216,7 @@ export class ImapService {
    */
   private async downloadPart(client: ImapFlow, uid: number, partNumber: string): Promise<string> {
     const { content } = await client.download(String(uid), partNumber, { uid: true });
+    if (!content) return ""; // imapflow returns no stream for an empty or missing part
     const chunks: Buffer[] = [];
     for await (const chunk of content) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -1710,6 +1725,7 @@ export class ImapService {
         }
 
         const { meta, content } = await client.download(String(uid), partNumber, { uid: true });
+        if (!content) throw new Error(`MIME part ${partNumber} of UID ${uid} in ${folder} has no content.`);
         const chunks: Buffer[] = [];
         let totalSize = 0;
         for await (const chunk of content) {
@@ -1726,8 +1742,8 @@ export class ImapService {
           content: fullBuffer.toString("base64"),
           // The part's own headers, decoded: sanitized like extractAttachments'
           // names, since tool output prints them (release review 2026-11-30).
-          contentType: /^[\w.+-]+\/[\w.+-]+/.exec(meta.contentType ?? "")?.[0] ?? "application/octet-stream",
-          filename: meta.filename ? sanitizeFilename(meta.filename) : "unnamed",
+          contentType: /^[\w.+-]+\/[\w.+-]+/.exec(meta?.contentType ?? "")?.[0] ?? "application/octet-stream",
+          filename: meta?.filename ? sanitizeFilename(meta.filename) : "unnamed",
         };
       } finally {
         lock.release();
@@ -3589,7 +3605,8 @@ export class ImapService {
       for (const mb of [path, ...children]) {
         try {
           const st = await client.status(mb, { messages: true });
-          if (st.messages !== undefined) counts.push({ path: mb, messages: st.messages });
+          // status() resolves false when the server refuses STATUS.
+          if (st && st.messages !== undefined) counts.push({ path: mb, messages: st.messages });
         } catch (err) {
           // Non-fatal: omit this mailbox's count. A missing folder is
           // reported by the delete itself, or below for a dry run.
@@ -3736,6 +3753,8 @@ export class ImapService {
     try {
       await client.connect();
       const status = await client.status(folder, { messages: true, unseen: true });
+      // status() resolves false when the server refuses STATUS.
+      if (!status) throw new Error(`The server refused STATUS for ${folder}.`);
       const total = status.messages ?? 0;
       const unread = status.unseen ?? 0;
 
@@ -3762,7 +3781,7 @@ export class ImapService {
           )) {
             scanned += 1;
             if (msg.size) totalBytes += msg.size;
-            const d = msg.envelope?.date;
+            const d = toDate(msg.envelope?.date);
             if (d) {
               if (!oldest || d < oldest) oldest = d;
               if (!newest || d > newest) newest = d;
@@ -3860,7 +3879,7 @@ export class ImapService {
             const key = addr || (f.name || "").toLowerCase();
             if (!key) continue;
             const existing = buckets.get(key);
-            const d = msg.envelope?.date;
+            const d = toDate(msg.envelope?.date);
             if (existing) {
               existing.count += 1;
               if (f.name) existing.nameCounts.set(f.name, (existing.nameCounts.get(f.name) ?? 0) + 1);
@@ -4235,7 +4254,7 @@ export class ImapService {
       subject: msg.envelope?.subject || "",
       from: formatAddress(msg.envelope?.from),
       to: formatAddress(msg.envelope?.to),
-      date: msg.envelope?.date?.toISOString() || "",
+      date: isoDate(msg.envelope?.date),
       flags: msg.flags ? [...msg.flags] : [],
       messageId: msg.envelope?.messageId || "",
     };

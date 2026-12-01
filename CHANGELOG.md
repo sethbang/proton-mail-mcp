@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A message with a malformed `Date:` header broke `read_message`, listings and thread views** ("toISOString is not a function"): imapflow hands back the raw header text when it can't parse a date. Such dates now show as empty and sort as oldest.
+- `folder_stats` says when the server refuses STATUS instead of reporting zeros, and an attachment part with no content is reported as such.
+
+### Changed
+
+- **imapflow 2** (from 1.6.5). Its STARTTLS upgrade checks Bridge's certificate against the configured IP itself; this server's own identity check stays as a guard.
+
 ## [2.0.0] - 2026-11-30
 
 A major release: sending moves to Proton Mail Bridge by default, and a hands-on QA audit (2026-11-25) drove fixes across paging, search, threads, folders, labels and drafts. **Upgrading: see [MIGRATION.md](https://github.com/sethbang/proton-mail-mcp/blob/main/MIGRATION.md), or run `npx -y proton-mail-mcp@2 migrate`.**
