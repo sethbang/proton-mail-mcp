@@ -1158,6 +1158,23 @@ describe("ImapService", () => {
       expect(att.contentType).toBe("application/pdf");
     });
 
+    it("survives an envelope date imapflow couldn't parse (imapflow 2 types it as string | Date)", async () => {
+      for (const [date, want] of [
+        ["not a date", ""],
+        ["Mon, 30 Nov 2026 10:00:00 +0000", "2026-11-30T10:00:00.000Z"],
+      ] as const) {
+        mockFetchOne.mockResolvedValueOnce({
+          uid: 45,
+          envelope: { subject: "s", from: [{ address: "a@x.com" }], to: [{ address: "me@pm.me" }], date },
+          flags: new Set(),
+          bodyStructure: { type: "text/plain", part: "1" },
+        });
+        mockDownloadPart("body");
+        const msg = await new ImapService(baseConfig).readMessage("INBOX", 45);
+        expect(msg.date).toBe(want);
+      }
+    });
+
     it("prefers text/plain over HTML in multipart/alternative", async () => {
       mockFetchOne.mockResolvedValueOnce({
         uid: 43,
