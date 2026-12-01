@@ -3,7 +3,7 @@
   "manifest_version": "0.2",
   "name": "proton-mail-mcp",
   "display_name": "Proton Mail (unofficial)",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Unofficial Proton Mail MCP — send, read, search and organize email over SMTP and Proton Mail Bridge IMAP. Not affiliated with Proton AG.",
   "long_description": "Runs locally and talks to Proton Mail through Proton Mail Bridge (IMAP for reading, searching and organizing; SMTP for sending). Install and sign in to Proton Mail Bridge first, then copy the IMAP/SMTP ports and the Bridge password from Bridge's mailbox settings into this extension's settings.\n\nIf a tool fails with a connection or login error, ask Claude to run **check_connection**: it reports which port or setting is wrong and what Bridge is actually listening on.\n\nTurn on **Read-only mode** to hide every tool that sends, moves, deletes or changes mail.",
   "author": {
