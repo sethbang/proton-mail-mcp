@@ -30,13 +30,25 @@
 
     <section class="stats">
       <div class="container">
+        <span>v2.0</span>
+        <span aria-hidden="true">·</span>
         <span>30+ tools</span>
         <span aria-hidden="true">·</span>
-        <span>SMTP + IMAP</span>
+        <span>Proton Mail Bridge</span>
         <span aria-hidden="true">·</span>
-        <span>Proton Bridge native</span>
+        <span>One-click install</span>
         <span aria-hidden="true">·</span>
         <span>MIT licensed</span>
+      </div>
+    </section>
+
+    <section class="demo">
+      <div class="container">
+        <img
+          src="demo.gif"
+          width="800"
+          alt="An AI client using proton-mail-mcp to find the noisiest newsletter sender, preview a bulk archive as a dry run, then archive it"
+        />
       </div>
     </section>
 
@@ -45,7 +57,7 @@
         <div class="feature-grid">
           <article class="card">
             <h2>Send, reply, forward</h2>
-            <p>With threading headers and attachment passthrough.</p>
+            <p>Threaded replies, attachments, Markdown, and a check that the Sent copy arrived.</p>
           </article>
           <article class="card">
             <h2>Search &amp; threads</h2>
@@ -53,7 +65,7 @@
           </article>
           <article class="card">
             <h2>Bulk organize</h2>
-            <p>Move, delete, flag, and label hundreds of messages with dry-run previews.</p>
+            <p>Move, delete, flag, and label hundreds of messages, with dry runs that predict the result.</p>
           </article>
           <article class="card">
             <h2>Labels &amp; folders</h2>
@@ -65,7 +77,24 @@
           </article>
           <article class="card">
             <h2>Safe by default</h2>
-            <p><code>READONLY</code> mode, sanitized HTML, dry-run previews of every send, validated inputs.</p>
+            <p>
+              <code>READONLY</code> mode, dry runs for every send and change, confirmation for permanent deletes, at
+              most 50 recipients a message, and an optional lock to sending only to yourself.
+            </p>
+          </article>
+          <article class="card">
+            <h2>Untrusted mail stays fenced</h2>
+            <p>
+              Email bodies arrive inside markers with a fresh random token, and subjects, senders and file names stay
+              on one line, so a message can't pass itself off as tool output.
+            </p>
+          </article>
+          <article class="card">
+            <h2>Finds its own settings</h2>
+            <p>
+              <code>check_connection</code> and <code>proton-mail-mcp doctor</code> find Bridge's ports and TLS mode,
+              and say what to change.
+            </p>
           </article>
         </div>
       </div>
@@ -74,6 +103,19 @@
     <section class="install">
       <div class="container">
         <h2>Install</h2>
+        <p>
+          You need <a href="https://proton.me/mail/bridge">Proton Mail Bridge</a> running and its Bridge password (in
+          Bridge's mailbox details, not your Proton login password).
+        </p>
+
+        <h3>Claude Desktop</h3>
+        <p>
+          Download <code>proton-mail-mcp-&lt;version&gt;.mcpb</code> from the
+          <a href="https://github.com/sethbang/proton-mail-mcp/releases/latest">latest release</a>, open it, and fill
+          in the form.
+        </p>
+
+        <h3>Any MCP client</h3>
         <p class="muted">Add to your MCP client config:</p>
         <div class="code-block">
           <button class="copy-btn" type="button" data-copy="mcp-config" aria-label="Copy MCP config">Copy</button>
@@ -92,9 +134,18 @@
         </div>
 
         <p>
-          <a href="https://github.com/sethbang/proton-mail-mcp#readme"
-            >Full setup in the README →</a
-          >
+          If Bridge shows other ports or SSL, <code>npx -y proton-mail-mcp doctor --print-config</code> prints a config
+          with them filled in.
+        </p>
+
+        <p>
+          Upgrading from 1.x? Sending now goes through Bridge by default. Read
+          <a href="https://github.com/sethbang/proton-mail-mcp/blob/main/MIGRATION.md">the migration guide</a>, or run
+          <code>npx -y proton-mail-mcp@2 migrate</code>.
+        </p>
+
+        <p>
+          <a href="https://github.com/sethbang/proton-mail-mcp#readme">Full setup in the README →</a>
         </p>
       </div>
     </section>
