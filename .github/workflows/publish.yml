@@ -83,6 +83,23 @@ jobs:
             gh release create "$GITHUB_REF_NAME" "$bundle" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md
           fi
 
+      # The MCP Registry checks the version on npm, which can take minutes to
+      # serve a new one (v2.0.0's registry step failed on a 404 and was re-run).
+      - name: Wait for npm to serve the version
+        run: |
+          set -euo pipefail
+          name="$(node -p "require('./package.json').name")"
+          url="https://registry.npmjs.org/${name}/${GITHUB_REF_NAME#v}"
+          for _ in $(seq 1 60); do
+            if curl --fail --silent --output /dev/null "$url"; then
+              echo "$url is served."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::npm still answers 404 for $url after 10 minutes; re-run this job later."
+          exit 1
+
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
