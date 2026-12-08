@@ -7,17 +7,24 @@ updates:
     open-pull-requests-limit: 10
     groups:
       # vitest and its plugins pin each other's exact version, so a major
-      # bump of one alone can't install (2.0.0: #53 and #54 each failed
-      # npm ci). Dependabot uses the first group that matches, so this one
-      # comes first and takes every update type, majors included.
+      # bump of one alone can't install (#53/#54 and #73/#74 each failed
+      # npm ci). Group order isn't enough, whatever the docs say: the
+      # updater logged "Skipping @vitest/coverage-v8 for group 'vitest' -
+      # belongs to more specific group 'npm-minor-patch'", so a name the
+      # wildcard alone matched fell out of this group. Name each plugin we
+      # use exactly here, and exclude them all from npm-minor-patch.
       vitest:
         patterns:
           - "vitest"
+          - "@vitest/coverage-v8"
           - "@vitest/*"
       npm-minor-patch:
         update-types:
           - minor
           - patch
+        exclude-patterns:
+          - "vitest"
+          - "@vitest/*"
 
   - package-ecosystem: github-actions
     directory: /
